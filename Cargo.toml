@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["host"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+osc-protocol = { git = "https://github.com/OpenServoCore/osc-protocol", rev = "e0f56765153be62a0974222333e3e230909db7e9" }
