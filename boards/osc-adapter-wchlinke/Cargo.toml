@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+
+[package]
+name    = "osc-adapter-wchlinke"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name  = "osc-adapter-wchlinke"
+path  = "src/main.rs"
+test  = false
+bench = false
+
+[dependencies]
+osc-host-ch32 = { path = "../../ch32", features = ["rt"] }
+qingke        = { version = "0.8.2", features = ["v4f", "critical-section-impl"] }
+qingke-rt     = { version = "0.8.2", features = ["v4f"] }
+panic-halt    = "1"
+
+[profile.dev]
+opt-level     = 3
+lto           = true
+codegen-units = 1
+debug         = 2
+debug-assertions = false
+
+[profile.release]
+opt-level     = 3
+lto           = true
+codegen-units = 1
+panic         = "abort"
+debug         = 2
