@@ -1,6 +1,6 @@
 # OSC Adapter Link
 
-The normative specification of the link between a client (the `osc` CLI,
+The normative specification of the link between a client (the `osc-bus` CLI,
 osc-web, or anyone's own program) and an osc adapter: the device that owns
 the servo bus and runs every bus protocol deadline itself. A client never
 touches the wire. It sends requests over a reliable ordered byte pipe, and
@@ -98,7 +98,7 @@ The correlation rule: every request draws exactly one `DONE` or one
 
 | Code | Name | Meaning |
 |---|---|---|
-| `0x00` | `MALFORMED` | The body does not parse: short, extra bytes, a reserved bit set. |
+| `0x00` | `MALFORMED` | The body does not parse: short, extra bytes, a reserved bit set, a window past sec 3.4's limit. |
 | `0x01` | `UNKNOWN_KIND` | No such request kind. |
 | `0x02` | `UNSUPPORTED` | The kind exists, but this adapter lacks the feature (INFO `features`). |
 | `0x03` | `WRONG_MODE` | The kind is not valid in the bus's current mode (sec 5). |
@@ -123,6 +123,10 @@ the pipe until the next session opens. The client must open a new session.
 Times in results are raw adapter ticks, a free-running `u32` that wraps.
 INFO reports `ticks_per_us` once, so records never convert. A tick in a
 result names a moment; the difference of two ticks is a span.
+
+A `window_us` in a request spans less than 2^31 ticks: the adapter tells
+a deadline from a moment already past by the half of the tick range ahead
+of it. A longer window answers `MALFORMED`.
 
 ## 4. Adapter requests (`0x0_`)
 
@@ -193,8 +197,8 @@ so the rate after a switch is never a leftover.
 
 Any other rate answers `BAD_RATE`. A switch is a bus request, so it waits
 for the bus to be idle. After every `SET_BUS` the adapter keeps the wire
-quiet for 64 byte-times at the new rate before the next frame (protocol
-sec 3.4), so every receiver's framer has settled.
+quiet for 64 byte-times at the new rate before the next frame, a margin
+no receiver's framing depends on (protocol sec 3.4).
 
 What each mode accepts:
 
@@ -209,16 +213,25 @@ What each mode accepts:
 The mode is the adapter's receive framer and its promise about the wire.
 In osc mode every frame follows a break and replies are break-framed. In
 tinyboot mode the adapter never puts a break or a pulse on the wire, and
-replies are found by their sync word (sec 7.1). The rest of the fleet
-shares the wire with the servo being updated: its app servos frame only
-after a break, so breakless tinyboot traffic never wakes
-them, and an unselected bootloader never speaks. The mode keeps that true
-whatever the client sends, which is why the wire ops, which all start with
-a break, are `WRONG_MODE` in tinyboot mode.
+replies are found by their sync word (sec 7.1). The mode keeps the wire
+tinyboot-only whatever the client sends, which is why the wire ops, which
+all start with a break, are `WRONG_MODE` in tinyboot mode.
+
+Tinyboot mode assumes no osc app is listening: the host moves every servo
+on the wire to its bootloader before the first `TB_EXCHANGE` and resets
+them all to their apps after the last. An app servo frames only after a
+break. Breakless bytes still land in its receive ring,
+but at any tinyboot rate they never delay the frame after the next
+break: that break's latched position ends every candidate they spelt
+(protocol sec 3.4). Which rates wake or rescue the fleet is a separate
+matter: a tinyboot rate below the app's holds lows long enough to fire
+its break detector, and at 19200 and below a `0x00` is long enough to
+read as a rescue pulse (protocol sec 8.1). Every bootloader on the wire is addressable and silent until
+selected, so the whole fleet can wait in tinyboot together.
 
 A new session returns the bus to osc mode (sec 2). A client that dies
-mid-update leaves no adapter stuck in tinyboot mode; the servo waits in its
-bootloader for the next session to find it.
+mid-update leaves no adapter stuck in tinyboot mode; the servos wait in
+their bootloaders for the next session to find them.
 
 ## 6. osc requests (`0x2_`)
 
@@ -331,9 +344,11 @@ no device sends one, and the adapter does not hear its own (its receiver
 is off while it transmits), so such a frame is another talker on the wire.
 
 The exchange result is the osc one (sec 6.2): `frames` counts tinyboot
-frames. The Select walk reads any garble at all as a collision: two
-replies are each 24 bytes and start at most 15 byte-times apart, so they
-always overlap, and a collision shows as no clean frame and some garble.
+frames. A device waits its Select slot in its own units, not byte-times
+(the V006 bootloader's unit is about 96 bit-times), so replies in slots
+far enough apart arrive as separate clean frames and replies in near
+slots overlap into garble. The Select walk reads more than one frame, or
+any garble at all, as a collision.
 
 ## 8. USB carrier
 
