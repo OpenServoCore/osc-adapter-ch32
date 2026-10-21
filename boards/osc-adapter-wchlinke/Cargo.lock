@@ -120,7 +120,7 @@ dependencies = [
 [[package]]
 name = "osc-protocol"
 version = "0.0.0"
-source = "git+https://github.com/OpenServoCore/osc-protocol?rev=39f4e906841d4e741451bc6e9294dd43247e44b9#39f4e906841d4e741451bc6e9294dd43247e44b9"
+source = "git+https://github.com/OpenServoCore/osc-protocol?rev=62e1ac7ee2bc572da79a0bdf4c23d8a6c139d269#62e1ac7ee2bc572da79a0bdf4c23d8a6c139d269"
 
 [[package]]
 name = "panic-halt"

@@ -7,4 +7,4 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-osc-protocol = { git = "https://github.com/OpenServoCore/osc-protocol", rev = "39f4e906841d4e741451bc6e9294dd43247e44b9" }
+osc-protocol = { git = "https://github.com/OpenServoCore/osc-protocol", rev = "62e1ac7ee2bc572da79a0bdf4c23d8a6c139d269" }
