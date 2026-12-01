@@ -112,17 +112,18 @@ impl traits::Endpoints for Endpoints {
         if flag.bus_rst() {
             return Some(UsbEvent::BusReset);
         }
-        if flag.setup_act() {
-            let mut setup = [0u8; 8];
-            setup.copy_from_slice(&Self::ep0_buf()[..8]);
-            return Some(UsbEvent::Setup(setup));
-        }
+        // A transfer flag set beside the SETUP flag is served first: its
+        // transaction ended on the bus before the SETUP's, so it belongs to
+        // the session the SETUP may close.
         if flag.transfer() {
             let st = r.int_st().read();
             let ep = st.endp();
+            // An endpoint 0 transfer beside a SETUP ends the control
+            // transfer that SETUP aborts, so it is retired unserved.
+            let aborted = ep == 0 && flag.setup_act();
             match st.token() {
-                UsbToken::IN => return Some(UsbEvent::InComplete { ep }),
-                UsbToken::OUT => {
+                UsbToken::IN if !aborted => return Some(UsbEvent::InComplete { ep }),
+                UsbToken::OUT if !aborted => {
                     return Some(UsbEvent::OutComplete {
                         ep,
                         len: r.rx_len().read() as usize,
@@ -133,6 +134,11 @@ impl traits::Endpoints for Endpoints {
             }
             return None;
         }
+        if flag.setup_act() {
+            let mut setup = [0u8; 8];
+            setup.copy_from_slice(&Self::ep0_buf()[..8]);
+            return Some(UsbEvent::Setup(setup));
+        }
         if flag.suspend() {
             r.int_fg().write(|w| w.set_suspend(true));
         }
@@ -141,10 +147,9 @@ impl traits::Endpoints for Endpoints {
 
     fn finish(&mut self, event: UsbEvent) {
         let r = regs();
+        // Each flag alone: another set beside it is served on a later poll.
         match event {
             UsbEvent::BusReset => r.int_fg().write(|w| w.set_bus_rst(true)),
-            // The SETUP flag alone: a transfer flag set beside it is served
-            // on a later poll.
             UsbEvent::Setup(_) => r.int_fg().write(|w| w.set_setup_act(true)),
             UsbEvent::InComplete { .. } | UsbEvent::OutComplete { .. } => {
                 r.int_fg().write(|w| w.set_transfer(true))

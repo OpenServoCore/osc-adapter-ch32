@@ -12,6 +12,6 @@ The first release.
 - `osc-host`: the activity LED, which lights for a short stretch on each USB packet in either direction.
 - `osc-host`: the `bench` feature, with the instrument requests (raw wire operations and edge capture).
 - `osc-host-ch32`: the CH32V305 HAL and providers, the USBHS endpoints among them, the crash record and the watchdog, and the hand-off to WCH's IAP loader.
-- `osc-host-ch32`: the endpoints provider clears the SETUP flag alone when a SETUP is finished. A bulk IN or OUT completion whose flag is set beside it is served on the next poll, so the IN toggle and the OUT packet are kept.
+- `osc-host-ch32`: the endpoints provider serves a bulk IN or OUT completion whose flag is set beside a SETUP's before the SETUP, and clears each flag alone. The completion belongs to the session the SETUP may close: the IN toggle moves and the OUT packet is taken in that session, and a new session then drops the old session's request instead of answering it. An endpoint 0 completion set beside a SETUP is retired unserved, because the SETUP aborts its control transfer.
 - `osc-adapter-wchlinke`: the image for the WCH-LinkE, linked under WCH's IAP loader.
 - The link specification and the driver pattern, in the `docs` folder.

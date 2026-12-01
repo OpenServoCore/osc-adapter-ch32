@@ -462,10 +462,10 @@ struct EpState {
     /// Accepts whose parked room overlapped the request start right ahead
     /// of the new address.
     park_over_partial: Cell<usize>,
-    /// A transfer flag set together with the SETUP flag of the event at
-    /// the front of the queue, or left set once that SETUP is finished.
+    /// A transfer flag set together with the flag of the event at the front
+    /// of the queue.
     latched: Cell<Option<UsbEvent>>,
-    /// The next transfer latches its flag with the SETUP that follows.
+    /// The next transfer latches its flag with the event that follows.
     latch_next: Cell<bool>,
 }
 
@@ -522,12 +522,13 @@ impl FakeEndpoints {
         self.0.events.borrow_mut().push_back(event);
     }
 
-    /// The next transfer event sets its flag together with the SETUP that
-    /// follows it, as when the host completes a transfer and sends a SETUP
-    /// before the driver polls. The SETUP is served first, and the transfer
-    /// on a later poll once [`finish`](traits::Endpoints::finish) cleared
-    /// the SETUP flag alone.
-    pub fn latch_with_next_setup(&self) {
+    /// The next transfer event sets its flag together with the event that
+    /// follows it, as when the host completes a transfer and then sends a
+    /// SETUP or resets the bus before the driver polls. A bus reset is
+    /// served first. Otherwise the transfer is served first, and the SETUP
+    /// on the next poll once [`finish`](traits::Endpoints::finish) cleared
+    /// the transfer flag alone.
+    pub fn latch_with_next_event(&self) {
         self.0.latch_next.set(true);
     }
 
@@ -702,13 +703,22 @@ impl FakeEndpoints {
 
 impl traits::Endpoints for FakeEndpoints {
     fn next_event(&mut self) -> Option<UsbEvent> {
-        // The SETUP flag is served ahead of a transfer flag set beside it,
-        // which stays set until its own finish.
+        // A transfer flag set beside another is served first, unless the
+        // other is a bus reset, and stays set until its own finish.
         let front = self.0.events.borrow().front().copied();
         if let Some(t) = self.0.latched.get()
-            && !matches!(front, Some(UsbEvent::Setup(_)))
+            && front != Some(UsbEvent::BusReset)
         {
-            return Some(t);
+            let ep0 = matches!(
+                t,
+                UsbEvent::InComplete { ep: 0 } | UsbEvent::OutComplete { ep: 0, .. }
+            );
+            if !(ep0 && matches!(front, Some(UsbEvent::Setup(_)))) {
+                return Some(t);
+            }
+            // An endpoint 0 transfer beside a SETUP is retired unserved, as
+            // the provider does.
+            self.0.latched.set(None);
         }
         let event = self.0.events.borrow_mut().pop_front();
         if event == Some(UsbEvent::InComplete { ep: 1 }) {

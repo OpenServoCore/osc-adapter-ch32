@@ -341,6 +341,35 @@ fn a_setup_in_the_middle_of_a_transfer_starts_over() {
     assert_eq!(ops, [EpOp::Finish(EP0_IN)], "the old transfer is gone");
 }
 
+/// An endpoint 0 IN completion set beside a new SETUP ends the transfer the
+/// SETUP aborts: no chunk of the old transfer is armed, and the new request
+/// is answered.
+#[test]
+fn an_ep0_completion_latched_beside_a_setup_arms_nothing_of_the_old_transfer() {
+    let (mut p, ep) = enumerated(true);
+    let first = step(&mut p, &ep, setup(0xC0, 0x20, 0, 7, 0xFFFF));
+    assert!(first.iter().any(|op| matches!(op, EpOp::Ep0Send { .. })));
+    ep.latch_with_next_event();
+    ep.event(EP0_IN);
+    ep.clear();
+    ep.event(setup(0x80, 0, 0, 0, 2));
+    p.poll();
+    let ops = ep.log();
+    let sends: Vec<&EpOp> = ops
+        .iter()
+        .filter(|op| matches!(op, EpOp::Ep0Send { .. }))
+        .collect();
+    assert_eq!(
+        sends,
+        [&EpOp::Ep0Send {
+            bytes: vec![0, 0],
+            data1: true
+        }],
+        "{ops:?}"
+    );
+    assert!(step(&mut p, &ep, EP0_IN).contains(&EpOp::Ep0ExpectStatus));
+}
+
 #[test]
 fn get_configuration_reports_the_configuration() {
     let (mut p, ep) = pipe(true);
@@ -519,9 +548,9 @@ fn clear_halt_on_the_in_endpoint_moves_an_armed_packet_to_data0() {
     assert_eq!(toggles[toggles.len() - 2..], [false, true]);
 }
 
-/// The SETUP of a no-data control request whose flag is set beside a
-/// transfer flag: the SETUP is served, the transfer on the next poll, then
-/// the status stage. Returns the calls of the first two polls.
+/// A no-data control request whose SETUP flag is set beside a transfer
+/// flag: the transfer is served, the SETUP on the next poll, then the status
+/// stage. Returns the calls of the first two polls.
 fn control_write_beside(
     p: &mut Pipe<FakeEndpoints>,
     ep: &FakeEndpoints,
@@ -543,9 +572,14 @@ fn control_write_beside(
     ops
 }
 
-/// GET_STATUS whose SETUP flag is set beside a transfer flag.
+/// GET_STATUS whose SETUP flag is set beside a transfer flag: the
+/// transfer is served, the SETUP on the next poll, then the stages.
 fn get_status_beside(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) {
-    let ops = step(p, ep, setup(0x80, 0, 0, 0, 2));
+    ep.clear();
+    ep.event(setup(0x80, 0, 0, 0, 2));
+    p.poll();
+    p.poll();
+    let ops = ep.log();
     assert!(
         ops.contains(&EpOp::Ep0Send {
             bytes: vec![0, 0],
@@ -553,7 +587,6 @@ fn get_status_beside(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) {
         }),
         "{ops:?}"
     );
-    p.poll();
     assert!(step(p, ep, EP0_IN).contains(&EpOp::Ep0ExpectStatus));
     step(p, ep, EP0_OUT);
 }
@@ -562,7 +595,7 @@ fn get_status_beside(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) {
 fn an_in_completion_set_beside_open_session_moves_the_toggle() {
     let (mut p, ep) = enumerated(true);
     arm(&mut p, &[0xA1; 10]);
-    ep.latch_with_next_setup();
+    ep.latch_with_next_event();
     ep.event(EP1_IN);
     let ops = control_write_beside(&mut p, &ep, setup(0x41, USB_REQ_OPEN_SESSION, 0, 0, 0));
     let finished: Vec<&EpOp> = ops
@@ -572,9 +605,9 @@ fn an_in_completion_set_beside_open_session_moves_the_toggle() {
     assert!(
         matches!(
             finished[..],
-            [EpOp::Finish(UsbEvent::Setup(_)), EpOp::Finish(EP1_IN)]
+            [EpOp::Finish(EP1_IN), EpOp::Finish(UsbEvent::Setup(_))]
         ),
-        "the SETUP first, the completion after: {finished:?}"
+        "the completion first, the SETUP after: {finished:?}"
     );
     assert!(p.take_new_session());
     assert_eq!(
@@ -588,7 +621,7 @@ fn an_in_completion_set_beside_open_session_moves_the_toggle() {
 fn an_in_completion_set_beside_another_setup_frees_the_endpoint() {
     let (mut p, ep) = enumerated(true);
     arm(&mut p, &[0xA1; 10]);
-    ep.latch_with_next_setup();
+    ep.latch_with_next_event();
     ep.event(EP1_IN);
     get_status_beside(&mut p, &ep);
     assert!(!ep.in_armed());
@@ -598,13 +631,62 @@ fn an_in_completion_set_beside_another_setup_frees_the_endpoint() {
 #[test]
 fn an_out_completion_set_beside_a_setup_is_taken() {
     let (mut p, ep) = enumerated(true);
-    ep.latch_with_next_setup();
+    ep.latch_with_next_event();
     ep.host_out(&request(1, 5), true);
     get_status_beside(&mut p, &ep);
     assert_eq!(take_out(&mut p, &ep), Some(request(1, 5)));
     assert!(ep.host_out_on(&request(2, 5), true), "the toggles agree");
     p.poll();
     assert_eq!(take_out(&mut p, &ep), Some(request(2, 5)));
+}
+
+/// The last request of a session, whose OUT completion is set beside the
+/// event that opens the next session (`open_a_session`'s `how`). Returns
+/// the seqs answered in the new session, which sends one GET_INFO.
+fn answered_after_an_opener_beside_a_packet(how: usize) -> Vec<u16> {
+    let (mut p, ep) = enumerated(true);
+    let mut r = rig_on(ep.store());
+    host_sends(&mut p, &ep, &mut r, &request(1, 5));
+    drain(&mut p, &ep);
+    let before = answered(&ep).len();
+    ep.latch_with_next_event();
+    ep.host_out(&request(2, 5), true);
+    match how {
+        0 => {
+            // The bus reset is served first, the packet on the next poll.
+            step(&mut p, &ep, UsbEvent::BusReset);
+            p.poll();
+            control_write(&mut p, &ep, setup(0x00, 9, 1, 0, 0));
+        }
+        1 => {
+            control_write_beside(&mut p, &ep, setup(0x00, 9, 1, 0, 0));
+        }
+        _ => {
+            control_write_beside(&mut p, &ep, setup(0x41, USB_REQ_OPEN_SESSION, 0, 0, 0));
+        }
+    }
+    assert!(p.take_new_session());
+    r.reset_session();
+    serve(&mut p, &mut r);
+    drain(&mut p, &ep);
+    host_sends(&mut p, &ep, &mut r, &request(3, 5));
+    drain(&mut p, &ep);
+    answered(&ep)[before..].to_vec()
+}
+
+#[test]
+fn an_out_packet_latched_beside_open_session_is_not_answered_in_the_new_session() {
+    assert_eq!(answered_after_an_opener_beside_a_packet(2), [3]);
+}
+
+#[test]
+fn an_out_packet_latched_beside_set_configuration_is_not_answered_in_the_new_session() {
+    assert_eq!(answered_after_an_opener_beside_a_packet(1), [3]);
+}
+
+#[test]
+fn an_out_packet_latched_beside_a_bus_reset_is_not_answered_in_the_new_session() {
+    assert_eq!(answered_after_an_opener_beside_a_packet(0), [3]);
 }
 
 // --- the IN queue ----------------------------------------------------------

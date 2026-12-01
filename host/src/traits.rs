@@ -157,12 +157,14 @@ pub enum UsbEvent {
 pub trait Endpoints {
     /// Takes the next controller event. A flag that needs no driver action
     /// (a suspend, a token the device does not use) is cleared here and
-    /// gives `None`.
+    /// gives `None`. A transfer flag set beside a SETUP's flag is given
+    /// first: its transaction ended before the SETUP's, so it belongs to the
+    /// session the SETUP may close.
     fn next_event(&mut self) -> Option<UsbEvent>;
     /// Clears the flag behind `event`, and no other. Called once the driver
-    /// has armed its answer to it. A transfer flag set beside a SETUP's
-    /// flag stays set, and [`next_event`](Self::next_event) gives it once
-    /// the SETUP is finished.
+    /// has armed its answer to it. A SETUP's flag set beside a transfer flag
+    /// stays set, and [`next_event`](Self::next_event) gives it once the
+    /// transfer is finished.
     fn finish(&mut self, event: UsbEvent);
     /// Returns true when the link runs at high speed.
     fn high_speed(&self) -> bool;
