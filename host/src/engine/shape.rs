@@ -62,11 +62,11 @@ pub struct Shape {
 /// unknowable host-side (profile reads, protocol sec 4.2).
 const MAX_REPLY: u16 = wire::footprint(u8::MAX) as u16;
 /// Empty-payload status footprint (acks, nacks).
-const ACK_REPLY: u16 = wire::footprint(3) as u16;
+const ACK_REPLY: u16 = wire::footprint(wire::len_for(0)) as u16;
 /// PING status: model(2) + fw(2).
-const PING_REPLY: u16 = wire::footprint(7) as u16;
+const PING_REPLY: u16 = wire::footprint(wire::len_for(4)) as u16;
 /// ENUM status: the full 16-byte UID.
-const ENUM_REPLY: u16 = wire::footprint(3 + wire::UID_LEN as u8) as u16;
+const ENUM_REPLY: u16 = wire::footprint(wire::len_for(wire::UID_LEN as u8)) as u16;
 
 impl Shape {
     pub fn derive(id: Id, inst: Inst, payload: &[u8]) -> Result<Shape, InvalidReason> {
@@ -171,7 +171,7 @@ impl Shape {
 /// Reply footprint for a `count`-byte read; an over-ceiling request draws a
 /// `limit` nack, so the allowance never exceeds the largest legal frame.
 fn read_reply(count: u16) -> u16 {
-    wire::footprint(3 + count.min(wire::MAX_PAYLOAD as u16) as u8) as u16
+    wire::footprint(wire::len_for(count.min(wire::MAX_PAYLOAD as u16) as u8)) as u16
 }
 
 fn gread(inst: Inst, pay: FrameBytes<'_>) -> Result<Shape, InvalidReason> {

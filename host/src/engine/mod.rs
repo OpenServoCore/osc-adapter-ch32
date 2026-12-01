@@ -722,7 +722,7 @@ impl<P: Providers> HostBus<P> {
                 Step::Frame(f) => {
                     // A CRC-clean non-status while awaiting: a rogue talker.
                     // Junk for evidence purposes, but still wire progress.
-                    let footprint = f.payload.len() as u16 + 6;
+                    let footprint = wire::footprint(wire::len_for(f.payload.len() as u8)) as u16;
                     self.evidence.garble = self.evidence.garble.saturating_add(footprint);
                     self.evidence.garble_after_last_frame = true;
                     if !stream {
@@ -959,6 +959,6 @@ impl<P: Providers> HostBus<P> {
     /// rates, rounded up elsewhere so a quiet or window never shortens;
     /// `TICKS_PER_US` up to ~420 stays inside u32.
     fn byte_ticks(&self) -> u32 {
-        (P::Deadline::TICKS_PER_US * 10_000_000).div_ceil(self.bps)
+        (P::Deadline::TICKS_PER_US * wire::CHAR_BIT_TIMES * 1_000_000).div_ceil(self.bps)
     }
 }

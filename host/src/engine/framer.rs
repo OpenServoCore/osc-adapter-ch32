@@ -106,7 +106,7 @@ impl Framer {
         let here = self.mark;
         self.mark = here.wrapping_add(1);
         if let Probe::Clean { id, inst, len } = verdict {
-            let payload_pos = (at + 4) & mask;
+            let payload_pos = (at + Header::SIZE) & mask;
             let payload = payload_view(ring, payload_pos, wire::payload_len(len) as usize);
             self.anchor = self.anchor.wrapping_add(wire::footprint(len) as u32);
             return Step::Frame(Frame {
@@ -170,22 +170,19 @@ enum Probe {
 }
 
 fn probe(ring: &[u8], at: usize, avail: usize) -> Probe {
-    if ring[at] != 0x00 {
+    if ring[at] != wire::ANCHOR_BYTE {
         return Probe::Junk;
     }
     if avail < Header::SIZE {
         return Probe::Partial;
     }
     let hb: [u8; Header::SIZE] = tinyslice::ring_array(ring, at);
-    let &Header { id, len, inst, .. } = Header::from_bytes(&hb);
-    let valid_shape = len >= 3
-        && id.is_valid()
-        && (inst.is_status() || inst.opcode().is_some())
-        && wire::footprint(len) <= ring.len();
-    if !valid_shape {
+    let h = Header::from_bytes(&hb);
+    if h.validate().is_err() || h.frame_end() > ring.len() {
         return Probe::Junk;
     }
-    if avail < wire::footprint(len) {
+    let &Header { id, len, inst, .. } = h;
+    if avail < h.frame_end() {
         return Probe::Partial;
     }
 
