@@ -1,7 +1,8 @@
 //! Endpoints provider: binds `Endpoints` to the USBHS device controller,
 //! endpoint 0 and the bulk pair on endpoint 1, and owns the three buffers
-//! the controller reads and writes: endpoint 0's, the OUT packet's and the
-//! IN storage every bulk IN packet is sent from. No interrupt vector: the
+//! the controller reads and writes: endpoint 0's, the request buffer every
+//! bulk OUT packet is written into and the IN storage every bulk IN packet
+//! is sent from. No interrupt vector: the
 //! main loop polls the flags, and the controller's `int_busy` auto-NAK
 //! holds the host off while a flag waits for service.
 
@@ -9,13 +10,12 @@ use core::cell::SyncUnsafeCell;
 
 use ch32_metapac::usbhs::regs::EpConfig;
 use ch32_metapac::usbhs::vals::{EpRxResponse, EpTog, EpTxResponse, SpeedType, UsbToken};
-use osc_host::pipe::IN_QUEUE_LEN;
+use osc_host::pipe::{IN_QUEUE_LEN, REQUEST_BUFFER_LEN};
 use osc_host::traits::{self, UsbEvent};
 
 use crate::hal::usbhs::{self, dregs, regs};
 
 const EP0_MPS: usize = 64;
-const BULK_MPS_HS: usize = 512;
 
 /// ESIG 96-bit UID (RM: 0x1FFFF7E8), the serial string source.
 const UID_BASE: *const u32 = 0x1FFF_F7E8 as *const u32;
@@ -27,7 +27,10 @@ struct DmaBuf<const N: usize>([u8; N]);
 /// One buffer serves both directions of endpoint 0. Control transfers are
 /// strictly sequential, so the reuse is safe.
 static EP0_BUF: SyncUnsafeCell<DmaBuf<EP0_MPS>> = SyncUnsafeCell::new(DmaBuf([0; EP0_MPS]));
-static EP1_RX: SyncUnsafeCell<DmaBuf<BULK_MPS_HS>> = SyncUnsafeCell::new(DmaBuf([0; BULK_MPS_HS]));
+/// The pipe's request buffer: the endpoint's RX DMA address points into it
+/// for every packet.
+static EP1_REQUESTS: SyncUnsafeCell<DmaBuf<REQUEST_BUFFER_LEN>> =
+    SyncUnsafeCell::new(DmaBuf([0; REQUEST_BUFFER_LEN]));
 /// The pipe's IN queue: the endpoint's TX DMA address points into it for
 /// every packet.
 static EP1_IN_QUEUE: SyncUnsafeCell<DmaBuf<IN_QUEUE_LEN>> =
@@ -171,8 +174,9 @@ impl traits::Endpoints for Endpoints {
 
     fn open_bulk(&mut self, mps: usize) {
         let d = dregs();
-        // The TX DMA address is written with each packet (`in_send`).
-        d.ep_rx_dma(0).write_value(EP1_RX.get() as u32);
+        // The DMA addresses are written with each packet (`in_send`,
+        // `out_accept`).
+        d.ep_rx_dma(0).write_value(EP1_REQUESTS.get() as u32);
         d.ep_max_len(1).write(|w| w.set_len(mps as u16));
         // Bulk is EpType reset default; buf_mod stays single-buffer.
         d.ep_config().modify(|w| {
@@ -198,13 +202,13 @@ impl traits::Endpoints for Endpoints {
             .write(|w| w.set_mask_uep_r_res(EpRxResponse::NAK));
     }
 
-    fn storage(&mut self) -> (&[u8], &mut [u8]) {
-        // SAFETY: the driver reads the OUT buffer only while the OUT
-        // endpoint is NAK-parked, and writes no byte of an armed IN packet
-        // (trait contract), so neither overlaps a DMA access. Main-loop-only
-        // access: the controller has no vector.
-        let (out, queue) = unsafe { (&*EP1_RX.get(), &mut *EP1_IN_QUEUE.get()) };
-        (&out.0, &mut queue.0)
+    fn storage(&mut self) -> (&mut [u8], &mut [u8]) {
+        // SAFETY: the driver touches no byte behind the OUT endpoint's
+        // address while it may accept, and writes no byte of an armed IN
+        // packet (trait contract), so neither overlaps a DMA access.
+        // Main-loop-only access: the controller has no vector.
+        let (requests, queue) = unsafe { (&mut *EP1_REQUESTS.get(), &mut *EP1_IN_QUEUE.get()) };
+        (&mut requests.0, &mut queue.0)
     }
 
     fn in_send(&mut self, offset: usize, len: usize, data1: bool) {
@@ -224,16 +228,21 @@ impl traits::Endpoints for Endpoints {
             .modify(|w| w.set_mask_uep_t_res(EpTxResponse::NAK));
     }
 
-    fn out_accept(&mut self) {
-        dregs()
-            .ep_rx_ctrl(1)
+    fn out_accept(&mut self, offset: usize) {
+        let d = dregs();
+        d.ep_rx_dma(0)
+            .write_value(EP1_REQUESTS.get() as u32 + offset as u32);
+        d.ep_rx_ctrl(1)
             .modify(|w| w.set_mask_uep_r_res(EpRxResponse::ACK));
     }
 
-    fn out_park(&mut self, data1: bool) {
-        dregs().ep_rx_ctrl(1).modify(|w| {
+    fn out_park(&mut self, offset: usize, data1: bool) {
+        let d = dregs();
+        d.ep_rx_ctrl(1).modify(|w| {
             w.set_mask_uep_r_tog(tog(data1));
             w.set_mask_uep_r_res(EpRxResponse::NAK);
         });
+        d.ep_rx_dma(0)
+            .write_value(EP1_REQUESTS.get() as u32 + offset as u32);
     }
 }

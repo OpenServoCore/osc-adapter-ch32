@@ -1,9 +1,10 @@
 //! The USB pipe: a vendor-class device with endpoint 0 for control
 //! transfers and one bulk pair (EP1 OUT carries requests in, EP1 IN carries
 //! records out), link sec 8. It answers enumeration and the vendor
-//! OPEN_SESSION request, keeps the data toggles and the sessions, and stages
-//! the outbound records in its IN queue, whose storage the controller sends
-//! from. The link layer owns the framing of the bytes it carries.
+//! OPEN_SESSION request, keeps the data toggles and the sessions, receives
+//! the requests in place in its request buffer, and stages the outbound
+//! records in its IN queue, whose storage the controller sends from. The
+//! link layer owns the framing of the bytes it carries.
 //!
 //! The pipe is polled. [`Pipe::poll`] takes one controller event from the
 //! [`Endpoints`] provider and routes it to the matching `on_*` handler. The
@@ -12,11 +13,13 @@
 
 mod control;
 mod in_queue;
+mod out_buffer;
 #[cfg(test)]
 mod tests;
 
 pub use control::Identity;
 pub use in_queue::{IN_QUEUE_LEN, InSink};
+pub use out_buffer::REQUEST_BUFFER_LEN;
 
 use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
 
@@ -24,6 +27,7 @@ use crate::traits::{Endpoints, UsbEvent};
 
 use control::{BULK_MPS_FS, BULK_MPS_HS, Control, EP0_MPS, Ep0, MS_VENDOR_CODE};
 use in_queue::{InQueue, owes_zlp};
+use out_buffer::OutBuffer;
 
 /// Bound of the flush ahead of the loader reset (`Pipe::flush`). A host
 /// that stops reading after it asked for the bootloader forfeits its DONE.
@@ -39,10 +43,7 @@ pub struct Pipe<E: Endpoints> {
     tx_busy: bool,
     tx_tog: bool,
     rx_tog: bool,
-    /// Bytes of the last accepted OUT packet, until it is received.
-    rx_pending: Option<usize>,
-    /// Bytes of that packet the link server has taken.
-    rx_taken: usize,
+    out: OutBuffer,
     /// A bus reset, SET_CONFIGURATION or OPEN_SESSION since the last take.
     new_session: bool,
     queue: InQueue,
@@ -60,8 +61,7 @@ impl<E: Endpoints> Pipe<E> {
             tx_busy: false,
             tx_tog: false,
             rx_tog: false,
-            rx_pending: None,
-            rx_taken: 0,
+            out: OutBuffer::new(),
             new_session: false,
             queue: InQueue::new(),
             zlp_owed: false,
@@ -84,31 +84,36 @@ impl<E: Endpoints> Pipe<E> {
     }
 
     /// Returns true once per session opened since the last call. The pipe
-    /// has already dropped the old session's records and OUT packet.
+    /// has already dropped the old session's records and requests.
     pub fn take_new_session(&mut self) -> bool {
         core::mem::take(&mut self.new_session)
     }
 
-    /// Hands the rest of the last OUT packet and the IN queue to `f`, which
-    /// returns how many of the bytes it took. Once every byte is taken the
-    /// endpoint accepts the next packet; until then it stays parked and the
-    /// rest is offered again. Returns true when `f` took bytes or the packet
-    /// was released, false when no packet waits or `f` took nothing.
+    /// Hands the requests received and not yet taken, in place, and the IN
+    /// queue to `f`, which returns how many of the bytes it took. `f` takes
+    /// whole requests while the sink has a slot, so bytes it leaves with a
+    /// slot free are the start of a request, and the endpoint accepts the
+    /// next packet right behind them. Bytes it leaves with the sink full
+    /// keep the endpoint parked, and they are offered again. Returns true
+    /// when `f` took bytes or the endpoint accepts again, false when no
+    /// packet waits or `f` took nothing.
     pub fn receive(&mut self, f: impl FnOnce(&[u8], &mut InSink<'_>) -> usize) -> bool {
-        let Some(n) = self.rx_pending else {
+        if !self.out.pending() {
             return false;
-        };
-        let (out, storage) = self.ep.storage();
+        }
+        let (requests, storage) = self.ep.storage();
         let mut sink = InSink {
             queue: &mut self.queue,
             storage,
         };
-        let taken = f(&out[self.rx_taken..n], &mut sink);
-        self.rx_taken += taken;
-        if self.rx_taken < n {
+        let taken = f(&requests[self.out.unparsed()], &mut sink);
+        self.out.take(taken);
+        if !self.out.drained() && !self.queue.has_slot() {
             return taken > 0;
         }
-        self.rx_consume();
+        let mps = self.mps();
+        let at = self.out.settle(self.ep.storage().0, mps);
+        self.ep.out_accept(at);
         true
     }
 
@@ -167,19 +172,13 @@ impl<E: Endpoints> Pipe<E> {
         self.configured && !self.tx_busy
     }
 
-    fn rx_consume(&mut self) {
-        self.rx_taken = 0;
-        if self.rx_pending.take().is_some() {
-            self.ep.out_accept();
-        }
-    }
-
     /// Opens a session with the bulk IN endpoint already parked on NAK: the
     /// old session's records go, so no byte of them reaches the new one,
-    /// not even inside the loader flush.
+    /// not even inside the loader flush. The old requests go with them.
     fn start_session(&mut self) {
         self.tx_busy = false;
         self.queue.clear();
+        self.out.clear();
         self.zlp_owed = false;
         self.new_session = true;
     }
@@ -192,8 +191,6 @@ impl<E: Endpoints> Pipe<E> {
         self.ctl.state = Ep0::Idle;
         self.ctl.address_pending = None;
         self.configured = false;
-        self.rx_pending = None;
-        self.rx_taken = 0;
         self.start_session();
     }
 
@@ -345,8 +342,9 @@ impl<E: Endpoints> Pipe<E> {
                     return;
                 }
                 self.rx_tog = !self.rx_tog;
-                self.ep.out_park(self.rx_tog);
-                self.rx_pending = Some(len);
+                let mps = self.mps();
+                let at = self.out.on_packet(len, mps);
+                self.ep.out_park(at, self.rx_tog);
             }
             _ => {}
         }
@@ -359,8 +357,6 @@ impl<E: Endpoints> Pipe<E> {
         self.ep.open_bulk(mps);
         self.rx_tog = false;
         self.tx_tog = false;
-        self.rx_pending = None;
-        self.rx_taken = 0;
         self.start_session();
         self.configured = true;
     }
@@ -370,7 +366,9 @@ impl<E: Endpoints> Pipe<E> {
     /// advanced ours.
     fn open_session(&mut self) {
         self.ep.in_nak();
-        self.rx_consume();
         self.start_session();
+        // The controller answers NAK until this SETUP is finished, so the
+        // OUT endpoint moves to the base with no packet on its way.
+        self.ep.out_accept(0);
     }
 }

@@ -1,7 +1,8 @@
 //! The chip-agnostic link server: pipe bytes in, engine commands down,
-//! engine events up, records out. Sans-io: the chip (or a test)
-//! feeds `on_pipe` with whatever the carrier delivered and builds records
-//! in the slots of a [`RecordSink`]; nothing here knows about USB.
+//! engine events up, records out. Sans-io: the chip (or a test) offers
+//! `on_pipe` the bytes the carrier received and not yet taken, contiguous
+//! and in place, and the server builds records in the slots of a
+//! [`RecordSink`]; nothing here knows about USB.
 
 use osc_protocol::wire::{Id, Inst};
 use osc_servo_abi::baud::BaudRate;
@@ -58,8 +59,8 @@ struct AdapterState {
     uptime_ticks: u64,
 }
 
-/// Everything but the inbound buffer, so a request borrowed from it can
-/// drive the rest.
+/// Everything but the breach flag, so a request borrowed from the pipe's
+/// bytes can drive the rest.
 struct Core {
     features: u16,
     /// The bus mode (link sec 5), `MODE_OSC` until a SET_BUS moves it.
@@ -69,8 +70,6 @@ struct Core {
 }
 
 pub struct LinkServer {
-    rx: [u8; MAX_REQUEST],
-    rx_len: usize,
     /// A framing breach (link sec 3.3) left the stream without a resync
     /// point: every pipe byte is ignored until the next session.
     breached: bool,
@@ -89,8 +88,6 @@ impl LinkServer {
             0
         };
         Self {
-            rx: [0; MAX_REQUEST],
-            rx_len: 0,
             breached: false,
             core: Core {
                 features: features
@@ -126,26 +123,28 @@ impl LinkServer {
         self.core.adapter.req.take()
     }
 
-    /// A new host session opened on the pipe (link sec 2): drop the
-    /// half-parsed inbound record and cancel the outstanding op, so the new
-    /// session finds the bus free and in osc mode (the cancel returns a
-    /// non-osc rate to 500000). The carrier drops its own unsent bytes.
+    /// A new host session opened on the pipe (link sec 2): cancel the
+    /// outstanding op, so the new session finds the bus free and in osc mode
+    /// (the cancel returns a non-osc rate to 500000). The carrier drops its
+    /// own unsent bytes and the start of a request it holds.
     /// Adapter state (rails, diag, uptime) and the engine's fleet-facing
     /// state are the bus's, not the session's, and persist.
     pub fn reset_session<P: Providers>(&mut self, bus: &mut HostBus<P>) {
-        self.rx_len = 0;
         self.breached = false;
         self.core.active = None;
         self.core.mode = rec::MODE_OSC;
         bus.cancel();
     }
 
-    /// Feed bytes as the pipe delivered them (any framing) and return how
-    /// many were taken. Complete requests drive the engine and answer into
-    /// `sink`. A request is taken only while `sink` has a slot for its
-    /// answer (link sec 3.2), so the server stops short when the sink is
-    /// full and the caller offers the rest again once records drain. After
-    /// a framing breach every byte is taken and ignored.
+    /// Serves the whole requests at the front of `bytes` and returns how
+    /// many bytes it took. `bytes` are the pipe's bytes not yet taken, in the
+    /// order received, and they are parsed where they are. A request drives
+    /// the engine and answers into `sink`, and it is taken only while `sink`
+    /// has a slot for its answer (link sec 3.2). The server stops short at a
+    /// request the sink has no slot for, or at the start of a request whose
+    /// rest has not arrived. The caller offers the bytes left again, with
+    /// the rest of the request behind them. After a framing breach every
+    /// byte is taken and ignored.
     pub fn on_pipe<P: Providers>(
         &mut self,
         bytes: &[u8],
@@ -158,10 +157,13 @@ impl LinkServer {
                 return taken;
             };
             let (n, record) = self.take(&bytes[taken..], bus, out);
-            taken += n;
             if record > 0 {
                 sink.commit(record);
             }
+            if n == 0 {
+                return taken;
+            }
+            taken += n;
         }
         bytes.len()
     }
@@ -229,47 +231,31 @@ impl LinkServer {
         }
     }
 
-    /// Takes `bytes` up to the end of one request and serves it once whole.
-    /// Returns the bytes taken and the length of the record built in `out`,
-    /// 0 for none.
+    /// Serves the request at the front of `bytes` if it is whole. Returns
+    /// the bytes it took, 0 while the request is not whole, and the length
+    /// of the record built in `out`, 0 for none.
     fn take<P: Providers>(
         &mut self,
         bytes: &[u8],
         bus: &mut HostBus<P>,
         out: &mut [u8],
     ) -> (usize, usize) {
-        let mut n = 0;
-        if self.rx_len < 2 {
-            n = (2 - self.rx_len).min(bytes.len());
-            self.hold(&bytes[..n]);
-            if self.rx_len < 2 {
-                return (n, 0);
-            }
-            let len = tinyslice::get_le_bytes(&self.rx[..2]) as usize;
-            if len < HEADER - 2 || 2 + len > MAX_REQUEST {
-                self.rx_len = 0;
-                self.breached = true;
-                return (n, error(out, SEQ_NONE, KIND_NONE, rec::ERR_FRAMING));
-            }
+        let Some(len) = bytes.get(..2) else {
+            return (0, 0);
+        };
+        let len = tinyslice::get_le_bytes(len) as usize;
+        if len < HEADER - 2 || 2 + len > MAX_REQUEST {
+            self.breached = true;
+            return (2, error(out, SEQ_NONE, KIND_NONE, rec::ERR_FRAMING));
         }
-        let end = 2 + tinyslice::get_le_bytes(&self.rx[..2]) as usize;
-        let m = (end - self.rx_len).min(bytes.len() - n);
-        self.hold(&bytes[n..n + m]);
-        n += m;
-        if self.rx_len < end {
-            return (n, 0);
-        }
-        self.rx_len = 0;
-        let seq = tinyslice::get_le_bytes(&self.rx[3..5]) as u16;
+        let Some(request) = bytes.get(..2 + len) else {
+            return (0, 0);
+        };
+        let seq = tinyslice::get_le_bytes(&request[3..5]) as u16;
         let record = self
             .core
-            .request(self.rx[2], seq, &self.rx[HEADER..end], bus, out);
-        (n, record)
-    }
-
-    fn hold(&mut self, bytes: &[u8]) {
-        self.rx[self.rx_len..self.rx_len + bytes.len()].copy_from_slice(bytes);
-        self.rx_len += bytes.len();
+            .request(request[2], seq, &request[HEADER..], bus, out);
+        (request.len(), record)
     }
 }
 
@@ -747,7 +733,7 @@ mod tests {
         r.pump();
         r.send(&req(OSC_DEADLINE, 2, &500u16.to_le_bytes()));
         r.pump();
-        r.server.reset_session(&mut r.bus);
+        r.reset_session();
         r.take();
         r.send(&req(GET_INFO, 0, &[]));
         let [Resp::Done { result, .. }] = &r.take()[..] else {
@@ -1320,7 +1306,7 @@ mod tests {
             assert!(r.take().is_empty());
             assert!(r.wire.log().is_empty(), "nothing reached the wire");
 
-            r.server.reset_session(&mut r.bus);
+            r.reset_session();
             r.send(&req(GET_INFO, 4, &[]));
             assert!(matches!(r.take()[..], [Resp::Done { seq: 4, .. }]));
         }
@@ -1331,7 +1317,7 @@ mod tests {
         let mut r = rig();
         let bytes = ping(7, 5);
         r.send(&bytes[..3]);
-        r.server.reset_session(&mut r.bus);
+        r.reset_session();
         r.send(&req(GET_INFO, 0, &[]));
         assert!(matches!(r.take()[..], [Resp::Done { kind: GET_INFO, .. }]));
         assert!(r.wire.log().is_empty(), "the fragment never submitted");
@@ -1342,7 +1328,7 @@ mod tests {
         let mut r = rig();
         r.send(&ping(0x1234, 5));
         r.bus.on_tx_complete();
-        r.server.reset_session(&mut r.bus);
+        r.reset_session();
         // The old reply lands after the cancel: nobody collects it.
         r.ring.frame(&sealed_status(5, ResultCode::Ok, &[7, 0, 1]));
         r.pump();
@@ -1380,7 +1366,7 @@ mod tests {
     fn new_session_cuts_a_frame_still_on_the_wire() {
         let mut r = rig();
         r.send(&ping(1, 5));
-        r.server.reset_session(&mut r.bus);
+        r.reset_session();
         assert_eq!(r.wire.log().last(), Some(&WireOp::Release));
         // The cut frame's TC lands late and changes nothing.
         r.bus.on_tx_complete();
@@ -1399,8 +1385,8 @@ mod tests {
         assert_eq!(r.take().len(), 1, "the arm's ack reached the old session");
 
         // Bus reset then SET_CONFIGURATION: two resets, one cancel.
-        r.server.reset_session(&mut r.bus);
-        r.server.reset_session(&mut r.bus);
+        r.reset_session();
+        r.reset_session();
         r.ring
             .frame(&sealed_status(5, ResultCode::Stream, &[0, 0, 1, 0, 8, 8]));
         r.pump();
@@ -1414,7 +1400,7 @@ mod tests {
         let mut r = rig();
         r.send(&req(RAILS, 1, &[0b01, 0b11]));
         r.server.take_adapter_request();
-        r.server.reset_session(&mut r.bus);
+        r.reset_session();
         r.take();
         r.send(&req(RAILS, 0, &[0, 0]));
         assert_eq!(
@@ -1722,7 +1708,7 @@ mod tests {
     fn new_session_returns_the_bus_to_osc_mode() {
         let mut r = tb_rig();
         to_tinyboot(&mut r, 115_200);
-        r.server.reset_session(&mut r.bus);
+        r.reset_session();
         let i = info(&mut r);
         assert_eq!((i.mode, i.bps), (MODE_OSC, 500_000));
         r.send(&tb_req(1, EXPECT_ONE, 5_000, &[1]));

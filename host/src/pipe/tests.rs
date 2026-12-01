@@ -6,11 +6,14 @@ use std::vec::Vec;
 
 use osc_adapter_link::record::{self as rec, ADAPTER_IAP};
 use osc_adapter_link::usb::{PID, USB_REQ_OPEN_SESSION, VID};
+use osc_protocol::buf::FrameBuf;
+use osc_protocol::build;
+use osc_protocol::wire::{Id, Inst, Opcode};
 
 use super::*;
-use crate::link::{AdapterRequest, MAX_RESPONSE, RecordSink};
-use crate::testutil::link::{Resp, req, rig};
-use crate::testutil::{EpOp, FakeEndpoints};
+use crate::link::{AdapterRequest, MAX_REQUEST, MAX_RESPONSE, RecordSink};
+use crate::testutil::link::{Resp, Rig, req, rig};
+use crate::testutil::{EpOp, FakeEndpoints, WireOp};
 use crate::traits::UsbEvent;
 
 const UID: [u32; 3] = [0x0123_4567, 0x89AB_CDEF, 0xDEAD_BEEF];
@@ -153,6 +156,19 @@ fn send(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints, bytes: &[u8]) -> Vec<(V
 fn arm(p: &mut Pipe<FakeEndpoints>, bytes: &[u8]) {
     queue(p, bytes);
     p.send_packet();
+}
+
+/// One whole request of `len` bytes, `len` 5 or more.
+fn request(seq: u16, len: usize) -> Vec<u8> {
+    req(rec::GET_INFO, seq, &vec![0x5A; len - 5])
+}
+
+/// The toggle of the last OUT park since the last clear.
+fn parked_on(ep: &FakeEndpoints) -> Option<bool> {
+    ep.log().iter().rev().find_map(|op| match op {
+        EpOp::OutPark { data1, .. } => Some(*data1),
+        _ => None,
+    })
 }
 
 /// The bytes of the OUT packet waiting, if any, and the endpoint let go.
@@ -329,9 +345,9 @@ fn get_configuration_reports_the_configuration() {
 /// Moves both bulk toggles to DATA1: one OUT packet received, one IN
 /// packet sent.
 fn toggles_at_data1(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) {
-    ep.host_out(&[0xAB], true);
+    ep.host_out(&request(1, 5), true);
     p.poll();
-    assert_eq!(take_out(p), Some(vec![0xAB]));
+    assert_eq!(take_out(p), Some(request(1, 5)));
     assert_eq!(send(p, ep, &[1]), [(vec![1], false)]);
 }
 
@@ -354,12 +370,9 @@ fn set_configuration_opens_a_session_and_resets_both_toggles() {
         assert!(p.take_new_session());
         assert_eq!(send(&mut p, &ep, &[2]), [(vec![2], false)], "IN on DATA0");
         ep.clear();
-        ep.host_out(&[0xCD], true);
+        ep.host_out(&request(2, 5), true);
         p.poll();
-        assert!(
-            ep.log().contains(&EpOp::OutPark { data1: true }),
-            "OUT took DATA0"
-        );
+        assert_eq!(parked_on(&ep), Some(true), "OUT took DATA0");
     }
 }
 
@@ -367,13 +380,13 @@ fn set_configuration_opens_a_session_and_resets_both_toggles() {
 fn open_session_opens_a_session_and_keeps_both_toggles() {
     let (mut p, ep) = enumerated(true);
     toggles_at_data1(&mut p, &ep);
-    ep.host_out(&[0xDD], true);
+    ep.host_out(&request(2, 5), true);
     p.poll();
     take_out(&mut p);
     // An IN packet armed on DATA1 and never taken, an OUT packet taken on
     // DATA0 and never read.
     arm(&mut p, &[3; 20]);
-    ep.host_out(&[0xEE], true);
+    ep.host_out(&request(3, 5), true);
     p.poll();
     let ops = control_write(&mut p, &ep, setup(0x41, USB_REQ_OPEN_SESSION, 0, 0, 0));
     assert_eq!(
@@ -382,8 +395,8 @@ fn open_session_opens_a_session_and_keeps_both_toggles() {
         "the IN packet in flight is dropped"
     );
     assert!(
-        ops.contains(&EpOp::OutAccept),
-        "the unread OUT packet is dropped"
+        ops.contains(&EpOp::OutAccept { offset: 0 }),
+        "the unread OUT packet is dropped, the endpoint back at the base"
     );
     assert!(!ops.iter().any(|op| matches!(op, EpOp::OpenBulk(_))));
     assert!(p.take_new_session());
@@ -394,10 +407,11 @@ fn open_session_opens_a_session_and_keeps_both_toggles() {
         "the unacked IN never advanced the toggle"
     );
     ep.clear();
-    ep.host_out(&[0xCD], true);
+    ep.host_out(&request(4, 5), true);
     p.poll();
-    assert!(
-        ep.log().contains(&EpOp::OutPark { data1: false }),
+    assert_eq!(
+        parked_on(&ep),
+        Some(false),
         "OUT took DATA1, the toggle after the dropped packet's"
     );
 }
@@ -419,10 +433,17 @@ fn a_duplicate_out_packet_is_ignored() {
     );
     assert_eq!(take_out(&mut p), None, "a duplicate delivered");
     ep.clear();
-    ep.host_out(&[0x22], true);
+    ep.host_out(&request(1, 5), true);
     p.poll();
-    assert_eq!(ep.log()[0], EpOp::OutPark { data1: true });
-    assert_eq!(take_out(&mut p), Some(vec![0x22]));
+    assert_eq!(
+        ep.log()[0],
+        EpOp::OutPark {
+            offset: 8,
+            data1: true
+        },
+        "written over the duplicate, parked behind it"
+    );
+    assert_eq!(take_out(&mut p), Some(request(1, 5)));
 }
 
 #[test]
@@ -436,22 +457,16 @@ fn clear_feature_resets_the_named_toggle() {
         "IN back on DATA0"
     );
     ep.clear();
-    ep.host_out(&[0x33], true);
+    ep.host_out(&request(1, 5), true);
     p.poll();
-    assert!(
-        ep.log().contains(&EpOp::OutPark { data1: false }),
-        "OUT untouched, it took DATA1"
-    );
+    assert_eq!(parked_on(&ep), Some(false), "OUT untouched, it took DATA1");
     take_out(&mut p);
 
     control_write(&mut p, &ep, setup(0x02, 1, 0, 0x01, 0));
     ep.clear();
-    ep.host_out(&[0x44], true);
+    ep.host_out(&request(2, 5), true);
     p.poll();
-    assert!(
-        ep.log().contains(&EpOp::OutPark { data1: true }),
-        "OUT back on DATA0"
-    );
+    assert_eq!(parked_on(&ep), Some(true), "OUT back on DATA0");
     assert_eq!(send(&mut p, &ep, &[6]), [(vec![6], true)], "IN untouched");
 }
 
@@ -518,25 +533,353 @@ fn records_leave_in_order_across_the_queue_wrap() {
 }
 
 #[test]
-fn an_out_packet_stays_parked_until_every_byte_is_taken() {
+fn an_out_packet_stays_parked_while_the_sink_is_full() {
     let (mut p, ep) = enumerated(true);
-    ep.host_out(&[0x55; 9], true);
+    let two = [request(1, 5), request(2, 9)].concat();
+    ep.host_out(&two, true);
     p.poll();
+    while try_queue(&mut p, &[0xEE; MAX_RESPONSE]) {}
     ep.clear();
     assert!(!p.receive(|_, _| 0), "nothing taken");
-    let mut got = Vec::new();
     assert!(p.receive(|bytes, _| {
-        got.extend_from_slice(&bytes[..4]);
-        4
+        assert_eq!(bytes, two);
+        5
     }));
     assert!(ep.log().is_empty(), "the endpoint stays parked");
+    let mut got = Vec::new();
     assert!(p.receive(|bytes, _| {
         got.extend_from_slice(bytes);
         bytes.len()
     }));
-    assert_eq!(got, [0x55; 9], "the rest offered again");
-    assert_eq!(ep.log(), [EpOp::OutAccept]);
+    assert_eq!(got, request(2, 9), "the rest offered again, in place");
+    assert_eq!(ep.log(), [EpOp::OutAccept { offset: 0 }]);
     assert!(!p.receive(|_, _| panic!("no packet waits")));
+}
+
+// --- the request buffer -------------------------------------------------------
+
+/// Sends `bytes` as one OUT packet, and the server takes the requests in
+/// it, the host reading records whenever the queue is full.
+fn host_sends(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints, r: &mut Rig, bytes: &[u8]) {
+    ep.host_out(bytes, true);
+    p.poll();
+    while take_pending(p, r) {
+        assert!(p.can_send(), "a full queue has records to send");
+        p.send_packet();
+        host_takes(p, ep);
+    }
+}
+
+/// A DONE of a whole slot on no request, to fill the queue with.
+fn filler() -> Vec<u8> {
+    let mut v = vec![0; MAX_RESPONSE];
+    let n = rec::done(&mut v, rec::SEQ_NONE, rec::GET_INFO, |r| {
+        let n = MAX_RESPONSE - 6;
+        r[..n].fill(0xEE);
+        n
+    })
+    .len();
+    assert_eq!(n, MAX_RESPONSE);
+    v
+}
+
+/// The DONE and ERROR records the host read, as their seqs in order,
+/// fillers left out.
+fn answered(ep: &FakeEndpoints) -> Vec<u16> {
+    records(&ep.host_in().concat())
+        .iter()
+        .filter_map(|r| match Resp::parse(r) {
+            Resp::Done { seq, .. } | Resp::Error { seq, .. } => {
+                (seq != rec::SEQ_NONE).then_some(seq)
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+/// Cuts a record stream at its length fields.
+fn records(stream: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < stream.len() {
+        let len = 2 + u16::from_le_bytes([stream[at], stream[at + 1]]) as usize;
+        out.push(stream[at..at + len].to_vec());
+        at += len;
+    }
+    out
+}
+
+#[test]
+fn full_packets_continue_a_record_in_place() {
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        let mut r = rig();
+        // A request of 3.5 packets behind a small one: every packet but the
+        // last ends inside it.
+        let stream = [request(1, 9), request(2, MAX_REQUEST.min(mps * 7 / 2))].concat();
+        ep.clear();
+        for packet in stream.chunks(mps) {
+            host_sends(&mut p, &ep, &mut r, packet);
+        }
+        let accepts: Vec<usize> = ep
+            .log()
+            .iter()
+            .filter_map(|op| match op {
+                EpOp::OutAccept { offset } => Some(*offset),
+                _ => None,
+            })
+            .collect();
+        let n = stream.len().div_ceil(mps);
+        let mut want: Vec<usize> = (1..n).map(|i| i * mps).collect();
+        want.push(0);
+        assert_eq!(accepts, want, "each packet behind the last, mps {mps}");
+        drain(&mut p, &ep);
+        assert_eq!(answered(&ep), [1, 2]);
+    }
+}
+
+#[test]
+fn a_record_split_at_a_short_packet_is_made_contiguous() {
+    for (hs, _) in SPEEDS {
+        for cut in 1..40 {
+            let (mut p, ep) = enumerated(hs);
+            let mut r = rig();
+            let stream = [request(1, 7), request(2, 40)].concat();
+            ep.clear();
+            host_sends(&mut p, &ep, &mut r, &stream[..cut]);
+            // The fake refuses an address the request start is not right
+            // ahead of.
+            assert!(ep.out_accepting(), "cut {cut}");
+            host_sends(&mut p, &ep, &mut r, &stream[cut..]);
+            drain(&mut p, &ep);
+            assert_eq!(answered(&ep), [1, 2], "cut {cut}");
+        }
+    }
+}
+
+#[test]
+fn a_record_start_with_no_packet_of_room_behind_it_moves_to_the_base() {
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        let mut r = rig();
+        // Requests just longer than a packet: no packet ends on a request
+        // until long past the buffer's end.
+        let size = (mps + 1).min(MAX_REQUEST - 3);
+        let count = 2 * REQUEST_BUFFER_LEN / size;
+        let stream: Vec<u8> = (0..count as u16)
+            .flat_map(|seq| request(seq, size))
+            .collect();
+        ep.clear();
+        let mut sent = 0;
+        let mut back = 0;
+        while sent < stream.len() {
+            let n = mps.min(stream.len() - sent);
+            host_sends(&mut p, &ep, &mut r, &stream[sent..sent + n]);
+            sent += n;
+            if ep.log().contains(&EpOp::OutPark {
+                offset: 0,
+                data1: false,
+            }) || ep.log().contains(&EpOp::OutPark {
+                offset: 0,
+                data1: true,
+            }) {
+                back += 1;
+            }
+            ep.clear();
+            drain(&mut p, &ep);
+        }
+        assert!(back >= 1, "mps {mps}");
+        let seqs = answered(&ep);
+        assert_eq!(seqs, (0..count as u16).collect::<Vec<_>>(), "mps {mps}");
+    }
+}
+
+#[test]
+fn bytes_behind_the_write_address_survive_a_refused_packet() {
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        let mut r = rig();
+        while try_queue(&mut p, &filler()) {}
+        // A whole request and the start of the next, both still in use
+        // while the sink is full.
+        let stream = [request(1, 9), request(2, 20)].concat();
+        ep.host_out(&stream[..14], true);
+        p.poll();
+        // The fake refuses a park address whose room holds bytes in use;
+        // the host's retry while the endpoint is on NAK goes there.
+        ep.host_out_refused(&vec![0xFF; mps]);
+        drain(&mut p, &ep);
+        ep.clear();
+        p.receive(|bytes, sink| r.server.on_pipe(bytes, &mut r.bus, sink));
+        ep.host_out(&stream[14..], true);
+        p.poll();
+        p.receive(|bytes, sink| r.server.on_pipe(bytes, &mut r.bus, sink));
+        ep.clear();
+        drain(&mut p, &ep);
+        assert_eq!(answered(&ep), [1, 2], "mps {mps}");
+    }
+}
+
+/// A NOREPLY WRITE to servo 5 of `data` as an OSC_EXCHANGE request, and
+/// the frame it puts on the bus behind the break.
+fn noreply_write(seq: u16, data: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let inst = Inst::instruction(Opcode::Write, Inst::FLAG_NOREPLY);
+    let mut payload = [0u8; 256];
+    let n = build::write(&mut payload, 0x0100, data).unwrap();
+    let mut body = vec![0, 5, inst.as_byte(), 0, 0, 0, 0];
+    body.extend_from_slice(&payload[..n]);
+    let mut frame = FrameBuf::<264>::new();
+    frame.start(Id::new(5), inst);
+    frame.payload_mut()[..n].copy_from_slice(&payload[..n]);
+    let frame = frame.finish(n).unwrap().seal()[1..].to_vec();
+    (req(rec::OSC_EXCHANGE, seq, &body), frame)
+}
+
+/// Requests of every size the link takes, cut into packets anywhere, with
+/// the queue, the host's reads and the bus each running at their own pace:
+/// the bus sees exactly the frames requested, in order, and every request
+/// is answered once, in order of arrival. The fake refuses an OUT address
+/// off a word, one without a packet of room, one the start of a request is
+/// not right ahead of, and a park address over bytes in use.
+#[test]
+fn the_bus_sees_every_frame_requested_whatever_the_packets() {
+    let (steps, seeds) = if cfg!(miri) {
+        (1_500, &[7u32][..])
+    } else {
+        (20_000, &[7, 0x9E37_79B9, 0xC0FF_EE11][..])
+    };
+    for (hs, mps) in SPEEDS {
+        for &seed in seeds {
+            let (mut p, ep) = enumerated(hs);
+            let mut r = rig();
+            let mut rng = XorShift(seed);
+            // The host's bytes not yet sent, the frames it asked for, the
+            // seqs in the order it sent them, the bus request it waits on.
+            let mut unsent: Vec<u8> = Vec::new();
+            let mut frames: Vec<Vec<u8>> = Vec::new();
+            let mut sent: Vec<u16> = Vec::new();
+            let mut bus_seq: Option<u16> = None;
+            let mut seq = 0u16;
+            // What the bus and the host saw.
+            let mut wire: Vec<Vec<u8>> = Vec::new();
+            let mut in_flight = false;
+            let mut stream = Vec::new();
+            let mut read = 0;
+            let mut got: Vec<u16> = Vec::new();
+            let mut bus_seqs: Vec<u16> = Vec::new();
+            let (mut continued, mut at_base) = (0, 0);
+            let mut i = 0;
+            while i < steps || got.len() < sent.len() {
+                i += 1;
+                assert!(i < 20 * steps, "the walk never settles");
+                // Phases of long requests in full packets, which run the
+                // buffer to its end with a request start left each time.
+                let long = i / 1000 % 2 == 1;
+                match rng.below(100) {
+                    0..15 if i < steps && unsent.len() < 4 * MAX_REQUEST => {
+                        seq = seq.wrapping_add(1) % rec::SEQ_NONE;
+                        if bus_seq.is_none() && rng.below(3) == 0 {
+                            let len = 1 + rng.below(250) as usize;
+                            let data: Vec<u8> = (0..len).map(|i| (i as u16 ^ seq) as u8).collect();
+                            let (request, frame) = noreply_write(seq, &data);
+                            unsent.extend_from_slice(&request);
+                            frames.push(frame);
+                            bus_seq = Some(seq);
+                            bus_seqs.push(seq);
+                        } else {
+                            let len = if long {
+                                300 + rng.below((MAX_REQUEST - 299) as u32) as usize
+                            } else if rng.below(8) == 0 {
+                                5 + rng.below((MAX_REQUEST - 4) as u32) as usize
+                            } else {
+                                5 + rng.below(60) as usize
+                            };
+                            unsent.extend_from_slice(&request(seq, len));
+                        }
+                        sent.push(seq);
+                    }
+                    15..40
+                        if ep.out_accepting()
+                            && !unsent.is_empty()
+                            && (!long || i >= steps || unsent.len() >= mps) =>
+                    {
+                        let n = if !long && rng.below(4) == 0 {
+                            1 + rng.below(mps as u32) as usize
+                        } else {
+                            mps
+                        };
+                        let n = n.min(unsent.len());
+                        let packet: Vec<u8> = unsent.drain(..n).collect();
+                        ep.host_out(&packet, true);
+                        p.poll();
+                    }
+                    40..60 => {
+                        p.receive(|bytes, sink| r.server.on_pipe(bytes, &mut r.bus, sink));
+                    }
+                    60..70 => r.server.pump(&mut r.bus, &mut p.sink()),
+                    70..80 if p.can_send() => p.send_packet(),
+                    80..90 if ep.in_armed() => host_takes(&mut p, &ep),
+                    90.. if in_flight => {
+                        r.bus.on_tx_complete();
+                        in_flight = false;
+                    }
+                    _ => {}
+                }
+                for op in r.wire.log() {
+                    if let WireOp::Send(bytes) = op {
+                        assert!(!in_flight, "one frame at a time");
+                        wire.push(bytes);
+                        in_flight = true;
+                    }
+                }
+                r.wire.clear();
+                for op in ep.log() {
+                    match op {
+                        EpOp::OutAccept { offset } if offset > 0 => continued += 1,
+                        EpOp::OutPark { offset: 0, .. } => at_base += 1,
+                        _ => {}
+                    }
+                }
+                ep.clear();
+                let host = ep.host_in();
+                for packet in &host[read..] {
+                    stream.extend_from_slice(packet);
+                }
+                read = host.len();
+                while stream.len() >= 2 {
+                    let len = 2 + u16::from_le_bytes([stream[0], stream[1]]) as usize;
+                    if stream.len() < len {
+                        break;
+                    }
+                    let record: Vec<u8> = stream.drain(..len).collect();
+                    let (Resp::Done { seq, .. } | Resp::Error { seq, .. }) = Resp::parse(&record)
+                    else {
+                        panic!("a FRAME on a NOREPLY write");
+                    };
+                    if Some(seq) == bus_seq {
+                        bus_seq = None;
+                    }
+                    got.push(seq);
+                }
+            }
+            assert_eq!(wire, frames, "mps {mps} seed {seed}");
+            // Every request answered once: the immediate ones in the order
+            // sent, the bus ones in theirs.
+            let pos = |s: &u16| sent.iter().position(|x| x == s).unwrap();
+            let mut all = got.clone();
+            all.sort_by_key(pos);
+            assert_eq!(all, sent, "each once");
+            let (bus, immediate): (Vec<u16>, Vec<u16>) =
+                got.iter().partition(|s| bus_seqs.contains(s));
+            assert_eq!(bus, bus_seqs);
+            assert!(immediate.windows(2).all(|w| pos(&w[0]) < pos(&w[1])));
+            if !cfg!(miri) {
+                assert!(wire.len() > 30, "frames: {}", wire.len());
+                assert!(continued > 500, "continued in place: {continued}");
+                assert!(at_base > 30, "back at the base: {at_base}");
+            }
+        }
+    }
 }
 
 /// The three ways a session opens, from an enumerated pipe.
@@ -791,9 +1134,9 @@ fn a_packet_of_requests_is_answered_in_full_through_the_queue() {
 
 /// Offers the waiting OUT packet to the server once. Returns true while
 /// part of it still waits.
-fn take_pending(p: &mut Pipe<FakeEndpoints>, r: &mut crate::testutil::link::Rig) -> bool {
+fn take_pending(p: &mut Pipe<FakeEndpoints>, r: &mut Rig) -> bool {
     p.receive(|bytes, sink| r.server.on_pipe(bytes, &mut r.bus, sink));
-    p.rx_pending.is_some()
+    p.out.pending()
 }
 
 /// A small deterministic generator for the walk.
