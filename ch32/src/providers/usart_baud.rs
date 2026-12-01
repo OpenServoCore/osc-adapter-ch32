@@ -3,7 +3,7 @@
 //! 144 MHz, and all sit above the V305's USARTDIV >= 1 floor (BRR >= 16).
 
 use ch32_metapac::USART3;
-use osc_host::link::record::TB_RATES;
+use osc_adapter_link::record::TB_RATES;
 use osc_servo_abi::baud::BaudRate;
 
 use crate::hal::rcc::PCLK1_HZ;

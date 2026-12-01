@@ -2,11 +2,13 @@
 //! drains, served off the engine's side door. A same-shaped stub without
 //! `bench`, so the server carries no cfg.
 
+use osc_adapter_link::record;
+
 use crate::engine::shape::InvalidReason;
 use crate::engine::{HostBus, SubmitError};
 use crate::traits::{EdgeCapture, Providers};
 
-use super::record;
+use super::DRAIN_MAX;
 use super::server::RecordSink;
 
 enum Op<'a> {
@@ -56,9 +58,9 @@ pub(super) fn handle<P: Providers>(
     };
     let res = match op {
         Op::Drain(max) => {
-            let max = (max as usize).min(record::DRAIN_MAX);
-            let mut falls = [0u16; record::DRAIN_MAX];
-            let mut rises = [0u16; record::DRAIN_MAX];
+            let max = (max as usize).min(DRAIN_MAX);
+            let mut falls = [0u16; DRAIN_MAX];
+            let mut rises = [0u16; DRAIN_MAX];
             // Rises snapshot FIRST: an edge pair landing between the two
             // ring reads then tears as fall-now/rise-later, and the client
             // defers the surplus falls until their rises drain (the wire
@@ -103,7 +105,9 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    use super::super::record::*;
+    use osc_adapter_link::record::*;
+
+    use crate::link::{DRAIN_MAX, WIRE_BURST_STREAM_MAX};
     use crate::testutil::WireOp;
     use crate::testutil::link::{Resp, ping, req, rig};
 

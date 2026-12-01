@@ -17,7 +17,7 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use osc_host::link::record::{self, Diag};
+use osc_adapter_link::record::{self, Diag};
 
 use crate::hal::{pfic, rcc};
 

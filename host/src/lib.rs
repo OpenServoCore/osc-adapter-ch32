@@ -4,7 +4,8 @@
 //! Depends on the foundation row only; sans-io, alloc-free, no statics -
 //! multi-instance by construction. The engine schedules the wire (one
 //! outstanding command, every protocol deadline runs here, never
-//! client-side); link wraps the engine's vocabulary into pipe records.
+//! client-side); the link server turns the requests and records of
+//! `osc-adapter-link` into engine commands and back.
 //!
 //! The provider traits deliberately mirror the servo shapes without sharing
 //! code: consumer-owned interfaces (driver-pattern sec 5.1) plus the
