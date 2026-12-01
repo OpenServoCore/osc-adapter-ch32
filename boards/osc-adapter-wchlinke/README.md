@@ -1,38 +1,22 @@
 # osc-adapter-wchlinke
 
-The osc bus adapter runs on a stock WCH-LinkE (CH32V305FBP6). One physical
-dongle plays two roles, and you flip between them entirely over USB - no
-second probe, no button, no soldering:
+The osc adapter image for a stock WCH-LinkE (CH32V305FBP6, board revision R0-1v3). One dongle has two roles and switches between them over USB alone. Neither direction needs a second probe, a button or a soldering iron.
 
-- **Stock WCH-LinkE probe** (`1a86:8010` RV mode): flashes and debugs targets
-  with `wlink`, provides SDI print, powers the DUT rails.
-- **osc adapter** (`1209:0001`): the osc-host instrument this crate builds -
-  bus scheduling, rail control, bench tooling via `osc-bus`.
+- **Stock WCH-LinkE probe** (`1a86:8010`, RV mode). It flashes and debugs targets with `wlink`, gives SDI print and powers the target's rails.
+- **osc adapter** (`1209:0001`). The image this crate builds. It runs the servo bus, switches the rails and serves the bench instrument requests of the link (wire operations and edge capture).
 
-## How the flip works
+## How the switch works
 
-The CH32V305's factory ISP is unreachable on this package, but WCH's LinkE
-firmware ships as an 8 KB IAP loader (flash `0x0000`, USB `4348:55e0`) plus
-an APP image at `0x2000`. Both the stock firmware and this adapter are APP
-images under that same preserved loader:
+The CH32V305's factory ISP cannot be reached on this package. WCH's LinkE firmware is an 8 KB IAP loader (flash `0x0000`, USB `4348:55e0`) plus an APP image at `0x2000`. The stock firmware and this adapter are both APP images under that same loader, and neither direction erases the loader.
 
-- The loader jumps to the APP only when the APP-validity words sit at image
-  offsets `0x50`/`0x54` (`0x12345678` / `0x39373533`) AND its arm flag
-  (byte 5 of the `@WCH` signature at `0x08037F08`) reads `0x5A`. This crate
-  plants the validity words through vector-table entries 20/21 (`src/main.rs`;
-  CI gates the placement via `ci/check-iap-header.sh`).
-- Flashing through the loader re-arms the flag automatically, so a freshly
-  flashed APP boots on the next reset without any manual step.
+- The loader jumps to the APP only when the APP validity words sit at image offsets `0x50` and `0x54` (`0x12345678` and `0x39373533`) and its arm flag (byte 5 of the `@WCH` signature at `0x08037F08`) reads `0x5A`. This crate places the validity words through vector-table entries 20 and 21 (`src/main.rs`). `ci/check-iap-header.sh` checks the placement in CI.
+- Flashing through the loader arms the flag again, so a freshly flashed APP boots on the next reset with no manual step.
 
-## Tooling (one-time setup)
+## Tools (one-time setup)
 
-- **wlink-iap** - cjacker's IAP flasher: <https://github.com/cjacker/wlink-iap>
-  (`make && sudo make install`, or keep the binary on PATH).
-- **Stock firmware image** - `FIRMWARE_CH32V305.bin`, extracted from WCH's
-  [WCH-LinkUtility](https://www.wch.cn/downloads/WCH-LinkUtility_ZIP.html)
-  install directory (the utility bundles per-probe firmware; v2.22 known
-  good). Community mirrors exist but treat wch.cn as authoritative.
-- **Adapter image** - build from this crate:
+- **wlink-iap**, the IAP flasher by cjacker: <https://github.com/cjacker/wlink-iap> (`make && sudo make install`, or keep the binary on `PATH`).
+- **Stock firmware image**, `FIRMWARE_CH32V305.bin`. It is in the install directory of WCH's [WCH-LinkUtility](https://www.wch.cn/downloads/WCH-LinkUtility_ZIP.html), which bundles the firmware of each probe. Version 2.22 is known good. Community mirrors exist, but wch.cn is the authoritative source.
+- **Adapter image**, built from this crate:
 
   ```sh
   cd boards/osc-adapter-wchlinke
@@ -42,65 +26,40 @@ images under that same preserved loader:
       osc-adapter.bin
   ```
 
-  (`llvm-objcopy` ships with the Rust `llvm-tools` component; the image is
-  linked at `0x2000` under the loader - see `memory.x`.)
+  `llvm-objcopy` comes with the Rust `llvm-tools` component. The image is linked at `0x2000`, under the loader (see `memory.x`).
 
-## Adapter -> stock LinkE
-
-```sh
-osc-bus bootloader                    # adapter disarms the loader flag + resets
-                                      # device re-enumerates as 4348:55e0
-wlink-iap -f FIRMWARE_CH32V305.bin    # flash stock APP; loader re-arms itself
-```
-
-The dongle boots straight into the stock probe (`1a86:8010`). Verify with
-`wlink list`. Two gotchas after a flip:
-
-- Stock firmware boots with the **5V output OFF** (3V3 is on for SWD). If the
-  DUT's motor rail rides the LinkE 5V: `wlink set-power enable5v`.
-- No replug is needed; if the host USB stack sulks, replug is harmless.
-
-## Stock LinkE -> adapter
+## Stock LinkE to adapter
 
 ```sh
 wlink-iap -i                          # stock probe -> IAP mode (4348:55e0)
 wlink-iap -f osc-adapter.bin          # flash the adapter APP
 ```
 
-`wlink-iap -i` speaks the stock link-mode protocol to enter IAP; from the
-adapter side that door is `osc-bus bootloader` (the adapter does not implement
-the stock protocol). Verify with `osc-bus info` (enumerates as `1209:0001`).
+`wlink-iap -i` uses the stock probe's own protocol to enter IAP mode. After the flash, the dongle enumerates as `1209:0001`.
+
+## Adapter to stock LinkE
+
+The adapter does not speak the stock probe protocol. A client sends the link's `ADAPTER_IAP` request (link sec 4.3) instead. The adapter then disarms the loader's flag and resets, and the dongle comes back as the loader (`4348:55e0`). With the `osc-bus` command-line client this is `osc-bus bootloader`. Then:
+
+```sh
+wlink-iap -f FIRMWARE_CH32V305.bin    # flash the stock APP, the loader arms itself
+```
+
+The dongle boots into the stock probe (`1a86:8010`), which `wlink list` shows.
+
+- The stock firmware boots with the **5V output off** (3V3 is on for SWD). A target whose motor rail is the LinkE's 5V needs `wlink set-power enable5v`.
+- No replug is needed. A replug does no harm if the host's USB stack does not see the change.
 
 ## Bus wiring
 
-DATA is the header TX (PB10) and RX (PB11) pins tied together, plus GND:
-the adapter is full duplex and needs RX on the wire to hear replies and
-their breaks. The adapter only ever sinks the line (open-drain), so DATA
-needs a pull-up at the adapter end: 680 ohm to the header 3V3. Keep the
-3V3 rail on
-while a separately powered servo is on the bus: with the rail off the
-pull-up becomes a pull-down, and the servo reads a held low as a rescue.
+DATA is the header's TX (PB10) and RX (PB11) pins tied together, plus GND. The adapter is full duplex and needs RX on the wire to hear replies and their breaks. The adapter only ever sinks the line (open drain), so DATA needs a pull-up at the adapter end, 680 ohm to the header's 3V3. The 3V3 rail stays on while a separately powered servo is on the bus. With the rail off, the pull-up becomes a pull-down, and the servo reads the held low as a rescue pulse.
 
 ## Diagnostics
 
-`osc-bus info` also prints what the adapter recorded about its last reset: the
-RCC reset cause (PIN/POR/SFT/IWDG), the main-loop phase the reset caught,
-and the last trapped exception (mcause/mepc/mtval, with a running count).
-The record lives in a reserved RAM word block that survives resets; a
-synchronous exception records itself and resets, and an independent
-watchdog (2 s nominal) resets a hung loop, so either way the dongle
-re-enumerates on its own instead of dropping off the bus.
+The INFO record (link sec 4.1) carries what the adapter recorded about its last reset. That is the reset cause (pin, power-on, software, watchdog), the main-loop phase the reset interrupted, and the last trapped exception (`mcause`, `mepc`, `mtval`, with a running count). The record sits in a block of RAM that survives resets. A synchronous exception records itself and resets, and an independent watchdog (2 s nominal) resets a hung loop. Either way the dongle enumerates again by itself.
 
-It also prints the adapter's uptime and its reset count since the last
-power-on (kept in the same block, zeroed by a POR). After a USB drop, an
-uptime shorter than the time since the drop means the adapter restarted;
-one longer means it kept running and the host lost the link.
+INFO also carries the adapter's uptime and its count of resets since the last power-on, kept in the same block and cleared by a power-on reset. After a USB drop, an uptime shorter than the time since the drop means the adapter restarted. A longer one means it kept running and the host lost the link.
 
 ## Recovery
 
-The loader is never erased by either direction, so a broken or interrupted
-APP flash leaves the dongle in (or bootable into) IAP mode - reflash with
-`wlink-iap -f`. The loader cold-boots into IAP whenever the arm flag is
-disarmed or the APP validity words are missing. Only a full-flash corruption
-(e.g. SWD writes below `0x2000`) needs a second probe clipped to the SWD
-header to restore a full image.
+A broken or interrupted APP flash leaves the dongle in IAP mode, or bootable into it, so `wlink-iap -f` flashes it again. The loader boots into IAP mode whenever the arm flag is disarmed or the APP validity words are missing. Only a corrupted loader (for example SWD writes below `0x2000`) needs a second probe on the SWD header to restore a full image.

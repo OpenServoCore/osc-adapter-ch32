@@ -1,16 +1,19 @@
 # OSC Adapter Link
 
-The normative specification of the link between a client (the `osc-bus` CLI,
-osc-web, or anyone's own program) and an osc adapter: the device that owns
-the servo bus and runs every bus protocol deadline itself. A client never
-touches the wire. It sends requests over a reliable ordered byte pipe, and
-the adapter answers with records.
+The normative specification of the link between a client (a program on
+the USB host) and an osc adapter: the device that owns the servo bus and
+runs every bus protocol deadline itself. A client never touches the wire.
+It sends requests over a reliable ordered byte pipe, and the adapter
+answers with records.
 
 The servo bus speaks two protocols, and the adapter speaks both: the
-osc-native protocol to running servos, and
-tinyboot to servos waiting in their bootloader. Exactly one is live at a
-time (sec 5). The adapter enforces that, not the client, so a client
-written by anyone in any language cannot mix the two on the wire.
+osc-native protocol to running servos, and tinyboot to servos waiting in
+their bootloader. Exactly one is live at a time (sec 5). The adapter
+enforces that, not the client, so a client written by anyone in any
+language cannot mix the two on the wire.
+
+A bare `sec N` is a section of this document. `protocol sec N` is a section
+of the [osc-native specification](https://github.com/OpenServoCore/osc-protocol/blob/main/docs/specification.md).
 
 ## 1. Goals and non-goals
 
@@ -26,7 +29,8 @@ written by anyone in any language cannot mix the two on the wire.
    carry no meaning.
 
 Non-goals: more than one client per adapter at a time; compatibility
-between a client and an adapter built from different trees before 1.0.
+between a client and an adapter built from different source revisions
+before 1.0.
 
 ## 2. Sessions
 
