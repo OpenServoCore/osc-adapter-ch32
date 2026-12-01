@@ -431,6 +431,11 @@ struct EpState {
     host_in: RefCell<Vec<(Vec<u8>, bool)>>,
     /// The toggle the OUT endpoint's register expects (DATA1 true).
     rx_expect: Cell<bool>,
+    /// A transfer flag set together with the SETUP flag of the event at
+    /// the front of the queue, or left set once that SETUP is finished.
+    latched: Cell<Option<UsbEvent>>,
+    /// The next transfer latches its flag with the SETUP that follows.
+    latch_next: Cell<bool>,
 }
 
 /// USB controller the test plays the host on: it queues the events, the
@@ -451,10 +456,28 @@ impl FakeEndpoints {
             armed: RefCell::new(None),
             host_in: RefCell::new(Vec::new()),
             rx_expect: Cell::new(false),
+            latched: Cell::new(None),
+            latch_next: Cell::new(false),
         }))
     }
 
     pub fn event(&self, event: UsbEvent) {
+        if matches!(
+            event,
+            UsbEvent::InComplete { .. } | UsbEvent::OutComplete { .. }
+        ) {
+            assert!(
+                self.0.latched.get().is_none(),
+                "a transfer while a transfer flag is pending: the controller answers NAK"
+            );
+            if self.0.latch_next.take() {
+                if event == (UsbEvent::InComplete { ep: 1 }) {
+                    self.host_takes_armed();
+                }
+                self.0.latched.set(Some(event));
+                return;
+            }
+        }
         let opens = match event {
             UsbEvent::BusReset => true,
             UsbEvent::Setup(p) => p[..2] == [0x41, USB_REQ_OPEN_SESSION],
@@ -464,6 +487,27 @@ impl FakeEndpoints {
             self.0.out.borrow_mut().new_session();
         }
         self.0.events.borrow_mut().push_back(event);
+    }
+
+    /// The next transfer event sets its flag together with the SETUP that
+    /// follows it, as when the host completes a transfer and sends a SETUP
+    /// before the driver polls. The SETUP is served first, and the transfer
+    /// on a later poll once [`finish`](traits::Endpoints::finish) cleared
+    /// the SETUP flag alone.
+    pub fn latch_with_next_setup(&self) {
+        self.0.latch_next.set(true);
+    }
+
+    /// The host takes the armed IN packet, if any.
+    fn host_takes_armed(&self) {
+        if let Some((at, bytes, data1)) = self.0.armed.borrow_mut().take() {
+            assert_eq!(
+                self.in_bytes()[at..at + bytes.len()],
+                bytes[..],
+                "the bytes of the packet in flight changed"
+            );
+            self.0.host_in.borrow_mut().push((bytes, data1));
+        }
     }
 
     fn mps(&self) -> usize {
@@ -616,20 +660,24 @@ impl FakeEndpoints {
 
 impl traits::Endpoints for FakeEndpoints {
     fn next_event(&mut self) -> Option<UsbEvent> {
-        let event = self.0.events.borrow_mut().pop_front();
-        if event == Some(UsbEvent::InComplete { ep: 1 })
-            && let Some((at, bytes, data1)) = self.0.armed.borrow_mut().take()
+        // The SETUP flag is served ahead of a transfer flag set beside it,
+        // which stays set until its own finish.
+        let front = self.0.events.borrow().front().copied();
+        if let Some(t) = self.0.latched.get()
+            && !matches!(front, Some(UsbEvent::Setup(_)))
         {
-            assert_eq!(
-                self.in_bytes()[at..at + bytes.len()],
-                bytes[..],
-                "the bytes of the packet in flight changed"
-            );
-            self.0.host_in.borrow_mut().push((bytes, data1));
+            return Some(t);
+        }
+        let event = self.0.events.borrow_mut().pop_front();
+        if event == Some(UsbEvent::InComplete { ep: 1 }) {
+            self.host_takes_armed();
         }
         event
     }
     fn finish(&mut self, event: UsbEvent) {
+        if self.0.latched.get() == Some(event) {
+            self.0.latched.set(None);
+        }
         self.push(EpOp::Finish(event));
     }
     fn high_speed(&self) -> bool {

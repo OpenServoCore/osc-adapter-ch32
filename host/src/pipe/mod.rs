@@ -10,8 +10,8 @@
 //!
 //! The pipe is polled. [`Pipe::poll`] takes one controller event from the
 //! [`Endpoints`] provider and routes it to the matching `on_*` handler. The
-//! controller answers NAK until the provider finishes the event, so a
-//! handler's answer is armed before the host sees the endpoint again.
+//! controller answers NAK until the provider finishes a transfer event, so
+//! a handler's answer is armed before the host sees the endpoint again.
 
 mod control;
 mod in_queue;
@@ -400,9 +400,10 @@ impl<E: Endpoints> Pipe<E> {
     }
 
     /// Accepts at once if room clear of the frame last reported is there,
-    /// else parks where a refused packet hits no byte in use. The
-    /// controller answers NAK until the event in hand is finished, so the
-    /// OUT endpoint moves with no packet on its way.
+    /// else parks where a refused packet hits no byte in use. The event in
+    /// hand is a SETUP. Whether the controller answers NAK on endpoint 1
+    /// until it is finished, so that the OUT endpoint moves with no packet
+    /// on its way, is not established.
     fn accept_or_park(&mut self) {
         if !self.try_accept() {
             let at = self.out.park_room(self.mps());

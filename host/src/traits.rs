@@ -149,16 +149,20 @@ pub enum UsbEvent {
 
 /// The USB device controller as the pipe driver uses it: endpoint 0 for
 /// control transfers and one bulk pair on endpoint 1. The provider owns
-/// every buffer the controller reads or writes. While an event is taken
-/// and not yet finished, the controller answers the host with NAK, so the
-/// driver arms its answer before the host can see the endpoint again.
+/// every buffer the controller reads or writes. While a transfer event is
+/// taken and not yet finished, the controller answers the host with NAK
+/// (RM sec 22.2.1.1), so the driver arms its answer before the host can see
+/// the endpoint again. Whether the controller also answers NAK on endpoint
+/// 1 while only a SETUP's flag is set is not established.
 pub trait Endpoints {
     /// Takes the next controller event. A flag that needs no driver action
     /// (a suspend, a token the device does not use) is cleared here and
     /// gives `None`.
     fn next_event(&mut self) -> Option<UsbEvent>;
-    /// Clears the flag behind `event`. Called once the driver has armed its
-    /// answer to it.
+    /// Clears the flag behind `event`, and no other. Called once the driver
+    /// has armed its answer to it. A transfer flag set beside a SETUP's
+    /// flag stays set, and [`next_event`](Self::next_event) gives it once
+    /// the SETUP is finished.
     fn finish(&mut self, event: UsbEvent);
     /// Returns true when the link runs at high speed.
     fn high_speed(&self) -> bool;

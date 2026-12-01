@@ -139,10 +139,9 @@ impl traits::Endpoints for Endpoints {
         let r = regs();
         match event {
             UsbEvent::BusReset => r.int_fg().write(|w| w.set_bus_rst(true)),
-            UsbEvent::Setup(_) => r.int_fg().write(|w| {
-                w.set_setup_act(true);
-                w.set_transfer(true);
-            }),
+            // The SETUP flag alone: a transfer flag set beside it is served
+            // on a later poll.
+            UsbEvent::Setup(_) => r.int_fg().write(|w| w.set_setup_act(true)),
             UsbEvent::InComplete { .. } | UsbEvent::OutComplete { .. } => {
                 r.int_fg().write(|w| w.set_transfer(true))
             }

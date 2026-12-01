@@ -516,6 +516,94 @@ fn clear_halt_on_the_in_endpoint_moves_an_armed_packet_to_data0() {
     assert_eq!(toggles[toggles.len() - 2..], [false, true]);
 }
 
+/// The SETUP of a no-data control request whose flag is set beside a
+/// transfer flag: the SETUP is served, the transfer on the next poll, then
+/// the status stage. Returns the calls of the first two polls.
+fn control_write_beside(
+    p: &mut Pipe<FakeEndpoints>,
+    ep: &FakeEndpoints,
+    setup: UsbEvent,
+) -> Vec<EpOp> {
+    ep.clear();
+    ep.event(setup);
+    p.poll();
+    p.poll();
+    let ops = ep.log();
+    assert!(
+        ops.contains(&EpOp::Ep0Send {
+            bytes: vec![],
+            data1: true
+        }),
+        "{ops:?}"
+    );
+    step(p, ep, EP0_IN);
+    ops
+}
+
+/// GET_STATUS whose SETUP flag is set beside a transfer flag.
+fn get_status_beside(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) {
+    let ops = step(p, ep, setup(0x80, 0, 0, 0, 2));
+    assert!(
+        ops.contains(&EpOp::Ep0Send {
+            bytes: vec![0, 0],
+            data1: true
+        }),
+        "{ops:?}"
+    );
+    p.poll();
+    assert!(step(p, ep, EP0_IN).contains(&EpOp::Ep0ExpectStatus));
+    step(p, ep, EP0_OUT);
+}
+
+#[test]
+fn an_in_completion_set_beside_open_session_moves_the_toggle() {
+    let (mut p, ep) = enumerated(true);
+    arm(&mut p, &[0xA1; 10]);
+    ep.latch_with_next_setup();
+    ep.event(EP1_IN);
+    let ops = control_write_beside(&mut p, &ep, setup(0x41, USB_REQ_OPEN_SESSION, 0, 0, 0));
+    let finished: Vec<&EpOp> = ops
+        .iter()
+        .filter(|op| matches!(op, EpOp::Finish(_)))
+        .collect();
+    assert!(
+        matches!(
+            finished[..],
+            [EpOp::Finish(UsbEvent::Setup(_)), EpOp::Finish(EP1_IN)]
+        ),
+        "the SETUP first, the completion after: {finished:?}"
+    );
+    assert!(p.take_new_session());
+    assert_eq!(
+        send(&mut p, &ep, &[0xB2; 10]),
+        [(vec![0xB2; 10], true)],
+        "the host took DATA0, so the new session starts on DATA1"
+    );
+}
+
+#[test]
+fn an_in_completion_set_beside_another_setup_frees_the_endpoint() {
+    let (mut p, ep) = enumerated(true);
+    arm(&mut p, &[0xA1; 10]);
+    ep.latch_with_next_setup();
+    ep.event(EP1_IN);
+    get_status_beside(&mut p, &ep);
+    assert!(!ep.in_armed());
+    assert_eq!(send(&mut p, &ep, &[0xB2; 10]), [(vec![0xB2; 10], true)]);
+}
+
+#[test]
+fn an_out_completion_set_beside_a_setup_is_taken() {
+    let (mut p, ep) = enumerated(true);
+    ep.latch_with_next_setup();
+    ep.host_out(&request(1, 5), true);
+    get_status_beside(&mut p, &ep);
+    assert_eq!(take_out(&mut p, &ep), Some(request(1, 5)));
+    assert!(ep.host_out_on(&request(2, 5), true), "the toggles agree");
+    p.poll();
+    assert_eq!(take_out(&mut p, &ep), Some(request(2, 5)));
+}
+
 // --- the IN queue ----------------------------------------------------------
 
 #[test]
