@@ -2,15 +2,15 @@
 //! (driver-pattern sec 9.4 contract). The adapter boots its wire at the
 //! fleet's 1M default; the client moves both ends when it wants more.
 
-use ch32_metapac::USART3;
 use osc_servo_abi::baud::BaudRate;
 
-use crate::hal::{dma, iwdg, pfic, systick, usart, usbhs};
+use crate::hal::{iwdg, pfic, systick, usbhs};
 use crate::providers::clocks::Clocks;
 use crate::providers::edges::Edges;
-use crate::providers::pins::{self, Pins};
+use crate::providers::pins::Pins;
 use crate::providers::ring::RxRing;
-use crate::providers::usart_baud::brr_for;
+use crate::providers::tx_wire::TxWire;
+use crate::providers::usart_baud::UsartBaud;
 use crate::runtime::{Drivers, crash, isr, run};
 
 pub const BOOT_RATE: BaudRate = BaudRate::B1000000;
@@ -46,25 +46,9 @@ pub fn bringup() -> bool {
         return false;
     }
 
-    usart::init_host(USART3, brr_for(BOOT_RATE));
-    pins::bus_attach();
-    dma::configure(
-        dma::Channel::CH3,
-        &dma::Config {
-            dir: dma::Dir::FROMPERIPHERAL,
-            circ: true,
-            minc: true,
-            // RX outranks the TX arm so an inbound byte's drain is never
-            // deferred behind a TX burst (the arbiter preempts per-beat).
-            pl: dma::Pl::VERYHIGH,
-            size: dma::Size::BITS8,
-        },
-        usart::data_addr(USART3),
-        RxRing::base_addr(),
-        RxRing::LEN as u16,
-    );
-    dma::enable(dma::Channel::CH3);
-
+    UsartBaud::init(BOOT_RATE);
+    TxWire::init();
+    RxRing::init();
     Edges::arm();
 
     usbhs::init_device();

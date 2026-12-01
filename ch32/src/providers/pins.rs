@@ -79,21 +79,3 @@ pub const fn rail_5v() -> DigitalOut {
 
 /// Both rail enables are active low.
 pub const RAIL_ON: Level = Level::Low;
-
-/// The bus pin joins the USART for good: AF open-drain (RM sec 18.5), the
-/// pull-up at the bus root sets every rising edge. Call only after the
-/// USART is enabled: an AF pin follows the USART's TX output, which idles
-/// at mark only once UE and TE are set.
-#[inline]
-pub fn bus_attach() {
-    gpio::set_level(GPIOB, BUS_PIN, true);
-    gpio::configure(GPIOB, BUS_PIN, PinMode::AF_OPEN_DRAIN_50MHZ);
-}
-
-/// Rescue pulse: the pin leaves the USART and sinks the line directly;
-/// [`bus_attach`] ends it.
-#[inline]
-pub fn bus_hold_low() {
-    gpio::set_level(GPIOB, BUS_PIN, false);
-    gpio::configure(GPIOB, BUS_PIN, PinMode::OUTPUT_OD_50MHZ);
-}
