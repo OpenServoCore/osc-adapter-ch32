@@ -53,7 +53,11 @@ pub fn init_device() {
     r.ctrl().write(|w| {
         w.set_int_busy(true); // auto-NAK until the pending flag is serviced
         w.set_dma_en(true);
-        w.set_speed_type(SpeedType::HIGHSPEED);
+        w.set_speed_type(if cfg!(feature = "full-speed") {
+            SpeedType::FULLSPEED
+        } else {
+            SpeedType::HIGHSPEED
+        });
     });
     r.int_en().write_value(ch32_metapac::usbhs::regs::IntEn(0));
 }

@@ -25,6 +25,10 @@ panic-halt    = "1"
 # memcpy and memset, as on the servo.
 tinymem       = { git = "https://github.com/OpenServoCore/tinymem", features = ["unrolled"] }
 
+[features]
+# A test image that offers full speed only, off by default.
+full-speed = ["osc-host-ch32/full-speed"]
+
 [profile.dev]
 opt-level     = 3
 lto           = true
