@@ -1,6 +1,7 @@
 //! The pipe against the fake endpoints: the test plays the host.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::vec;
 use std::vec::Vec;
 
@@ -1825,4 +1826,174 @@ fn a_host_that_stops_reading_holds_the_flush_only_to_its_bound() {
     let bound = FLUSH_BOUND_US * ticks_per_us;
     assert!(t.get() >= bound && t.get() <= bound + 2000, "{}", t.get());
     assert_eq!(ep.in_packets().len(), 1, "one packet armed, never read");
+}
+
+// --- a host that writes without reading ----------------------------------------
+
+/// Requests of a full-speed packet and one byte, so request starts straddle
+/// packets, continue in place and move to the base.
+const STALL_REQUEST_LEN: usize = 65;
+
+/// A NOREPLY WRITE of zeros to id 0, which is no target, as a request of
+/// [`STALL_REQUEST_LEN`] bytes. The engine refuses it before the wire, so
+/// the server answers it at once with an ERROR BAD_ID and no frame is ever
+/// held in the request buffer.
+fn stall_request(seq: u16) -> Vec<u8> {
+    let inst = Inst::instruction(Opcode::Write, Inst::FLAG_NOREPLY);
+    let data = [0; STALL_REQUEST_LEN - HEADER - 7 - 2];
+    let mut payload = [0u8; STALL_REQUEST_LEN];
+    let n = build::write(&mut payload, 0, &data).unwrap();
+    let mut body = vec![0, 0, inst.as_byte(), 0, 0, 0, 0];
+    body.extend_from_slice(&payload[..n]);
+    let request = req(rec::OSC_EXCHANGE, seq, &body);
+    assert_eq!(request.len(), STALL_REQUEST_LEN);
+    request
+}
+
+/// Requests in one transfer that leave the OUT endpoint parked with twice
+/// the request buffer unsent. The server takes a request only while the
+/// queue has a slot, and the smallest answer is an ERROR of 7 bytes, so the
+/// queue is full after at most `(IN_QUEUE_LEN - MAX_RESPONSE) / 7 + 1`
+/// answers. One more request is counted for a stream of bus requests,
+/// whose last request taken may still be on the bus. Behind the requests
+/// taken, the endpoint holds the start of one request and one packet.
+fn stall_requests() -> usize {
+    let answers = (IN_QUEUE_LEN - MAX_RESPONSE) / (HEADER + 2) + 1;
+    let accepted = (answers + 1) * STALL_REQUEST_LEN + STALL_REQUEST_LEN - 1 + BULK_MPS_HS;
+    (accepted + 2 * REQUEST_BUFFER_LEN).div_ceil(STALL_REQUEST_LEN)
+}
+
+/// What a host that wrote without reading saw.
+#[derive(Debug)]
+struct Stalled {
+    /// Bytes of the first transfer the endpoint had not taken when it
+    /// stopped taking packets.
+    unsent: usize,
+    /// Moves of a request start to the base made while the host had a
+    /// packet waiting.
+    to_base: usize,
+    /// Accepts whose parked room lay over the request start moved to the
+    /// base.
+    over_partial: usize,
+}
+
+/// Runs the main loop over a host that writes `transfers` of
+/// [`stall_requests`] requests in full packets without reading until the
+/// endpoint stops taking packets, and then reads every answer.
+fn stall_then_read(hs: bool, mps: usize, transfers: usize) -> Stalled {
+    let (mut p, ep) = enumerated(hs);
+    let mut r = rig_on(ep.store());
+    let mut packets: VecDeque<(usize, Vec<u8>)> = VecDeque::new();
+    let mut seqs = Vec::new();
+    for t in 0..transfers {
+        let mut stream = Vec::new();
+        for _ in 0..stall_requests() {
+            let seq = seqs.len() as u16;
+            stream.extend(stall_request(seq));
+            seqs.push(seq);
+        }
+        for packet in stream.chunks(mps) {
+            packets.push_back((t, packet.to_vec()));
+        }
+    }
+    let mut unsent = None;
+    let mut to_base = 0;
+    let mut last_sent = 0;
+    let mut pass = 0;
+    loop {
+        pass += 1;
+        assert!(pass < 1_000_000, "the loop never settles");
+        if ep.out_accepting()
+            && let Some((_, packet)) = packets.pop_front()
+        {
+            ep.host_out(&packet, true);
+            last_sent = pass;
+        }
+        p.poll();
+        let before = p.out.unparsed();
+        ep.clear();
+        serve(&mut p, &mut r);
+        for op in ep.log() {
+            if let EpOp::OutAccept { offset } = op
+                && !p.out.unparsed().is_empty()
+                && offset < before.end
+                && !packets.is_empty()
+            {
+                to_base += 1;
+            }
+        }
+        r.server.pump(&mut r.bus, &mut p.sink());
+        if p.can_send() {
+            p.send_packet();
+        }
+        if unsent.is_none() && pass - last_sent > 100 {
+            assert!(!ep.out_accepting(), "the endpoint parked");
+            assert!(!p.queue.has_slot(), "parked on a full queue");
+            unsent = Some(
+                packets
+                    .iter()
+                    .filter(|(t, _)| *t == 0)
+                    .map(|(_, b)| b.len())
+                    .sum(),
+            );
+            if ep.in_armed() {
+                ep.event(EP1_IN);
+            }
+            ep.set_host_reads(true);
+        }
+        if unsent.is_some()
+            && packets.is_empty()
+            && ep.out_accepting()
+            && !p.out.busy()
+            && !p.can_send()
+            && !ep.in_armed()
+        {
+            break;
+        }
+    }
+    assert!(r.wire.log().is_empty(), "no frame on the bus");
+    let answers: Vec<Resp> = records(&ep.host_in().concat())
+        .iter()
+        .map(|r| Resp::parse(r))
+        .collect();
+    let want: Vec<Resp> = seqs
+        .iter()
+        .map(|&seq| Resp::Error {
+            seq,
+            kind: rec::OSC_EXCHANGE,
+            code: rec::ERR_BAD_ID,
+        })
+        .collect();
+    assert_eq!(
+        answers, want,
+        "mps {mps}: each request answered once, in order"
+    );
+    Stalled {
+        unsent: unsent.unwrap(),
+        to_base,
+        over_partial: ep.park_over_partial(),
+    }
+}
+
+/// A host that writes requests without reading, as the hardware tests of
+/// refused OUT packets do, parks the OUT endpoint on a full queue with
+/// twice the request buffer of its transfer unsent. Before that, request
+/// starts moved to the base under the parked room while the host kept
+/// sending. Once it reads, every request is answered once, in order. At
+/// high speed a second transfer is queued behind the first.
+#[test]
+fn a_host_that_writes_without_reading_parks_the_endpoint_until_it_reads() {
+    // Under Miri the full-speed case checks the memory model, and the native
+    // run carries both.
+    let speeds = if cfg!(miri) {
+        &SPEEDS[1..]
+    } else {
+        &SPEEDS[..]
+    };
+    for &(hs, mps) in speeds {
+        let transfers = if hs { 2 } else { 1 };
+        let s = stall_then_read(hs, mps, transfers);
+        assert!(s.unsent >= 2 * REQUEST_BUFFER_LEN, "mps {mps}: {s:?}");
+        assert!(s.to_base > 0 && s.over_partial > 0, "mps {mps}: {s:?}");
+    }
 }
