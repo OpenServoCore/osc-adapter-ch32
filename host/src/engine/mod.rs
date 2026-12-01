@@ -233,8 +233,9 @@ const RESCUE_HOLD_US: u32 = 1_000;
 /// Await-window slack beyond deadline + reply frame time, in byte-times -
 /// covers the reply gap and scheduling fuzz at any baud.
 const WINDOW_MARGIN_BYTES: u32 = 16;
-/// SAVE/FACTORY flash-stall allowance (protocol sec 8.4): the V006's
-/// erase + program run 5-10 ms, and 50 ms leaves room.
+/// SAVE/FACTORY flash-stall allowance (protocol sec 8.4). Measured on a
+/// servo, a SAVE acks 25.7 to 25.9 ms after its request ends and a FACTORY
+/// 30.4 ms, and 50 ms covers both.
 const SLOW_OP_EXTRA_US: u32 = 50_000;
 /// How late after a GREAD's end its slots can be ready: every servo on the
 /// chain works through the same bus backlog, stretched by its control

@@ -22,6 +22,10 @@ const EP0_MPS: usize = 64;
 const UID_BASE: *const u32 = 0x1FFF_F7E8 as *const u32;
 
 // Endpoint DMA addresses must be word-aligned (RM sec 22.2.2.5).
+//
+// The statics end below the crash record, which the adapter image places
+// 16 KB into RAM (`osc-crash.x` asserts `_ebss <= ORIGIN(CRASH)`). The
+// request buffer and the IN queue take 6 KB of the 16.
 #[repr(align(4))]
 struct DmaBuf<const N: usize>([u8; N]);
 
