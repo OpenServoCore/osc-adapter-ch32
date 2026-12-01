@@ -2,10 +2,13 @@
 resolver = "2"
 
 [package]
-name    = "osc-host-ch32"
-version = "0.0.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+name        = "osc-host-ch32"
+version     = "0.1.0"
+edition     = "2024"
+license     = "MIT OR Apache-2.0"
+description = "The CH32V305 runtime of the osc-native USB adapter. It holds the HAL, the providers for osc-host and the USB device."
+repository  = "https://github.com/OpenServoCore/osc-host-ch32"
+publish     = false
 
 [dependencies]
 ch32-metapac     = { version = "0.1.2", default-features = false, features = ["pac", "ch32v305fbp6"] }

@@ -43,7 +43,7 @@ dependencies = [
 [[package]]
 name = "control-table"
 version = "0.1.0"
-source = "git+https://github.com/OpenServoCore/control-table?branch=main#0a0d7f49daefa14f89245e6fca66072676f531c2"
+source = "git+https://github.com/OpenServoCore/control-table?branch=main#e1f27f78453a3b3219c15680e9cfb9fbefc05348"
 dependencies = [
  "control-table-derive",
 ]
@@ -51,7 +51,7 @@ dependencies = [
 [[package]]
 name = "control-table-derive"
 version = "0.1.0"
-source = "git+https://github.com/OpenServoCore/control-table?branch=main#0a0d7f49daefa14f89245e6fca66072676f531c2"
+source = "git+https://github.com/OpenServoCore/control-table?branch=main#e1f27f78453a3b3219c15680e9cfb9fbefc05348"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "osc-host"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "osc-protocol",
  "osc-servo-abi",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "osc-host-ch32"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ch32-metapac",
  "critical-section",
@@ -144,12 +144,12 @@ dependencies = [
 [[package]]
 name = "osc-protocol"
 version = "0.1.0"
-source = "git+https://github.com/OpenServoCore/osc-protocol?branch=main#1a46add3c523609ec2405d7fee5715f35d90c49c"
+source = "git+https://github.com/OpenServoCore/osc-protocol?branch=main#31535332b851bf0498efffccebd27d38d3f22f20"
 
 [[package]]
 name = "osc-servo-abi"
 version = "0.1.0"
-source = "git+https://github.com/OpenServoCore/osc-servo-abi?branch=main#7582f451ff154968f119983841f3c80830c4ad3d"
+source = "git+https://github.com/OpenServoCore/osc-servo-abi?branch=main#18b0271ce380277602beb7f0ad72dc41577f2bfc"
 dependencies = [
  "control-table",
  "osc-protocol",

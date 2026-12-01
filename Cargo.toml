@@ -3,8 +3,10 @@ resolver = "2"
 members = ["host"]
 
 [workspace.package]
-edition = "2024"
-license = "MIT OR Apache-2.0"
+edition      = "2024"
+rust-version = "1.92"
+license      = "MIT OR Apache-2.0"
+repository   = "https://github.com/OpenServoCore/osc-host-ch32"
 
 [workspace.dependencies]
 osc-protocol  = { git = "https://github.com/OpenServoCore/osc-protocol", branch = "main" }

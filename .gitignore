@@ -1,5 +1,4 @@
 target/
 
-# Lock files of the library workspaces
+# Lock file of the library workspace
 /Cargo.lock
-/ch32/Cargo.lock
