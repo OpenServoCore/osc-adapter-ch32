@@ -6,12 +6,14 @@
 use osc_protocol::wire::{Id, Inst};
 use osc_servo_abi::baud::BaudRate;
 
+use osc_adapter_link::record::{self as rec, ExchangeResult, HEADER, Info, KIND_NONE, SEQ_NONE};
+use osc_adapter_link::request::{Command, TbExpect};
+
 use crate::engine::shape::InvalidReason;
-use crate::engine::{Command, Event, HostBus, MAX_TB_PAYLOAD, SubmitError, TbExpect, window_fits};
+use crate::engine::{Event, HostBus, MAX_TB_PAYLOAD, SubmitError, Terminal, window_fits};
 use crate::traits::{Deadline, Providers};
 
-use super::record::{self as rec, ExchangeResult, HEADER, Info, KIND_NONE, SEQ_NONE};
-use super::wire;
+use super::{MAX_REQUEST, MAX_RESPONSE, wire};
 
 /// Where outbound records go (USB IN endpoint queue, a test log, a simulated
 /// pipe). Called once per complete record.
@@ -56,11 +58,11 @@ struct Core {
     mode: u8,
     active: Option<Active>,
     adapter: AdapterState,
-    out: [u8; rec::MAX_RESPONSE],
+    out: [u8; MAX_RESPONSE],
 }
 
 pub struct LinkServer {
-    rx: [u8; rec::MAX_REQUEST],
+    rx: [u8; MAX_REQUEST],
     rx_len: usize,
     /// A framing breach (link sec 3.3) left the stream without a resync
     /// point: every pipe byte is ignored until the next session.
@@ -80,7 +82,7 @@ impl LinkServer {
             0
         };
         Self {
-            rx: [0; rec::MAX_REQUEST],
+            rx: [0; MAX_REQUEST],
             rx_len: 0,
             breached: false,
             core: Core {
@@ -95,7 +97,7 @@ impl LinkServer {
                     diag: rec::Diag::default(),
                     uptime_ticks: 0,
                 },
-                out: [0; rec::MAX_RESPONSE],
+                out: [0; MAX_RESPONSE],
             },
         }
     }
@@ -143,7 +145,7 @@ impl LinkServer {
         while !bytes.is_empty() && !self.breached {
             // Never stalls: a full buffer always holds a whole request,
             // `extract` having refused any `len` that would not fit.
-            let take = (rec::MAX_REQUEST - self.rx_len).min(bytes.len());
+            let take = (MAX_REQUEST - self.rx_len).min(bytes.len());
             self.rx[self.rx_len..self.rx_len + take].copy_from_slice(&bytes[..take]);
             self.rx_len += take;
             bytes = &bytes[take..];
@@ -203,7 +205,7 @@ impl LinkServer {
                             5
                         }
                         rec::OSC_DEADLINE => 0,
-                        _ => ExchangeResult::of(&t).write(r),
+                        _ => exchange_result(&t).write(r),
                     }));
                 }
                 Some(Event::WireDone { tick }) => {
@@ -229,7 +231,7 @@ impl LinkServer {
                 break;
             }
             let len = tinyslice::get_le_bytes(&held[..2]) as usize;
-            if len < HEADER - 2 || 2 + len > rec::MAX_REQUEST {
+            if len < HEADER - 2 || 2 + len > MAX_REQUEST {
                 self.rx_len = 0;
                 self.breached = true;
                 sink.record(rec::error(
@@ -252,6 +254,18 @@ impl LinkServer {
             self.rx.copy_within(at..self.rx_len, 0);
         }
         self.rx_len -= at;
+    }
+}
+
+/// The exchange result (link sec 6.2) a terminal reports.
+fn exchange_result(t: &Terminal) -> ExchangeResult {
+    ExchangeResult {
+        outcome: t.outcome,
+        tick: t.tick,
+        frames: t.evidence.statuses,
+        garble: t.evidence.garble,
+        trailing: t.evidence.garble_after_last_frame,
+        laps: t.evidence.laps,
     }
 }
 
@@ -433,8 +447,8 @@ impl Core {
                 let info = Info {
                     features: self.features,
                     ticks_per_us: P::Deadline::TICKS_PER_US,
-                    max_request: rec::MAX_REQUEST as u16,
-                    max_response: rec::MAX_RESPONSE as u16,
+                    max_request: MAX_REQUEST as u16,
+                    max_response: MAX_RESPONSE as u16,
                     max_tb_payload: if self.features & rec::FEATURE_TINYBOOT != 0 {
                         MAX_TB_PAYLOAD as u16
                     } else {
@@ -515,12 +529,12 @@ mod tests {
 
     use osc_protocol::wire::{Opcode, ResultCode};
 
-    use super::super::record::*;
     use super::*;
     use crate::engine::tb_framer::tb_crc;
     use crate::testutil::link::Rig;
     use crate::testutil::link::{Resp, ping, req, rig, stream_arm};
     use crate::testutil::{FakeDeadline, WireOp, sealed_status};
+    use osc_adapter_link::record::*;
 
     /// The adapter's chip features as the rig's server holds them.
     const CHIP: u16 = FEATURE_RAILS | FEATURE_ADAPTER_IAP;
@@ -659,7 +673,7 @@ mod tests {
         };
         assert_eq!((*seq, *kind), (0x1234, OSC_EXCHANGE));
         let x = ExchangeResult::parse(result).expect("exchange result");
-        assert_eq!(x.outcome, crate::engine::Outcome::Complete);
+        assert_eq!(x.outcome, osc_adapter_link::request::Outcome::Complete);
         assert_eq!(x.frames, 1);
 
         // Retired: the next exchange is accepted.
@@ -709,7 +723,7 @@ mod tests {
         };
         assert_eq!(
             ExchangeResult::parse(result).unwrap().outcome,
-            crate::engine::Outcome::Timeout { slot: 0 }
+            osc_adapter_link::request::Outcome::Timeout { slot: 0 }
         );
     }
 
@@ -1028,7 +1042,10 @@ mod tests {
         };
         assert_eq!((*seq, *kind), (0x0B, OSC_RESCUE));
         let x = ExchangeResult::parse(result).unwrap();
-        assert_eq!((x.outcome, x.tick), (crate::engine::Outcome::Sent, 1_000));
+        assert_eq!(
+            (x.outcome, x.tick),
+            (osc_adapter_link::request::Outcome::Sent, 1_000)
+        );
         assert_eq!(r.bus.bps(), 500_000, "rescued to 0.5M");
     }
 
@@ -1586,7 +1603,10 @@ mod tests {
         };
         assert_eq!((*seq, *kind, got.len()), (0x42, TB_EXCHANGE, 2));
         let x = ExchangeResult::parse(result).expect("exchange result");
-        assert_eq!((x.outcome, x.frames), (crate::engine::Outcome::Complete, 1));
+        assert_eq!(
+            (x.outcome, x.frames),
+            (osc_adapter_link::request::Outcome::Complete, 1)
+        );
     }
 
     #[test]

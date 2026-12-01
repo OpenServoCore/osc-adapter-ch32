@@ -16,6 +16,7 @@ pub mod tb_framer;
 #[cfg(test)]
 mod tests;
 
+use osc_adapter_link::request::{Command, Outcome, TbExpect};
 use osc_protocol::FrameBytes;
 use osc_protocol::buf::FrameBuf;
 use osc_protocol::tel;
@@ -35,69 +36,6 @@ use shape::{InvalidReason, Replies, Shape};
 use tb_framer::{TbFramer, TbStep};
 
 pub use framer::Frame;
-
-/// One logical command; exactly one [`Terminal`] answers it.
-pub enum Command<'a> {
-    /// Any wire instruction, MGMT included. The payload is raw instruction
-    /// payload bytes; [`Shape::derive`] validates per-opcode before anything
-    /// touches the wire. MGMT CAL additionally paces the break train after
-    /// the announce; broadcast ENUM selects collect-until-quiet.
-    Exchange {
-        id: Id,
-        inst: Inst,
-        payload: &'a [u8],
-    },
-    /// An Exchange whose committed effect arms a servo-initiated TEL burst
-    /// (the engine cannot know which writes are special; the client tags
-    /// the exchange). After the arm's own ack - none under NOREPLY or a
-    /// silent broadcast - the engine keeps collecting status frames until
-    /// one satisfies [`tel::stream_last`]. `window_us` is the
-    /// client-computed whole-burst allowance: one wide await window, never
-    /// re-armed per frame; expiry before LAST is [`Outcome::Timeout`].
-    ExchangeStream {
-        id: Id,
-        inst: Inst,
-        payload: &'a [u8],
-        window_us: u32,
-    },
-    /// Rescue pulse (protocol sec 8.1: a dominant low of at least 1 ms),
-    /// then the host UART drops to 0.5M in the same verb - rescued servos
-    /// are at the rescue rate by definition, so there is no way to half-do
-    /// it.
-    Rescue,
-    /// Host-side UART rate only, any rate (an osc catalog rate takes the
-    /// provider's exact divisor). Servo-first ordering is the client
-    /// choreography's job (write the fleet's baud registers, then this);
-    /// which rates are legal is the link server's.
-    HostBaud { bps: u32 },
-    /// Engine-held copy of the fleet's RESPONSE_DEADLINE register.
-    SetResponseDeadline { us: u16 },
-    /// One tinyboot frame, sent with no break (link sec 7): the engine adds
-    /// the sync word, the request status, the length and the CRC. `cmd` is
-    /// never read. `window_us` is the client's whole reply allowance, one
-    /// fixed window that nothing re-arms; 0 exactly when `expect` is
-    /// [`TbExpect::None`].
-    TbExchange {
-        cmd: u8,
-        addr: u32,
-        flags: u8,
-        data: &'a [u8],
-        expect: TbExpect,
-        window_us: u32,
-    },
-}
-
-/// The replies a [`Command::TbExchange`] draws (link sec 7).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum TbExpect {
-    /// [`Outcome::Sent`] once the frame has left the wire.
-    None,
-    /// [`Outcome::Complete`] at the first clean reply, else
-    /// [`Outcome::Timeout`] at the window end.
-    One,
-    /// Every clean reply until the window ends, then [`Outcome::Complete`].
-    Collect,
-}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SubmitError {
@@ -123,17 +61,6 @@ pub struct WireEvidence {
     /// Whole RX rings that landed before the walk read them (the consumer
     /// stalled, not the wire); the garble that follows is their wreckage.
     pub laps: u16,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    /// No reply owed: completed at wire-TX end (NOREPLY, silent broadcast,
-    /// GWRITE, CAL train end, rescue pulse end).
-    Sent,
-    /// Every owed status delivered, or collect-until-quiet went quiet.
-    Complete,
-    /// Slot `slot` produced nothing within its window.
-    Timeout { slot: u8 },
 }
 
 /// The one record that closes a command. `tick` is raw engine ticks

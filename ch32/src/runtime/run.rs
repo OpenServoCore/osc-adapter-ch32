@@ -2,7 +2,7 @@
 //! events out as records -> USB IN. The transport ISRs run underneath;
 //! every main-loop touch of the bus sits inside `Drivers::with_bus`.
 
-use osc_host::link::record::{
+use osc_adapter_link::record::{
     FEATURE_ADAPTER_IAP, FEATURE_RAILS, FEATURE_TINYBOOT, PHASE_ADAPTER_REQ, PHASE_PIPE,
     PHASE_PUMP, PHASE_USB_POLL, PHASE_USB_TX,
 };

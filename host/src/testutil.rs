@@ -280,10 +280,10 @@ pub mod link {
     use osc_servo_abi::baud::BaudRate;
 
     use crate::engine::HostBus;
-    use crate::link::record::{
+    use crate::link::{LinkServer, RecordSink};
+    use osc_adapter_link::record::{
         DONE, ERROR, EXCHANGE_STREAM, FEATURE_ADAPTER_IAP, FEATURE_RAILS, FRAME, OSC_EXCHANGE,
     };
-    use crate::link::{LinkServer, RecordSink};
 
     use super::{FakeBaud, FakeDeadline, FakeRing, FakeWire, TestProviders};
 

@@ -1,10 +1,11 @@
 //! `wire` without the `bench` feature: the server never advertises
 //! INSTRUMENT, so it answers UNSUPPORTED before reaching here.
 
+use osc_adapter_link::record;
+
 use crate::engine::HostBus;
 use crate::traits::Providers;
 
-use super::record;
 use super::server::RecordSink;
 
 pub(super) fn handle<P: Providers>(

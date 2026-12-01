@@ -14,12 +14,9 @@
 use core::cell::SyncUnsafeCell;
 
 use ch32_metapac::usbhs::vals::{EpRxResponse, EpTog, EpTxResponse, SpeedType, UsbToken};
-use osc_host::link::record::USB_REQ_OPEN_SESSION;
+use osc_adapter_link::usb::{PID, USB_REQ_OPEN_SESSION, VID};
 
 use crate::hal::usbhs::{dregs, regs};
-
-pub const VID: u16 = 0x1209;
-pub const PID: u16 = 0x0001;
 
 const EP0_MPS: usize = 64;
 const BULK_MPS_HS: usize = 512;
