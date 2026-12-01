@@ -12,10 +12,6 @@ pub struct PinMode {
 }
 
 impl PinMode {
-    pub const INPUT_FLOATING: Self = Self {
-        mode: Mode::INPUT,
-        cnf: Cnf::FLOATING_IN__OPEN_DRAIN_OUT,
-    };
     /// Pull direction comes from ODR: 1 = up, 0 = down.
     pub const INPUT_PULL: Self = Self {
         mode: Mode::INPUT,
@@ -52,9 +48,4 @@ pub fn configure(port: Gpio, pin: usize, m: PinMode) {
 #[inline(always)]
 pub fn set_level(port: Gpio, pin: usize, high: bool) {
     port.outdr().modify(|w| w.set_odr(pin, high));
-}
-
-#[inline(always)]
-pub fn level(port: Gpio, pin: usize) -> bool {
-    port.indr().read().idr(pin)
 }

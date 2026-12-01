@@ -74,6 +74,7 @@ pub fn scrub_loader_state() {
 
 /// Mask + unpend one source by PFIC number ([`crate::runtime::trap`]'s
 /// DefaultHandler retiring a stray loader leftover).
+#[cfg(target_arch = "riscv32")]
 pub fn mask_and_unpend(irq: u32) {
     let bit = 1u32 << (irq % 32);
     match irq / 32 {
