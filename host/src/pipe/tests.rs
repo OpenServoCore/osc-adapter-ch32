@@ -1,11 +1,16 @@
 //! The pipe against the fake endpoints: the test plays the host.
 
+use std::cell::Cell;
 use std::vec;
 use std::vec::Vec;
 
+use osc_adapter_link::record::{self as rec, ADAPTER_IAP};
 use osc_adapter_link::usb::{PID, USB_REQ_OPEN_SESSION, VID};
 
+use super::in_queue::CAP;
 use super::*;
+use crate::link::{AdapterRequest, RecordSink};
+use crate::testutil::link::{Resp, req, rig};
 use crate::testutil::{EpOp, FakeEndpoints};
 use crate::traits::UsbEvent;
 
@@ -100,24 +105,39 @@ fn enumerated(high_speed: bool) -> (Pipe<FakeEndpoints>, FakeEndpoints) {
     (p, ep)
 }
 
-/// One IN packet of `bytes`, the host taking it. Returns the packets.
-fn send(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints, bytes: &[u8]) -> Vec<(Vec<u8>, bool)> {
+/// Queues `record` through the sink the server writes to.
+fn queue(p: &mut Pipe<FakeEndpoints>, record: &[u8]) {
+    p.sink().expect("room").record(record);
+}
+
+/// Sends until the queue is drained and the burst closed, the host taking
+/// every packet. Returns the packets.
+fn drain(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) -> Vec<(Vec<u8>, bool)> {
     ep.clear();
-    p.tx(bytes);
-    ep.event(EP1_IN);
-    p.poll();
+    while p.can_send() {
+        p.send_packet();
+        ep.event(EP1_IN);
+        p.poll();
+    }
     ep.in_packets()
+}
+
+/// One burst of `bytes`, the host taking every packet. Returns the packets.
+fn send(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints, bytes: &[u8]) -> Vec<(Vec<u8>, bool)> {
+    queue(p, bytes);
+    drain(p, ep)
 }
 
 /// Arms an IN packet of `bytes` that the host does not take.
 fn arm(p: &mut Pipe<FakeEndpoints>, bytes: &[u8]) {
-    p.tx(bytes);
+    queue(p, bytes);
+    p.send_packet();
 }
 
 /// The bytes of the OUT packet waiting, if any, and the endpoint let go.
 fn take_out(p: &mut Pipe<FakeEndpoints>) -> Option<Vec<u8>> {
-    let got = p.rx().map(|bytes| bytes.to_vec());
-    p.rx_consume();
+    let mut got = None;
+    p.receive(|bytes, _| got = Some(bytes.to_vec()));
     got
 }
 
@@ -409,4 +429,163 @@ fn clear_feature_resets_the_named_toggle() {
         "OUT back on DATA0"
     );
     assert_eq!(send(&mut p, &ep, &[6]), [(vec![6], true)], "IN untouched");
+}
+
+// --- the IN queue ----------------------------------------------------------
+
+#[test]
+fn a_burst_ending_on_a_full_packet_is_closed_by_a_zlp() {
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        queue(&mut p, &vec![9; mps - 5]);
+        queue(&mut p, &[8; 5]);
+        let packets = drain(&mut p, &ep);
+        assert_eq!(packets.len(), 2, "mps {mps}");
+        assert_eq!(packets[0].0.len(), mps);
+        assert_eq!(packets[1], (vec![], true), "the zlp, on the next toggle");
+
+        queue(&mut p, &vec![7; 2 * mps + 1]);
+        let lens: Vec<usize> = drain(&mut p, &ep).iter().map(|(b, _)| b.len()).collect();
+        assert_eq!(lens, [mps, mps, 1], "a short end owes no zlp");
+    }
+}
+
+#[test]
+fn a_zlp_is_owed_only_once_the_queue_is_drained() {
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        queue(&mut p, &vec![1; mps]);
+        p.send_packet();
+        queue(&mut p, &[2; 3]);
+        ep.event(EP1_IN);
+        p.poll();
+        let packets = drain(&mut p, &ep);
+        assert_eq!(packets, [(vec![2; 3], true)], "mps {mps}");
+    }
+}
+
+#[test]
+fn records_leave_in_order_across_the_queue_wrap() {
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        let mut sent = Vec::new();
+        let mut got = Vec::new();
+        let mut toggle = false;
+        for i in 0..60u32 {
+            let len = 37 + (i as usize * 53) % 290;
+            let record: Vec<u8> = (0..len).map(|j| (i as usize * 7 + j) as u8).collect();
+            queue(&mut p, &record);
+            sent.extend_from_slice(&record);
+            if i % 3 == 2 {
+                for (bytes, data1) in drain(&mut p, &ep) {
+                    assert!(bytes.len() <= mps);
+                    assert_eq!(data1, toggle, "the toggles alternate");
+                    toggle = !toggle;
+                    got.extend_from_slice(&bytes);
+                }
+            }
+        }
+        for (bytes, _) in drain(&mut p, &ep) {
+            got.extend_from_slice(&bytes);
+        }
+        assert!(sent.len() > 2 * CAP, "the ring wraps");
+        assert_eq!(got, sent, "mps {mps}");
+    }
+}
+
+#[test]
+fn an_out_packet_waits_parked_until_the_queue_has_headroom() {
+    let (mut p, ep) = enumerated(true);
+    queue(&mut p, &vec![0; CAP - HEADROOM + 1]);
+    ep.host_out(&[0x55; 9], true);
+    p.poll();
+    assert!(p.sink().is_none(), "no pump either");
+    ep.clear();
+    assert!(!p.receive(|_, _| panic!("no room for the answer")));
+    assert!(ep.log().is_empty(), "the endpoint stays parked");
+    p.send_packet();
+    ep.event(EP1_IN);
+    p.poll();
+    let mut got = Vec::new();
+    assert!(p.receive(|bytes, _| got.extend_from_slice(bytes)));
+    assert_eq!(got, [0x55; 9]);
+    assert_eq!(ep.log().last(), Some(&EpOp::OutAccept));
+}
+
+#[test]
+fn a_new_session_drops_the_queued_records() {
+    let (mut p, ep) = enumerated(true);
+    queue(&mut p, &[7; 10]);
+    arm(&mut p, &[8; 600]);
+    step(&mut p, &ep, UsbEvent::BusReset);
+    assert!(!p.can_send(), "unconfigured");
+    control_write(&mut p, &ep, setup(0x00, 9, 1, 0, 0));
+    assert!(p.take_new_session());
+    assert!(
+        !p.can_send(),
+        "the old records are gone, the half-sent one too"
+    );
+    assert_eq!(send(&mut p, &ep, &[9]), [(vec![9], false)]);
+}
+
+// --- the flush ahead of the loader reset ----------------------------------------
+
+#[test]
+fn the_iap_done_and_its_zlp_leave_before_the_reset() {
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        let mut r = rig();
+        let mut done = [0u8; 16];
+        let done_len = rec::done(&mut done, 0x31, ADAPTER_IAP, |_| 0).len();
+        queue(&mut p, &vec![0xF0; mps - done_len]);
+        ep.host_out(&req(ADAPTER_IAP, 0x31, &[]), true);
+        p.poll();
+        assert!(p.receive(|bytes, sink| r.server.on_pipe(bytes, &mut r.bus, sink)));
+        assert_eq!(
+            r.server.take_adapter_request(),
+            Some(AdapterRequest::EnterBootloader)
+        );
+
+        ep.clear();
+        ep.set_host_reads(true);
+        let t = Cell::new(0u32);
+        p.flush(
+            || {
+                t.set(t.get() + 1);
+                t.get()
+            },
+            1,
+        );
+        assert!(t.get() < FLUSH_BOUND_US, "returned once the queue was out");
+        let packets = ep.in_packets();
+        assert_eq!(packets.len(), 2, "mps {mps}");
+        assert_eq!(packets[0].0.len(), mps);
+        assert_eq!(
+            Resp::parse(&packets[0].0[mps - done_len..]),
+            Resp::Done {
+                seq: 0x31,
+                kind: ADAPTER_IAP,
+                result: vec![]
+            }
+        );
+        assert_eq!(packets[1].0, [], "the zlp ends the burst");
+    }
+}
+
+#[test]
+fn a_host_that_stops_reading_holds_the_flush_only_to_its_bound() {
+    let (mut p, ep) = enumerated(true);
+    queue(&mut p, &vec![0xA5; 1500]);
+    let t = Cell::new(0u32);
+    let ticks_per_us = 3;
+    p.flush(
+        || {
+            t.set(t.get().wrapping_add(1000));
+            t.get()
+        },
+        ticks_per_us,
+    );
+    let bound = FLUSH_BOUND_US * ticks_per_us;
+    assert!(t.get() >= bound && t.get() <= bound + 2000, "{}", t.get());
+    assert_eq!(ep.in_packets().len(), 1, "one packet armed, never read");
 }

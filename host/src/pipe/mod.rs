@@ -1,8 +1,9 @@
 //! The USB pipe: a vendor-class device with endpoint 0 for control
 //! transfers and one bulk pair (EP1 OUT carries requests in, EP1 IN carries
 //! records out), link sec 8. It answers enumeration and the vendor
-//! OPEN_SESSION request, and keeps the data toggles and the sessions. The
-//! link layer owns the framing of the bytes it carries.
+//! OPEN_SESSION request, keeps the data toggles and the sessions, and stages
+//! the outbound records in its IN queue. The link layer owns the framing of
+//! the bytes it carries.
 //!
 //! The pipe is polled. [`Pipe::poll`] takes one controller event from the
 //! [`Endpoints`] provider and routes it to the matching `on_*` handler. The
@@ -10,16 +11,25 @@
 //! handler's answer is armed before the host sees the endpoint again.
 
 mod control;
+mod in_queue;
 #[cfg(test)]
 mod tests;
 
 pub use control::Identity;
+pub use in_queue::InQueue;
 
 use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
 
 use crate::traits::{Endpoints, UsbEvent};
 
 use control::{BULK_MPS_FS, BULK_MPS_HS, Control, EP0_MPS, Ep0, MS_VENDOR_CODE};
+use in_queue::{HEADROOM, owes_zlp};
+
+/// Bound of the flush ahead of the loader reset (`Pipe::flush`). A host
+/// that stops reading after it asked for the bootloader forfeits its DONE.
+/// It is the longest bounded stall of the main loop, and the watchdog period
+/// derives from it.
+pub const FLUSH_BOUND_US: u32 = 100_000;
 
 /// The USB pipe driver over the controller's endpoints `E`.
 pub struct Pipe<E: Endpoints> {
@@ -29,10 +39,12 @@ pub struct Pipe<E: Endpoints> {
     tx_busy: bool,
     tx_tog: bool,
     rx_tog: bool,
-    /// Bytes of the last accepted OUT packet, until `rx_consume`.
+    /// Bytes of the last accepted OUT packet, until it is received.
     rx_pending: Option<usize>,
     /// A bus reset, SET_CONFIGURATION or OPEN_SESSION since the last take.
     new_session: bool,
+    queue: InQueue,
+    zlp_owed: bool,
 }
 
 impl<E: Endpoints> Pipe<E> {
@@ -48,6 +60,8 @@ impl<E: Endpoints> Pipe<E> {
             rx_tog: false,
             rx_pending: None,
             new_session: false,
+            queue: InQueue::new(),
+            zlp_owed: false,
         }
     }
 
@@ -66,43 +80,99 @@ impl<E: Endpoints> Pipe<E> {
         self.ep.finish(event);
     }
 
-    /// Returns true once per session opened since the last call.
+    /// Returns true once per session opened since the last call. The records
+    /// still queued belong to a host that is gone, and a partly sent record
+    /// would lead the new session's stream with a hole, so the queue is
+    /// dropped here.
     pub fn take_new_session(&mut self) -> bool {
-        core::mem::take(&mut self.new_session)
+        if !core::mem::take(&mut self.new_session) {
+            return false;
+        }
+        self.queue.clear();
+        self.zlp_owed = false;
+        true
     }
 
-    /// Bytes of the last accepted OUT packet, until `rx_consume`.
-    pub fn rx(&self) -> Option<&[u8]> {
-        self.rx_pending.map(|n| &self.ep.out_buf()[..n])
+    /// Hands the last OUT packet and the IN queue to `f`, then lets the
+    /// endpoint accept the next packet. Returns false, without calling `f`,
+    /// when no packet waits or when the queue lacks the room for the
+    /// worst-case answer, in which case the endpoint stays parked.
+    pub fn receive(&mut self, f: impl FnOnce(&[u8], &mut InQueue)) -> bool {
+        if self.queue.free() < HEADROOM {
+            return false;
+        }
+        let Some(n) = self.rx_pending else {
+            return false;
+        };
+        f(&self.ep.out_buf()[..n], &mut self.queue);
+        self.rx_consume();
+        true
     }
 
-    /// Lets the OUT endpoint accept the next packet.
-    pub fn rx_consume(&mut self) {
-        if self.rx_pending.take().is_some() {
-            self.ep.out_accept();
+    /// Returns the IN queue while it has the room for the worst-case output
+    /// of one engine pump.
+    pub fn sink(&mut self) -> Option<&mut InQueue> {
+        (self.queue.free() >= HEADROOM).then_some(&mut self.queue)
+    }
+
+    /// Returns true when the IN endpoint is free and a packet is due:
+    /// queued bytes, or the zero-length packet that closes a burst.
+    pub fn can_send(&self) -> bool {
+        self.tx_ready() && (!self.queue.is_empty() || self.zlp_owed)
+    }
+
+    /// Arms one IN packet off the queue. Called only when
+    /// [`can_send`](Self::can_send) holds.
+    pub fn send_packet(&mut self) {
+        let mut pkt = [0u8; BULK_MPS_HS];
+        let mps = self.mps().min(pkt.len());
+        let n = self.queue.pop_into(&mut pkt[..mps]);
+        self.tx(&pkt[..n]);
+        self.zlp_owed = owes_zlp(n, mps, self.queue.is_empty());
+    }
+
+    /// Sends what the queue holds (the DONE of the loader request among it)
+    /// and returns once it is out or once [`FLUSH_BOUND_US`] has passed on
+    /// the clock `now` reads.
+    pub fn flush(&mut self, mut now: impl FnMut() -> u32, ticks_per_us: u32) {
+        let start = now();
+        let bound = FLUSH_BOUND_US.saturating_mul(ticks_per_us);
+        while now().wrapping_sub(start) < bound {
+            self.poll();
+            if self.tx_ready() {
+                if self.queue.is_empty() && !self.zlp_owed {
+                    return;
+                }
+                self.send_packet();
+            }
         }
     }
 
-    /// Returns true when the bulk IN endpoint is free.
-    pub fn tx_ready(&self) -> bool {
-        self.configured && !self.tx_busy
-    }
-
-    /// Queues one IN packet (at most the bulk packet size).
-    pub fn tx(&mut self, bytes: &[u8]) {
-        debug_assert!(self.tx_ready() && bytes.len() <= self.mps());
-        self.ep.in_buf()[..bytes.len()].copy_from_slice(bytes);
-        self.ep.in_send(bytes.len(), self.tx_tog);
-        self.tx_busy = true;
-    }
-
     /// Current bulk packet ceiling (per negotiated speed).
-    pub fn mps(&self) -> usize {
+    fn mps(&self) -> usize {
         if self.ep.high_speed() {
             BULK_MPS_HS
         } else {
             BULK_MPS_FS
         }
+    }
+
+    fn tx_ready(&self) -> bool {
+        self.configured && !self.tx_busy
+    }
+
+    fn rx_consume(&mut self) {
+        if self.rx_pending.take().is_some() {
+            self.ep.out_accept();
+        }
+    }
+
+    /// Queues one IN packet (at most the bulk packet size).
+    fn tx(&mut self, bytes: &[u8]) {
+        debug_assert!(self.tx_ready() && bytes.len() <= self.mps());
+        self.ep.in_buf()[..bytes.len()].copy_from_slice(bytes);
+        self.ep.in_send(bytes.len(), self.tx_tog);
+        self.tx_busy = true;
     }
 
     fn on_bus_reset(&mut self) {

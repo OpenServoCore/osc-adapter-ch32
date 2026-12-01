@@ -229,6 +229,9 @@ struct EpState {
     events: RefCell<VecDeque<UsbEvent>>,
     log: RefCell<Vec<EpOp>>,
     high_speed: Cell<bool>,
+    /// A host that takes every IN packet: each `in_send` queues its
+    /// `InComplete`.
+    host_reads: Cell<bool>,
     in_buf: UnsafeCell<[u8; EP_BUF]>,
     out_buf: UnsafeCell<[u8; EP_BUF]>,
 }
@@ -244,6 +247,7 @@ impl FakeEndpoints {
             events: RefCell::new(VecDeque::new()),
             log: RefCell::new(Vec::new()),
             high_speed: Cell::new(high_speed),
+            host_reads: Cell::new(false),
             in_buf: UnsafeCell::new([0; EP_BUF]),
             out_buf: UnsafeCell::new([0; EP_BUF]),
         }))
@@ -264,6 +268,10 @@ impl FakeEndpoints {
             len: bytes.len(),
             toggle_ok,
         });
+    }
+
+    pub fn set_host_reads(&self, on: bool) {
+        self.0.host_reads.set(on);
     }
 
     pub fn log(&self) -> Vec<EpOp> {
@@ -344,6 +352,9 @@ impl traits::Endpoints for FakeEndpoints {
             bytes: arr[..len].to_vec(),
             data1,
         });
+        if self.0.host_reads.get() {
+            self.event(UsbEvent::InComplete { ep: 1 });
+        }
     }
     fn in_nak(&mut self) {
         self.push(EpOp::InNak);
