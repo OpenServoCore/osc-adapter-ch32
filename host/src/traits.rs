@@ -1,4 +1,5 @@
-//! Host transport interfaces, engine-owned (driver-pattern sec 5.1); chip
+//! Host transport interfaces, engine-owned (driver-pattern sec 5.1), plus
+//! the digital output the board's LED and rails are driven through; chip
 //! providers implement them over real peripherals, tests over recording
 //! fakes. Deliberately absent (see the crate doc for the grid rationale):
 //! a break wake (all host RX is solicited; breaks reach the framer as ring
@@ -103,6 +104,29 @@ pub trait Providers {
     /// so the engine constructs it rather than threading it through `new`.
     #[cfg(feature = "bench")]
     type Edges: EdgeCapture + Default;
+}
+
+/// Two-state level of a digital line.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Level {
+    Low,
+    High,
+}
+
+impl Level {
+    /// Returns the other level.
+    pub const fn inverted(self) -> Self {
+        match self {
+            Level::Low => Level::High,
+            Level::High => Level::Low,
+        }
+    }
+}
+
+/// Drives one digital output. The provider binds one instance to one pin,
+/// and the caller knows which level is active.
+pub trait DigitalOut {
+    fn set(&mut self, level: Level);
 }
 
 /// Wrap-aware "`a` is at or after `b`" on the u32 tick domain.
