@@ -156,9 +156,12 @@ sec 2.4's crate stack describes one *bus role*. A project that ships both ends o
 
 | | host |
 |---|---|
+| domain types (chip-agnostic) | `osc-adapter-link` (`link/`) |
 | core lib (chip-agnostic) | `osc-host` (`host/`) |
 | chip lib (orchestration) | `osc-host-ch32` (`ch32/`) |
 | board bins | `osc-adapter-wchlinke` (`boards/osc-adapter-wchlinke/`) |
+
+`osc-adapter-link` holds the records the core lib serves and a client program builds and parses. It is the one crate of the column that a client depends on.
 
 Foundation crates - `osc-protocol` among them - belong to no column.
 

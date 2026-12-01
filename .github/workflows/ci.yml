@@ -10,7 +10,7 @@ env:
 
 jobs:
   stable:
-    name: stable (osc-host)
+    name: stable (osc-adapter-link, osc-host)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,10 +43,10 @@ jobs:
         uses: dtolnay/rust-toolchain@1.92
       - uses: Swatinem/rust-cache@v2
       - name: cargo test
-        run: cargo test -p osc-host --features bench
+        run: cargo test -p osc-adapter-link -p osc-host --features bench
 
   miri:
-    name: miri (osc-host)
+    name: miri (osc-adapter-link, osc-host)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -56,7 +56,7 @@ jobs:
           components: miri
       - uses: Swatinem/rust-cache@v2
       - name: cargo miri test
-        run: cargo +nightly miri test -p osc-host --features bench
+        run: cargo +nightly miri test -p osc-adapter-link -p osc-host --features bench
 
   chip:
     name: chip (osc-host-ch32)
