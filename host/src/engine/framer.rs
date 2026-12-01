@@ -14,6 +14,7 @@
 
 use osc_protocol::FrameBytes;
 use osc_protocol::crc::{checksum as osc_crc, update as osc_crc_continue};
+use osc_protocol::frame::Header;
 use osc_protocol::wire::{self, Id, Inst};
 
 /// One CRC-clean frame view over the ring. `payload_pos` names the
@@ -101,7 +102,7 @@ impl Framer {
         }
         let mask = ring.len() - 1;
         let at = self.anchor as usize & mask;
-        let verdict = probe(ring, mask, at, unread as usize);
+        let verdict = probe(ring, at, unread as usize);
         let here = self.mark;
         self.mark = here.wrapping_add(1);
         if let Probe::Clean { id, inst, len } = verdict {
@@ -168,16 +169,15 @@ enum Probe {
     },
 }
 
-fn probe(ring: &[u8], mask: usize, at: usize, avail: usize) -> Probe {
+fn probe(ring: &[u8], at: usize, avail: usize) -> Probe {
     if ring[at] != 0x00 {
         return Probe::Junk;
     }
-    if avail < 4 {
+    if avail < Header::SIZE {
         return Probe::Partial;
     }
-    let id = Id::new(ring[(at + 1) & mask]);
-    let len = ring[(at + 2) & mask];
-    let inst = Inst::from_byte(ring[(at + 3) & mask]);
+    let hb: [u8; Header::SIZE] = tinyslice::ring_array(ring, at);
+    let &Header { id, len, inst, .. } = Header::from_bytes(&hb);
     let valid_shape = len >= 3
         && id.is_valid()
         && (inst.is_status() || inst.opcode().is_some())
@@ -194,9 +194,7 @@ fn probe(ring: &[u8], mask: usize, at: usize, avail: usize) -> Probe {
     // the wire checksum over ID..payload.
     let clen = wire::covered_len(len);
     let crc = ring_crc(ring, at, clen);
-    let lo = ring[(at + clen) & mask];
-    let hi = ring[(at + clen + 1) & mask];
-    if crc != u16::from_le_bytes([lo, hi]) {
+    if crc != u16::from_le_bytes(tinyslice::ring_array(ring, at + clen)) {
         return Probe::Junk;
     }
     Probe::Clean { id, inst, len }

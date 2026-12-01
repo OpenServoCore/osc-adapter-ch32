@@ -115,7 +115,7 @@ impl TbFramer {
             return TbStep::Partial;
         }
 
-        let len = u16::from_le_bytes([byte(8), byte(9)]) as usize;
+        let len = u16::from_le_bytes(tinyslice::ring_array(ring, at + 8)) as usize;
         let footprint = OVERHEAD + len;
         if len > max_data as usize || footprint > ring.len() {
             return self.consume(1);
@@ -124,7 +124,7 @@ impl TbFramer {
             return TbStep::Partial;
         }
         let crc = ring_crc(ring, at, HEADER + len);
-        if crc != u16::from_le_bytes([byte(HEADER + len), byte(HEADER + len + 1)]) {
+        if crc != u16::from_le_bytes(tinyslice::ring_array(ring, at + HEADER + len)) {
             return self.consume(1);
         }
         let status = byte(3);
@@ -136,7 +136,7 @@ impl TbFramer {
         TbStep::Frame(TbFrame {
             cmd: byte(2),
             status,
-            addr: u32::from_le_bytes([byte(4), byte(5), byte(6), 0]),
+            addr: tinyslice::get_le_bytes(&tinyslice::ring_array::<3>(ring, at + 4)),
             flags: byte(7),
             data: payload_view(ring, data_pos, len),
             data_pos,

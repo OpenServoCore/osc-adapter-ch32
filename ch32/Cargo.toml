@@ -13,6 +13,7 @@ osc-host         = { path = "../host" }
 osc-protocol     = { git = "https://github.com/OpenServoCore/osc-protocol", branch = "main" }
 osc-servo-abi    = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
 critical-section = "1.2"
+tinyslice        = { git = "https://github.com/OpenServoCore/tinyslice" }
 
 # RISC-V targets lack hardware CAS; opt into the single-core assumption so
 # RMW lowers to lw/sw pairs instead of pulling in critical-section. Host

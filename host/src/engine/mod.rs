@@ -505,7 +505,7 @@ impl<P: Providers> HostBus<P> {
         let end = tb_framer::HEADER + data.len();
         b[tb_framer::HEADER..end].copy_from_slice(data);
         let crc = tb_framer::tb_crc(0xFFFF, &b[..end]);
-        b[end..end + 2].copy_from_slice(&crc.to_le_bytes());
+        tinyslice::put_le_bytes(&mut b[end..end + 2], crc.into());
         self.tb_len = (end + 2) as u16;
         self.tb = Some(TbPlan { expect, window });
         self.gate_tx();

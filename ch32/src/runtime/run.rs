@@ -65,16 +65,22 @@ impl TxQueue {
     /// packet boundaries carry no meaning).
     fn pop_into(&mut self, dst: &mut [u8]) -> usize {
         let n = dst.len().min(self.len);
-        for item in dst[..n].iter_mut() {
-            *item = self.buf[self.read];
-            self.read = (self.read + 1) % TXQ_CAP;
-        }
+        let head = n.min(TXQ_CAP - self.read);
+        tinyslice::copy_from_split(
+            &mut dst[..n],
+            &self.buf[self.read..self.read + head],
+            &self.buf[..n - head],
+        );
+        self.read = (self.read + n) % TXQ_CAP;
         self.len -= n;
         n
     }
 }
 
 impl RecordSink for TxQueue {
+    // Out of line: the server records from every response site, and an
+    // inlined copy repeats at each (about 1.8 KB of text).
+    #[inline(never)]
     fn record(&mut self, record: &[u8]) {
         // SAFETY-net, not flow control: the PUMP_HEADROOM gate makes a
         // full queue unreachable; a breach would corrupt record framing,
@@ -83,11 +89,14 @@ impl RecordSink for TxQueue {
         if record.len() > self.free() {
             return;
         }
-        let mut write = (self.read + self.len) % TXQ_CAP;
-        for &b in record {
-            self.buf[write] = b;
-            write = (write + 1) % TXQ_CAP;
-        }
+        let write = (self.read + self.len) % TXQ_CAP;
+        let head = record.len().min(TXQ_CAP - write);
+        let (wrapped, from_write) = self.buf.split_at_mut(write);
+        tinyslice::copy_to_split(
+            &mut from_write[..head],
+            &mut wrapped[..record.len() - head],
+            record,
+        );
         self.len += record.len();
     }
 }
@@ -264,5 +273,23 @@ mod tests {
         q.record(&[1, 2, 3]);
         assert_eq!(drain(&mut q), [1, 2, 3]);
         assert_eq!(q.free(), TXQ_CAP);
+    }
+
+    #[test]
+    fn records_and_pops_wrap_the_ring_in_order() {
+        let mut q = TxQueue::new();
+        q.record(&[0; TXQ_CAP - 3]);
+        let mut big = [0u8; TXQ_CAP];
+        assert_eq!(q.pop_into(&mut big), TXQ_CAP - 3);
+        let rec: Vec<u8> = (1..=200).collect();
+        q.record(&rec);
+        assert_eq!(q.free(), TXQ_CAP - 200);
+        let mut pkt = [0u8; 2];
+        assert_eq!(q.pop_into(&mut pkt), 2);
+        assert_eq!(pkt, [1, 2]);
+        let mut pkt = [0u8; 2];
+        assert_eq!(q.pop_into(&mut pkt), 2, "a pop across the wrap");
+        assert_eq!(pkt, [3, 4]);
+        assert_eq!(drain(&mut q), rec[4..]);
     }
 }

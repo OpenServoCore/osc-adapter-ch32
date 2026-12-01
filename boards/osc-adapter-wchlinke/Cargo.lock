@@ -123,6 +123,7 @@ version = "0.0.0"
 dependencies = [
  "osc-protocol",
  "osc-servo-abi",
+ "tinyslice",
 ]
 
 [[package]]
@@ -135,6 +136,7 @@ dependencies = [
  "osc-protocol",
  "osc-servo-abi",
  "portable-atomic",
+ "tinyslice",
 ]
 
 [[package]]
@@ -320,6 +322,11 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
+
+[[package]]
+name = "tinyslice"
+version = "0.1.0"
+source = "git+https://github.com/OpenServoCore/tinyslice#a5f6c00b08051fcab62fe0134b5fed0366fbdfee"
 
 [[package]]
 name = "unicode-ident"

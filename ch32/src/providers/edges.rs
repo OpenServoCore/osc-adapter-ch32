@@ -139,9 +139,9 @@ fn drain(side: &mut Side, ring: &SyncUnsafeCell<[u16; CAP_LEN]>, buf: &mut [u16]
     // SAFETY: DMA-owned storage read in place; entries below `written` are
     // complete (the controller finishes a 16-bit beat atomically).
     let data = unsafe { &*ring.get() };
-    for (k, slot) in buf[..n].iter_mut().enumerate() {
-        *slot = data[(side.drained as usize + k) % CAP_LEN];
-    }
+    let start = side.drained as usize % CAP_LEN;
+    let head = n.min(CAP_LEN - start);
+    tinyslice::copy_from_split(&mut buf[..n], &data[start..start + head], &data[..n - head]);
     side.drained = side.drained.wrapping_add(n as u32);
     n
 }
@@ -173,5 +173,25 @@ impl traits::EdgeCapture for Edges {
         s.falls.drained = s.falls.written;
         s.rises.drained = s.rises.written;
         s.overflow = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drain_across_the_ring_end_keeps_the_order() {
+        let ring = SyncUnsafeCell::new(core::array::from_fn(|i| i as u16));
+        let mut side = Side {
+            last_pos: 3,
+            written: CAP_LEN as u32 + 3,
+            drained: CAP_LEN as u32 - 2,
+        };
+        let mut buf = [0u16; 4];
+        assert_eq!(drain(&mut side, &ring, &mut buf), 4);
+        assert_eq!(buf, [CAP_LEN as u16 - 2, CAP_LEN as u16 - 1, 0, 1]);
+        assert_eq!(drain(&mut side, &ring, &mut buf), 1);
+        assert_eq!(buf[0], 2);
     }
 }

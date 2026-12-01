@@ -336,9 +336,9 @@ impl UsbDevice {
         setup.copy_from_slice(&Self::ep0_buf()[..8]);
         let req_type = setup[0];
         let request = setup[1];
-        let value = u16::from_le_bytes([setup[2], setup[3]]);
-        let index = u16::from_le_bytes([setup[4], setup[5]]);
-        let length = u16::from_le_bytes([setup[6], setup[7]]) as usize;
+        let value = tinyslice::get_le_bytes(&setup[2..4]) as u16;
+        let index = tinyslice::get_le_bytes(&setup[4..6]) as u16;
+        let length = tinyslice::get_le_bytes(&setup[6..8]) as usize;
 
         // A SETUP mid-transfer aborts the old one (control-pipe law).
         self.ep0 = Ep0::Idle;

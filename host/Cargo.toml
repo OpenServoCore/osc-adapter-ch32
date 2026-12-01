@@ -12,3 +12,4 @@ bench = []
 [dependencies]
 osc-protocol.workspace = true
 osc-servo-abi.workspace = true
+tinyslice.workspace = true

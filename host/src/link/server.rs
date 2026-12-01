@@ -199,7 +199,7 @@ impl LinkServer {
                     sink.record(rec::done(&mut c.out, a.seq, a.kind, |r| match a.kind {
                         rec::SET_BUS => {
                             r[0] = mode;
-                            r[1..5].copy_from_slice(&bps.to_le_bytes());
+                            tinyslice::put_le_bytes(&mut r[1..5], bps);
                             5
                         }
                         rec::OSC_DEADLINE => 0,
@@ -212,7 +212,7 @@ impl LinkServer {
                         if a.kind == rec::WIRE_BAUD {
                             return 0;
                         }
-                        r[..4].copy_from_slice(&tick.to_le_bytes());
+                        tinyslice::put_le_bytes(&mut r[..4], tick);
                         4
                     }));
                 }
@@ -228,7 +228,7 @@ impl LinkServer {
             if held.len() < 2 {
                 break;
             }
-            let len = u16::from_le_bytes([held[0], held[1]]) as usize;
+            let len = tinyslice::get_le_bytes(&held[..2]) as usize;
             if len < HEADER - 2 || 2 + len > rec::MAX_REQUEST {
                 self.rx_len = 0;
                 self.breached = true;
@@ -243,12 +243,14 @@ impl LinkServer {
             if held.len() < 2 + len {
                 break;
             }
-            let seq = u16::from_le_bytes([held[3], held[4]]);
+            let seq = tinyslice::get_le_bytes(&held[3..5]) as u16;
             self.core
                 .request(held[2], seq, &held[HEADER..2 + len], bus, sink);
             at += 2 + len;
         }
-        self.rx.copy_within(at..self.rx_len, 0);
+        if at > 0 && at < self.rx_len {
+            self.rx.copy_within(at..self.rx_len, 0);
+        }
         self.rx_len -= at;
     }
 }
@@ -1129,15 +1131,26 @@ mod tests {
         let mut two = req(GET_INFO, 1, &[]);
         two.extend_from_slice(&req(RAILS, 2, &[0, 0]));
         r.send(&two);
-        let seqs: Vec<u16> = r
-            .take()
+        assert_eq!(done_seqs(&mut r), [1, 2]);
+
+        // A delivery that ends inside the next request keeps that head.
+        let mut r = rig();
+        let mut joined = req(GET_INFO, 1, &[]);
+        let next = req(RAILS, 2, &[0, 0]);
+        joined.extend_from_slice(&next[..3]);
+        r.send(&joined);
+        r.send(&next[3..]);
+        assert_eq!(done_seqs(&mut r), [1, 2]);
+    }
+
+    fn done_seqs(r: &mut Rig) -> Vec<u16> {
+        r.take()
             .iter()
             .map(|x| match x {
                 Resp::Done { seq, .. } => *seq,
                 other => panic!("{other:?}"),
             })
-            .collect();
-        assert_eq!(seqs, [1, 2]);
+            .collect()
     }
 
     #[test]

@@ -305,9 +305,9 @@ impl ExchangeResult {
 /// Seal a response whose body (after the header) is `body_len` bytes.
 fn sealed(dst: &mut [u8], kind: u8, seq: u16, body_len: usize) -> &[u8] {
     let len = HEADER - 2 + body_len;
-    dst[..2].copy_from_slice(&(len as u16).to_le_bytes());
+    tinyslice::put_le_bytes(&mut dst[..2], len as u32);
     dst[2] = kind;
-    dst[3..5].copy_from_slice(&seq.to_le_bytes());
+    tinyslice::put_le_bytes(&mut dst[3..5], seq.into());
     &dst[..2 + len]
 }
 
@@ -331,9 +331,9 @@ pub fn frame<'a>(dst: &'a mut [u8], seq: u16, slot: u8, frame: (&[u8], &[u8])) -
     dst[HEADER] = slot;
     let at = HEADER + 1;
     let (a, b) = frame;
-    dst[at..at + a.len()].copy_from_slice(a);
-    dst[at + a.len()..at + a.len() + b.len()].copy_from_slice(b);
-    sealed(dst, FRAME, seq, 1 + a.len() + b.len())
+    let n = a.len() + b.len();
+    tinyslice::copy_from_split(&mut dst[at..at + n], a, b);
+    sealed(dst, FRAME, seq, 1 + n)
 }
 
 /// An osc FRAME: `slot(1) id(1) inst(1) payload`.
@@ -350,9 +350,9 @@ pub fn osc_frame<'a>(
     dst[HEADER + 2] = inst;
     let at = HEADER + 3;
     let (a, b) = payload;
-    dst[at..at + a.len()].copy_from_slice(a);
-    dst[at + a.len()..at + a.len() + b.len()].copy_from_slice(b);
-    sealed(dst, FRAME, seq, 3 + a.len() + b.len())
+    let n = a.len() + b.len();
+    tinyslice::copy_from_split(&mut dst[at..at + n], a, b);
+    sealed(dst, FRAME, seq, 3 + n)
 }
 
 /// A tinyboot FRAME (link sec 7.1): `slot(1) cmd(1) status(1) addr(3 LE)
@@ -372,9 +372,9 @@ pub fn tb_frame<'a>(
     dst[HEADER..HEADER + 7].copy_from_slice(&[slot, cmd, status, a0, a1, a2, flags]);
     let at = HEADER + 7;
     let (a, b) = data;
-    dst[at..at + a.len()].copy_from_slice(a);
-    dst[at + a.len()..at + a.len() + b.len()].copy_from_slice(b);
-    sealed(dst, FRAME, seq, 7 + a.len() + b.len())
+    let n = a.len() + b.len();
+    tinyslice::copy_from_split(&mut dst[at..at + n], a, b);
+    sealed(dst, FRAME, seq, 7 + n)
 }
 
 /// EDGE_DRAIN's result: `flags(1: bit0 overflow) now(4) fall_n(1)
@@ -402,18 +402,18 @@ pub fn write_edges(
 struct Writer<'a>(&'a mut [u8], usize);
 
 impl Writer<'_> {
-    fn bytes(&mut self, b: &[u8]) {
-        self.0[self.1..self.1 + b.len()].copy_from_slice(b);
-        self.1 += b.len();
+    fn le(&mut self, v: u32, n: usize) {
+        tinyslice::put_le_bytes(&mut self.0[self.1..self.1 + n], v);
+        self.1 += n;
     }
     fn u8(&mut self, v: u8) {
-        self.bytes(&[v]);
+        self.le(v.into(), 1);
     }
     fn u16(&mut self, v: u16) {
-        self.bytes(&v.to_le_bytes());
+        self.le(v.into(), 2);
     }
     fn u32(&mut self, v: u32) {
-        self.bytes(&v.to_le_bytes());
+        self.le(v, 4);
     }
 }
 
@@ -421,20 +421,19 @@ impl Writer<'_> {
 struct Reader<'a>(&'a [u8], usize);
 
 impl Reader<'_> {
-    fn take<const N: usize>(&mut self) -> [u8; N] {
-        let mut b = [0; N];
-        b.copy_from_slice(&self.0[self.1..self.1 + N]);
-        self.1 += N;
-        b
+    fn le(&mut self, n: usize) -> u32 {
+        let v = tinyslice::get_le_bytes(&self.0[self.1..self.1 + n]);
+        self.1 += n;
+        v
     }
     fn u8(&mut self) -> u8 {
-        self.take::<1>()[0]
+        self.le(1) as u8
     }
     fn u16(&mut self) -> u16 {
-        u16::from_le_bytes(self.take())
+        self.le(2) as u16
     }
     fn u32(&mut self) -> u32 {
-        u32::from_le_bytes(self.take())
+        self.le(4)
     }
 }
 
