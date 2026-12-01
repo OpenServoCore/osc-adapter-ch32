@@ -31,11 +31,11 @@ pub fn init_host(r: Regs, brr: u32) {
 }
 
 /// Send the protocol-law break (protocol sec 3): one 9-bit `0x00`
-/// character under a bracketed M=1 -- start + 9 data lows = 10 low
+/// character under a bracketed M=1 - start + 9 data lows = 10 low
 /// bit-times, then a clean stop. Never the hardware SBK (~14 bits,
 /// off-law). Blocks until the stop bit commits (TC), so DR is free for the
 /// next byte and the M flips bracket a COMPLETED character. Runs only
-/// inside the TX claim window, where RE is off -- the M flips are
+/// inside the TX claim window, where RE is off - the M flips are
 /// invisible to our own receiver. The wait bound is the no-panic plateau
 /// backstop, not a wait that ever runs in practice.
 #[inline]

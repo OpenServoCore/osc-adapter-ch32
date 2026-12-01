@@ -1,4 +1,4 @@
-//! TIM2 wire-edge capture -- the instrument's stopwatch (proven on
+//! TIM2 wire-edge capture - the instrument's stopwatch (proven on
 //! silicon). Partial remap 2 routes CH3 onto PB10 (the bus
 //! pin, input path live under USART3 AF); IC3 takes TI3 falling, IC4
 //! cross-selects TI3 rising; each capture DMA-drains to its ring with
@@ -7,7 +7,7 @@
 //! phantoms, the swallowed break fall) are the PC decoder's contract.
 //!
 //! Tick domain: PSC divides PCLK1 144 MHz to 18 MHz = the SysTick domain,
-//! and CNT is aligned to the SysTick count at init -- both count HCLK/8,
+//! and CNT is aligned to the SysTick count at init - both count HCLK/8,
 //! so the offset stays constant forever and u16 captures unwrap directly
 //! against engine ticks.
 

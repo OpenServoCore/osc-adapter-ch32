@@ -1,4 +1,4 @@
-//! DMA1 primitives -- the four channels this crate claims: CH3 is the
+//! DMA1 primitives - the four channels this crate claims: CH3 is the
 //! USART3 RX ring (circular, armed once, never raises an IRQ), CH2 the
 //! USART3 TX arm (one span at a time; completion is the USART TC, never a
 //! channel flag), CH1/CH7 the TIM2 CH3/CH4 edge-capture rings (circular,

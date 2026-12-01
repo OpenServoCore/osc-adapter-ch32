@@ -1,4 +1,4 @@
-//! Host transport interfaces, engine-owned; chip
+//! Host transport interfaces, engine-owned (driver-pattern sec 5.1); chip
 //! providers implement them over real peripherals, tests over recording
 //! fakes. Deliberately absent (see the crate doc for the grid rationale):
 //! a break wake (all host RX is solicited; breaks reach the framer as ring
@@ -27,8 +27,8 @@ pub trait RxRing {
     fn marked(&self) -> u32;
 }
 
-/// One-shot compare on the host tick domain. The host is crystal-clocked --
-/// it is the bus's syntonization root (protocol sec 8.3) -- so there is no
+/// One-shot compare on the host tick domain. The host is crystal-clocked -
+/// it is the bus's syntonization root (protocol sec 8.3) - so there is no
 /// trim-step constant here. `set` arms the compare; the chip ISR it fires
 /// calls back into the engine's `on_deadline`.
 pub trait Deadline {
@@ -40,7 +40,7 @@ pub trait Deadline {
 
 /// TX side of the wire: drive discipline + law break + byte streaming.
 /// Send completion surfaces as the chip calling the engine's
-/// `on_tx_complete`. The provider owns break/M-bit sequencing internally --
+/// `on_tx_complete`. The provider owns break/M-bit sequencing internally -
 /// a `send` queued behind a break is legal, and blocking a character time
 /// inside the provider is acceptable.
 pub trait TxWire {
@@ -50,7 +50,7 @@ pub trait TxWire {
     /// One law break: a 10-bit `0x00` character (protocol sec 3). Wire
     /// claimed. Never the off-law hardware SBK (~14 bits).
     fn send_break(&mut self);
-    /// Stream one span (DMA arm or PIO -- provider's choice).
+    /// Stream one span (DMA arm or PIO - provider's choice).
     fn send(&mut self, span: &[u8]);
     /// Drive the line dominant and hold it (rescue pulse, protocol sec 8.1);
     /// ends at [`release`](Self::release). The engine times the pulse.
@@ -73,7 +73,7 @@ pub trait UsartBaud {
 /// Timestamped wire-edge capture, the adapter-as-instrument organ: both
 /// polarities of every wire transition, hardware-stamped on the `Deadline`
 /// tick domain's low 16 bits, captured continuously from boot (never
-/// re-armed -- re-arming mangles captures). Drains
+/// re-armed - re-arming mangles captures). Drains
 /// are consumer-paced like the rest of the instrument surface; a ring lap
 /// between drains sets the sticky overflow flag rather than lying.
 ///
@@ -87,13 +87,13 @@ pub trait EdgeCapture {
     fn drain_falls(&mut self, buf: &mut [u16]) -> usize;
     /// Pop up to `buf.len()` rising-edge ticks in capture order.
     fn drain_rises(&mut self, buf: &mut [u16]) -> usize;
-    /// A ring lapped undrained captures since the last reset -- sticky.
+    /// A ring lapped undrained captures since the last reset - sticky.
     fn overflow(&self) -> bool;
     /// Drop unread captures and the overflow flag.
     fn reset(&mut self);
 }
 
-/// Role bundle for the `HostBus` composite.
+/// Role bundle for the `HostBus` composite (driver-pattern sec 5.4).
 pub trait Providers {
     type Ring: RxRing;
     type Deadline: Deadline;

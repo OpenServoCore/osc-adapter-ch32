@@ -1,4 +1,4 @@
-//! Driver registry -- one cell, one accessor: the `HostBus` engine
+//! Driver registry - one cell, one accessor: the `HostBus` engine
 //! instance. The link server and USB device are main-loop locals in
 //! `runtime::run` (nothing else reaches them); only the bus is shared
 //! between the transport ISRs and the main loop.
@@ -15,7 +15,8 @@ use crate::providers::ring::RxRing;
 use crate::providers::tx_wire::TxWire;
 use crate::providers::usart_baud::UsartBaud;
 
-/// Bundle of the chip-side providers the engine consumes.
+/// Bundle of the chip-side providers the engine consumes (driver-pattern
+/// sec 5.4).
 pub struct LinkEProviders;
 
 impl Providers for LinkEProviders {
@@ -47,7 +48,7 @@ pub struct Drivers;
 #[allow(clippy::missing_safety_doc)]
 impl Drivers {
     /// SAFETY: bringup-only, pre-IRQ; sole writer. Called exactly once,
-    /// after USART3 and the CH3 ring are live -- the engine assumes a
+    /// after USART3 and the CH3 ring are live - the engine assumes a
     /// receiving wire from its first poll.
     pub unsafe fn install(boot_rate: BaudRate) {
         // SAFETY: see fn doc.

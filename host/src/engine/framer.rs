@@ -19,7 +19,7 @@ use osc_protocol::wire::{self, Id, Inst};
 
 /// One CRC-clean frame view over the ring. `payload_pos` names the
 /// payload's ring index so a caller can re-materialize the view after the
-/// borrow ends (see [`payload_view`]).
+/// borrow ends (see `payload_view`).
 #[derive(Debug)]
 pub struct Frame<'a> {
     pub id: Id,

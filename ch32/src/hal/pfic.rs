@@ -59,7 +59,7 @@ pub fn enable_core(irq: usize) {
 
 /// Mask and unpend every interrupt source. The WCH loader's jump to the
 /// APP is not a reset: whatever it left enabled or pending in the PFIC
-/// arrives here live, and qingke-rt's startup enables MIE -- scrub before
+/// arrives here live, and qingke-rt's startup enables MIE - scrub before
 /// anything else can matter (first line of bringup).
 pub fn scrub_loader_state() {
     PFIC.irer1().write(|w| w.0 = !0);
@@ -110,7 +110,7 @@ pub fn pend_software() {
     PFIC.ipsr1().write(|w| w.0 = 1 << SOFTWARE_IRQ);
 }
 
-/// PFIC system reset -- the IAP disarm path's exit. The WCH loader cold
+/// PFIC system reset - the IAP disarm path's exit. The WCH loader cold
 /// boots, finds b5 disarmed, and stays resident for wlink-iap.
 pub fn software_reset() -> ! {
     PFIC.sctlr().modify(|w| w.set_sysreset(true));

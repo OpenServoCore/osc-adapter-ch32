@@ -198,7 +198,7 @@ fn owes_zlp(sent: usize, mps: usize, drained: bool) -> bool {
 }
 
 /// Drain the queued records (the ADAPTER_IAP DONE among them) out the IN
-/// endpoint, bounded -- then the port is allowed to die.
+/// endpoint, bounded - then the port is allowed to die.
 fn flush_pipe(usb: &mut UsbDevice, txq: &mut TxQueue, mut zlp_owed: bool) {
     let start = systick::ticks();
     let bound = FLUSH_BOUND_US.saturating_mul(systick::TICKS_PER_US);

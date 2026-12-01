@@ -1,4 +1,4 @@
-//! V305 peripheral primitives (register dance only -- no policy, no driver
+//! V305 peripheral primitives (register dance only - no policy, no driver
 //! state). Single chip variant, so files stay flat.
 
 pub mod dma;

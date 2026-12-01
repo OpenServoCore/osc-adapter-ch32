@@ -1,11 +1,11 @@
-//! Edge-capture provider -- binds the engine's `EdgeCapture` to the TIM2
+//! Edge-capture provider - binds the engine's `EdgeCapture` to the TIM2
 //! capture rings (DMA1_CH1 falls / DMA1_CH7 rises, armed once by `arm`).
 //! Drains are consumer-paced; `poll_accumulate` (main loop) keeps the
 //! written totals honest between drains so a full ring lap can never
 //! masquerade as fresh data.
 //!
 //! Access discipline: every method here runs in MAIN-loop context only
-//! (the link server's dispatch and the run loop) -- no ISR touches the
+//! (the link server's dispatch and the run loop) - no ISR touches the
 //! capture state, so the plain statics need no synchronization beyond the
 //! single-context contract.
 
@@ -17,7 +17,7 @@ use crate::hal::{dma, tim2cap};
 
 /// Entries per ring (2 KB each). At the worst-case sustained edge rate
 /// (alternating bits at 3M = one edge per bit) a ring holds ~340 us of
-/// traffic -- orders past the main loop's poll cadence.
+/// traffic - orders past the main loop's poll cadence.
 const CAP_LEN: usize = 1024;
 
 static FALLS: SyncUnsafeCell<[u16; CAP_LEN]> = SyncUnsafeCell::new([0; CAP_LEN]);

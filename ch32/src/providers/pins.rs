@@ -2,13 +2,13 @@
 //! live here with their rules rather than behind a wiring schema.
 //!
 //! PIN RULES (all datasheet- or bench-pinned):
-//! - PA13/PA14 (SWD) are NEVER configured -- the stock-probe one-clip
+//! - PA13/PA14 (SWD) are NEVER configured - the stock-probe one-clip
 //!   attach depends on it.
 //! - PB6/PB7 belong to the USBHS PHY; no GPIO config touches them.
 //! - PA5 = 3V3 header rail enable, ACTIVE LOW (CH217K U4), driven low at
 //!   boot so the DUT side has power. PA5 shares package pin 2 with PA1
 //!   (double bond): PA1 stays an input.
-//! - PB12 = 5V rail enable, ACTIVE LOW (CH217K U3), driven low at boot --
+//! - PB12 = 5V rail enable, ACTIVE LOW (CH217K U3), driven low at boot -
 //!   both rails default ON so a bare adapter powers its bus; the link's
 //!   RAILS_BOOT_STATE mirror must match.
 //! - PB2 = unbonded die pad (datasheet Note 5): input pull-down to stop
@@ -61,12 +61,12 @@ pub fn led(on: bool) {
     gpio::set_level(GPIOC, 9, !on);
 }
 
-/// DUT 3V3 rail (CH217K U4 EN, ACTIVE LOW -- bench-measured).
+/// DUT 3V3 rail (CH217K U4 EN, ACTIVE LOW - bench-measured).
 pub fn rail_3v3(on: bool) {
     gpio::set_level(GPIOA, 5, !on);
 }
 
-/// 5V header rail (CH217K U3 EN = PB12, ACTIVE LOW -- bench-verified by
+/// 5V header rail (CH217K U3 EN = PB12, ACTIVE LOW - bench-verified by
 /// fleet power-cycle: off = ping timeout, on = ping complete).
 pub fn rail_5v(on: bool) {
     gpio::set_level(GPIOB, 12, !on);

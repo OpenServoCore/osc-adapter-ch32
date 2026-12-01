@@ -1,9 +1,9 @@
 //! Instrument raw wire ops: the engine-owned side door behind the link
-//! 0x6x family. Deliberately outside the command pipeline -- no Shape
+//! 0x6x family. Deliberately outside the command pipeline - no Shape
 //! validation (malformed frames are the point), no reply awaits, no sec
 //! 3.4 pacing. What it shares with commands is the wire itself: the same
 //! TxWire provider and drive discipline, the same TC completion routing,
-//! and the one-owner rule -- a wire op and a command reject each other as
+//! and the one-owner rule - a wire op and a command reject each other as
 //! Busy through the same State machine.
 
 use crate::traits::{Deadline, Providers, TxWire, UsartBaud, tick_reached};
@@ -31,7 +31,7 @@ enum Phase {
     Pulse,
     /// Break train: `left` bare breaks on the `gap`-tick grid. The
     /// Training twin whose gap is caller-chosen instead of parsed from the
-    /// announce -- a lying announce is the trim suite's clock-offset
+    /// announce - a lying announce is the trim suite's clock-offset
     /// injector.
     Train { left: u8, gap: u32 },
 }
@@ -87,7 +87,7 @@ impl<P: Providers> HostBus<P> {
         &mut self.wire.edges
     }
 
-    /// Current engine tick -- the drain reply's unwrap reference.
+    /// Current engine tick - the drain reply's unwrap reference.
     pub fn now(&self) -> u32 {
         self.deadline.now()
     }
@@ -104,7 +104,7 @@ impl<P: Providers> HostBus<P> {
     pub fn wire_send(&mut self, bytes: &[u8]) -> Result<(), SubmitError> {
         self.wire_ready()?;
         if bytes.is_empty() {
-            // A bare break never raises TC (TxWire contract) -- an empty
+            // A bare break never raises TC (TxWire contract) - an empty
             // send would wedge WireTx, so it is not a legal op.
             return Err(SubmitError::Invalid(InvalidReason::BadPayload));
         }
@@ -169,7 +169,7 @@ impl<P: Providers> HostBus<P> {
     }
 
     /// Length-prefixed frames fired back-to-back, each break-framed. The
-    /// inter-frame gap is one TC service -- microseconds, under a character
+    /// inter-frame gap is one TC service - microseconds, under a character
     /// time at every operational baud.
     pub fn wire_burst(&mut self, stream: &[u8]) -> Result<(), SubmitError> {
         self.wire_ready()?;
@@ -198,7 +198,7 @@ impl<P: Providers> HostBus<P> {
         Ok(())
     }
 
-    /// Hold the wire dominant for `us` microseconds (any width -- the
+    /// Hold the wire dominant for `us` microseconds (any width - the
     /// engine's rescue verb owns the protocol-shaped 1 ms pulse; this is
     /// the instrument's sweepable version).
     pub fn wire_pulse_low(&mut self, us: u16) -> Result<(), SubmitError> {

@@ -1,4 +1,4 @@
-//! RX ring provider -- binds the engine's `RxRing` to DMA1_CH3, the USART3
+//! RX ring provider - binds the engine's `RxRing` to DMA1_CH3, the USART3
 //! RX byte ring armed once at bringup and read as a running byte count,
 //! plus the break marks the USART3 vector publishes. The "never contains
 //! own TX" contract is enforced upstream: RE is off for the whole claim
@@ -14,7 +14,7 @@ use osc_protocol::wire;
 use crate::hal::dma;
 
 /// Power of two exceeding the 258 B max frame with polling margin
-/// (trait contract) -- and past a full ENUM collect burst.
+/// (trait contract) - and past a full ENUM collect burst.
 const RING_LEN: usize = 1024;
 
 static RING: SyncUnsafeCell<[u8; RING_LEN]> = SyncUnsafeCell::new([0; RING_LEN]);

@@ -59,7 +59,7 @@ pub fn on_software() {
     unsafe { Drivers::bus() }.on_tx_complete();
 }
 
-/// SysTick compare -- an engine deadline is due (train pacing, rescue
+/// SysTick compare - an engine deadline is due (train pacing, rescue
 /// hold, pacing gap) or a `pend_systick` late-arm wake. CNTIF is cleared
 /// first: a body that returns without re-arming must not re-fire on the
 /// stale latch.

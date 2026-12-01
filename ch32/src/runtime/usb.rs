@@ -1,5 +1,5 @@
 //! Polled USBHS vendor-class device: EP0 control FSM + one bulk pair
-//! (EP1 OUT = pipe bytes in, EP1 IN = records out). No interrupt vector --
+//! (EP1 OUT = pipe bytes in, EP1 IN = records out). No interrupt vector -
 //! the main loop calls [`UsbDevice::poll`] and the controller's `int_busy`
 //! auto-NAK holds the host off while a flag waits for service. No class
 //! machinery: descriptors, SET_ADDRESS/SET_CONFIGURATION, the vendor
@@ -138,7 +138,7 @@ const STR_MANUFACTURER: &str = "OpenServoCore";
 const STR_PRODUCT: &str = "osc-adapter-wchlinke";
 const STR_INTERFACE: &str = "osc-host";
 
-/// ESIG 96-bit UID (RM: 0x1FFFF7E8) -- the serial string source.
+/// ESIG 96-bit UID (RM: 0x1FFFF7E8) - the serial string source.
 const UID_BASE: *const u32 = 0x1FFF_F7E8 as *const u32;
 
 // --- device state -----------------------------------------------------------

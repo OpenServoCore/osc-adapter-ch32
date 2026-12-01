@@ -1,6 +1,6 @@
 //! Flash primitives for the IAP disarm write: standard unlock + halfword
 //! program, fast-mode unlock + 256 B page erase (RM sec 32). Exactly what
-//! rewriting the loader's signature page needs -- nothing else in this
+//! rewriting the loader's signature page needs - nothing else in this
 //! crate touches flash.
 
 use ch32_metapac::FLASH;

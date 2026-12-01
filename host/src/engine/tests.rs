@@ -151,7 +151,7 @@ fn invalid_exchange_never_touches_the_wire() {
     });
     assert_eq!(err, Err(SubmitError::Invalid(shape::InvalidReason::BadId)));
     assert!(r.wire.log().is_empty());
-    // And the engine stayed idle -- a refused submit costs nothing.
+    // And the engine stayed idle - a refused submit costs nothing.
     let (id, inst) = ping(1);
     assert!(
         r.bus
@@ -480,7 +480,7 @@ fn trailing_energy_is_flagged() {
 fn parked_collision_residue_is_still_evidence() {
     // Superimposed ENUM replies can wire-AND into a plausible frame PREFIX
     // that parks the resolver (real-fleet finding): the quiet horizon then
-    // completes the collect having killed nothing -- indistinguishable from
+    // completes the collect having killed nothing - indistinguishable from
     // an empty subtree unless unresolved ring bytes count as garble.
     let mut r = rig();
     let mut p = [0u8; 24];
@@ -534,7 +534,7 @@ fn cal_train_rides_a_drift_free_grid() {
         &p[..n],
     );
 
-    // gaps + 1 = 4 breaks, each armed at the previous target + gap -- ISR
+    // gaps + 1 = 4 breaks, each armed at the previous target + gap - ISR
     // lateness must not accumulate down the train.
     let mut grid = Vec::new();
     for _ in 0..4 {
@@ -1270,7 +1270,7 @@ mod wire {
     #[test]
     fn wire_send_is_break_plus_raw_bytes_then_wire_done() {
         let mut r = rig();
-        // Deliberately not a legal frame -- raw means raw.
+        // Deliberately not a legal frame - raw means raw.
         r.bus.wire_send(&[0xDE, 0xAD]).unwrap();
         let log = r.wire.log();
         assert_eq!(log[0], WireOp::Claim);

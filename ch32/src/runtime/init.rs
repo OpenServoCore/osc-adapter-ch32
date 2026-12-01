@@ -1,5 +1,5 @@
-//! Bringup: hardware powered + configured -> engine installed -> IRQs
-//! hot. The adapter boots its wire at the
+//! Bringup: hardware powered + configured -> engine installed -> IRQs hot
+//! (driver-pattern sec 9.4 contract). The adapter boots its wire at the
 //! fleet's 1M default; the client moves both ends when it wants more.
 
 use ch32_metapac::USART3;

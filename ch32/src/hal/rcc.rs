@@ -36,7 +36,7 @@ pub fn enable_peripherals() {
 ///
 /// Two loader-entry hazards (measured): (1) the loader can hand over a
 /// chip already RUNNING ON THE PLL, and a PLL driving SYSCLK ignores
-/// PLLON=0 -- every PLL config write silently bounces until SYSCLK moves
+/// PLLON=0 - every PLL config write silently bounces until SYSCLK moves
 /// off it; (2) the loader's prescalers (PPRE1=/2) and CFGR2 PREDIV1
 /// survive entry and must be forced, never trusted. Returns false and
 /// stays on the loader's clock if the crystal never reports ready.

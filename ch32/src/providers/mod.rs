@@ -1,4 +1,4 @@
-//! Provider layer -- implements the engine-owned `osc_host::traits`
+//! Provider layer - implements the engine-owned `osc_host::traits`
 //! interfaces over HAL primitives, plus the two system providers (clocks,
 //! pins) called once from bringup.
 

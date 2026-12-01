@@ -5,7 +5,7 @@
 //!
 //! The flag is byte 5 of the 6-byte signature at 0x08037F08 ("@WCH" + b4 +
 //! b5): 0x5A armed, anything else disarmed (loader disassembly, silicon-
-//! proven). 0x5A -> 0xA5 sets bits, so the write needs an erase -- the
+//! proven). 0x5A -> 0xA5 sets bits, so the write needs an erase - the
 //! containing 256 B page is read back, patched, and rewritten. What else
 //! shares that page is not verified; the preserve-rewrite
 //! keeps it correct either way.

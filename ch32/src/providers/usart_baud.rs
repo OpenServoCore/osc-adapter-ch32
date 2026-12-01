@@ -1,4 +1,4 @@
-//! USART-baud provider -- binds `UsartBaud` to USART3's BRR. Owns the
+//! USART-baud provider - binds `UsartBaud` to USART3's BRR. Owns the
 //! `BaudRate` -> BRR map; every divisor is integer and crystal-exact at
 //! 144 MHz, and all sit above the V305's USARTDIV >= 1 floor (BRR >= 16).
 

@@ -1,6 +1,6 @@
 //! Exchange validation + await-shape derivation: the host-direction mirror
 //! of the servo's decode. Every submitted Exchange runs through [`derive`]
-//! before anything touches the wire -- this is where "clients cannot emit a
+//! before anything touches the wire - this is where "clients cannot emit a
 //! malformed frame" lives. The gate is parse-level validity (exactly what
 //! the servo-side parsers accept); semantic verdicts (id ranges, table
 //! addressing, `limit`) stay the servo's nack, reachable by construction.
@@ -18,7 +18,7 @@ use osc_protocol::wire::{self, Id, Inst, MgmtOp, Opcode};
 pub enum InvalidReason {
     /// Not a wire-valid target (`0x00`, `0xFF`, reserved band).
     BadId,
-    /// Status bit set or reserved opcode -- hosts send instructions.
+    /// Status bit set or reserved opcode - hosts send instructions.
     BadInst,
     /// Payload does not parse for the opcode/flag combination (includes a
     /// unicast CAL: its ack would collide with the train, protocol sec 8.3).
@@ -41,7 +41,7 @@ pub enum Replies {
     /// TEL burst carrier: the arm's own ack streams first (none when the
     /// base shape owed no reply), then `Stream` statuses until one carries
     /// the LAST flag. `window_us` is the client-computed whole-burst
-    /// allowance -- one wide window, never re-armed per frame.
+    /// allowance - one wide window, never re-armed per frame.
     Stream { window_us: u32 },
 }
 
@@ -49,7 +49,7 @@ pub enum Replies {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Shape {
     pub replies: Replies,
-    /// Ring footprint of the largest expected reply frame (bytes) -- the
+    /// Ring footprint of the largest expected reply frame (bytes) - the
     /// per-slot allowance inside the engine's timeout window.
     pub reply_footprint: u16,
     /// MGMT CAL: `(gap_us, gaps)` break train paced after the announce.
@@ -58,7 +58,7 @@ pub struct Shape {
     pub slow: bool,
 }
 
-/// Largest legal frame footprint -- the allowance when the reply size is
+/// Largest legal frame footprint - the allowance when the reply size is
 /// unknowable host-side (profile reads, protocol sec 4.2).
 const MAX_REPLY: u16 = wire::footprint(u8::MAX) as u16;
 /// Empty-payload status footprint (acks, nacks).
@@ -123,7 +123,7 @@ impl Shape {
             Opcode::Mgmt => mgmt(pay, broadcast)?,
         };
 
-        // NOREPLY suppresses the status everywhere the servo honors it --
+        // NOREPLY suppresses the status everywhere the servo honors it -
         // which excludes GREAD slots (a chain slot always replies, protocol sec 5).
         if inst.noreply() && !matches!(shape.replies, Replies::Chain(_)) {
             shape.replies = Replies::None;

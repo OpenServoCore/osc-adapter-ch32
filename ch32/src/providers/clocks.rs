@@ -1,5 +1,5 @@
 //! System provider: clock tree + peripheral gates. HSE-fail policy is the
-//! caller's -- this just reports it and leaves the chip on the loader's
+//! caller's - this just reports it and leaves the chip on the loader's
 //! clock, where the LED still blinks.
 
 use crate::hal::rcc;

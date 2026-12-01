@@ -1,11 +1,11 @@
-//! Deadline provider -- SysTick's free-running low word for `now()`, the
+//! Deadline provider - SysTick's free-running low word for `now()`, the
 //! 64-bit compare + STIE for the wake. The host is crystal-clocked (the
 //! bus's syntonization root), so there is no trim constant here.
 //!
 //! Arm discipline is the servo's soak-proven one: CNTIF cleared before
 //! every arm (no ghost wake from a stale latch), and a set that lands
 //! at-or-behind the running counter is caught by the post-arm recheck and
-//! converted into a PFIC software pend -- the engine due-checks every wake
+//! converted into a PFIC software pend - the engine due-checks every wake
 //! against fresh `now`, so an extra wake is harmless.
 
 use osc_host::traits::{self, tick_reached};

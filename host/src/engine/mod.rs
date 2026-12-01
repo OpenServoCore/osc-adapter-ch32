@@ -4,7 +4,7 @@
 //!
 //! Sans-io surface: `submit` accepts one [`Command`], the chip (or a simulation)
 //! calls `poll` freely plus `on_tx_complete`/`on_deadline` from its ISRs,
-//! and `poll` yields [`Event`]s -- streamed statuses, then exactly one
+//! and `poll` yields [`Event`]s - streamed statuses, then exactly one
 //! [`Terminal`]. Only the CAL train is time-critical inside `on_deadline`
 //! (break placement rides ISR entry); every other transition times off
 //! `now()` in `poll`, so the hardware compare is just a wake.
@@ -49,8 +49,8 @@ pub enum Command<'a> {
     },
     /// An Exchange whose committed effect arms a servo-initiated TEL burst
     /// (the engine cannot know which writes are special; the client tags
-    /// the exchange). After the arm's own ack -- none under NOREPLY or a
-    /// silent broadcast -- the engine keeps collecting status frames until
+    /// the exchange). After the arm's own ack - none under NOREPLY or a
+    /// silent broadcast - the engine keeps collecting status frames until
     /// one satisfies [`tel::stream_last`]. `window_us` is the
     /// client-computed whole-burst allowance: one wide await window, never
     /// re-armed per frame; expiry before LAST is [`Outcome::Timeout`].
@@ -61,7 +61,7 @@ pub enum Command<'a> {
         window_us: u32,
     },
     /// Rescue pulse (protocol sec 8.1: ~1 ms dominant low), then the host
-    /// UART drops to 0.5M in the same verb -- rescued servos are at the
+    /// UART drops to 0.5M in the same verb - rescued servos are at the
     /// rescue rate by definition, so there is no way to half-do it.
     Rescue,
     /// Host-side UART rate only, any rate (an osc catalog rate takes the
@@ -100,14 +100,14 @@ pub enum TbExpect {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SubmitError {
-    /// One outstanding command, ever -- including an unconsumed terminal.
+    /// One outstanding command, ever - including an unconsumed terminal.
     Busy,
     Invalid(InvalidReason),
 }
 
 /// Wire-level evidence gathered over one command, attached to its terminal.
 /// The ENUM walk's collision verdicts (clean / garble / quiet) are client
-/// policy over these counts -- the walk never lives in the engine.
+/// policy over these counts - the walk never lives in the engine.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WireEvidence {
     /// CRC-clean status frames delivered (a TEL burst can run to
@@ -116,7 +116,7 @@ pub struct WireEvidence {
     /// Ring bytes that anchored no clean status (junk, CRC failures, and
     /// any rogue non-status frame).
     pub garble: u16,
-    /// Garble arrived after the last clean frame -- the protocol sec 8.2 trailing-
+    /// Garble arrived after the last clean frame - the protocol sec 8.2 trailing-
     /// energy signal.
     pub garble_after_last_frame: bool,
     /// Whole RX rings that landed before the walk read them (the consumer
@@ -147,12 +147,12 @@ pub struct Terminal {
 
 /// Pulled by the caller until `None`; the link server turns these into pipe
 /// records. Statuses stream before their terminal. Status payloads borrow
-/// the ring zero-copy -- consumed before the next call by construction.
+/// the ring zero-copy - consumed before the next call by construction.
 #[derive(Debug)]
 pub enum Event<'a> {
     Status {
         /// GREAD list position; 0 for unicast; arrival order under Collect.
-        /// For TEL burst frames a wrapping arrival index -- the payload's
+        /// For TEL burst frames a wrapping arrival index - the payload's
         /// stream_seq is the real ordering.
         slot: u8,
         id: Id,
@@ -199,7 +199,7 @@ enum State {
 /// Rescue pulse hold: the protocol sec 8.1 300 us sampler floor plus generous
 /// sampler-jitter margin under load (protocol guidance ~1 ms).
 const RESCUE_HOLD_US: u32 = 1_000;
-/// Await-window slack beyond deadline + reply frame time, in byte-times --
+/// Await-window slack beyond deadline + reply frame time, in byte-times -
 /// covers the reply gap and scheduling fuzz at any baud.
 const WINDOW_MARGIN_BYTES: u32 = 16;
 /// SAVE/FACTORY flash-stall allowance (protocol sec 8.4): the V006's
@@ -534,7 +534,7 @@ impl<P: Providers> HostBus<P> {
     }
 
     /// Chip TC ISR: the armed frame span drained (never fired for bare
-    /// breaks -- see [`TxWire::send_break`]).
+    /// breaks - see [`TxWire::send_break`]).
     pub fn on_tx_complete(&mut self) {
         if matches!(self.state, State::Wire) {
             self.wire_tx_complete();
@@ -599,7 +599,7 @@ impl<P: Providers> HostBus<P> {
                         gap,
                     };
                     // Next slot on the grid from the previous target, not
-                    // from `now` -- ISR entry jitter must not accumulate
+                    // from `now` - ISR entry jitter must not accumulate
                     // down the train (protocol sec 8.3: the host crystal keeps the
                     // spacing).
                     self.deadline_at = self.deadline_at.wrapping_add(gap);
@@ -666,7 +666,7 @@ impl<P: Providers> HostBus<P> {
         // where whole-`self` helpers can't be called.
         let pace_at = now.wrapping_add(wire::STARVE_HORIZON_BYTE_TIMES * self.byte_ticks());
         // A yielded status is recorded as coordinates and materialized only
-        // after every mutation -- returning the ring borrow from inside the
+        // after every mutation - returning the ring borrow from inside the
         // walk would pin it across the timeout path below.
         let mut emit: Option<(u8, Id, Inst, usize, usize)> = None;
         loop {
@@ -764,7 +764,7 @@ impl<P: Providers> HostBus<P> {
             self.deadline.cancel();
             // Superimposed ENUM replies can wire-AND into a plausible frame
             // PREFIX that parks the resolver: at the horizon those bytes are
-            // collision evidence, not silence -- without this fold an
+            // collision evidence, not silence - without this fold an
             // all-matcher collision reads exactly like an empty subtree.
             let left = self.framer.unresolved(written);
             if left > 0 {

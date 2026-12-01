@@ -1,6 +1,6 @@
 //! USBHS controller primitives: block views (the device/host register
 //! files overlay one base) and the SIE bring-up sequence. Endpoint
-//! choreography and the control FSM live in `runtime::usb` -- this file is
+//! choreography and the control FSM live in `runtime::usb` - this file is
 //! registers only.
 
 use ch32_metapac::usbhs::vals::SpeedType;
@@ -21,7 +21,7 @@ pub fn dregs() -> Usbd {
 
 #[inline(always)]
 pub fn hregs() -> Usbh {
-    // SAFETY: as `dregs` -- the host file overlays the same base (only its
+    // SAFETY: as `dregs` - the host file overlays the same base (only its
     // PHY control bit is used in device mode).
     unsafe { Usbh::from_ptr(USBHS.as_ptr()) }
 }
