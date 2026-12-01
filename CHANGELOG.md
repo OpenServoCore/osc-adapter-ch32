@@ -4,6 +4,7 @@
 
 The first release.
 
+- `osc-adapter-link`: the records of the link for a client: every request and response kind, the error codes, feature bits and bus modes, the builders and parsers of the records, INFO and the exchange result, the bus commands `Command`, `TbExpect` and `Outcome`, and the adapter's USB IDs and session request.
 - `osc-host`: the bus engine `HostBus`, which runs one exchange at a time on the servo bus and keeps its reply windows, pacing gaps, rescue pulse and CAL train timing. It frames replies by the break, and tinyboot replies by their sync word.
 - `osc-host`: the link server, which parses request records from the USB pipe, drives the engine and writes the response records, with sessions, the osc and tinyboot bus modes and the adapter requests (INFO, rails, the hand-off to the IAP loader).
 - `osc-host`: the `bench` feature, with the instrument requests (raw wire operations and edge capture).
