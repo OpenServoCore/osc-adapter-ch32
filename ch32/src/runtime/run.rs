@@ -12,9 +12,10 @@ use osc_host::traits::{DigitalOut as _, Level, tick_reached};
 use crate::hal::{iwdg, pfic, systick};
 use crate::providers::digital_out::DigitalOut;
 use crate::providers::edges::Edges;
+use crate::providers::loader::Loader;
 use crate::providers::pins::{self, LED_ON, RAIL_ON};
 use crate::providers::ring::RxRing;
-use crate::runtime::{Drivers, crash, iap, init, usb::UsbDevice};
+use crate::runtime::{Drivers, crash, init, usb::UsbDevice};
 
 /// Outbound record staging between the sans-io server and USB IN packets.
 /// Sized so a whole RX ring of statuses fits; the pump gate below keeps
@@ -155,7 +156,7 @@ pub fn run() -> ! {
             Some(AdapterRequest::EnterBootloader) => {
                 crash::phase(PHASE_ADAPTER_REQ);
                 flush_pipe(&mut usb, &mut txq, zlp_owed);
-                iap::enter_bootloader();
+                Loader::enter();
             }
             Some(AdapterRequest::SetRails { v3v3, v5 }) => {
                 rail_3v3.set(level(v3v3, RAIL_ON));
