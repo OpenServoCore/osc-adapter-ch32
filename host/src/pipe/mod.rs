@@ -396,7 +396,11 @@ impl<E: Endpoints> Pipe<E> {
     fn open_session(&mut self) {
         self.ep.in_nak();
         self.start_session();
-        self.accept_or_park();
+        // The OUT endpoint may be accepting: it parks before its address
+        // moves.
+        let at = self.out.park_room(self.mps());
+        self.ep.out_park(at, self.rx_tog);
+        self.try_accept();
     }
 
     /// Accepts at once if room clear of the frame last reported is there,

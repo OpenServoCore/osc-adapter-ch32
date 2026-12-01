@@ -157,6 +157,8 @@ struct StoreState {
     /// The span the wire reads, as a store offset, and its bytes when it
     /// was sent.
     in_flight: RefCell<Option<(usize, Vec<u8>)>>,
+    /// The bytes the engine still sends from, as last reported to the pipe.
+    held: RefCell<Option<Range<usize>>>,
 }
 
 /// The request buffer the fake endpoints write OUT packets into, the
@@ -170,6 +172,7 @@ impl FakeStore {
         FakeStore(Rc::new(StoreState {
             bytes: UnsafeCell::new(RequestBuffer([0; REQUEST_BUFFER_LEN])),
             in_flight: RefCell::new(None),
+            held: RefCell::new(None),
         }))
     }
 
@@ -206,6 +209,28 @@ impl FakeStore {
             .borrow()
             .as_ref()
             .map(|(at, b)| *at..at + b.len())
+    }
+
+    /// The bytes the engine still sends from, as the test reported them to
+    /// the pipe last ([`HostBus::held`]). A frame sealed and still pacing
+    /// is held before the wire reads it, and a burst holds its whole stream.
+    pub fn report_held(&self, held: Option<Range<usize>>) {
+        *self.0.held.borrow_mut() = held;
+    }
+
+    /// Panics if `span` reaches the frame on the wire or the bytes last
+    /// reported held.
+    fn check_clear(&self, span: Range<usize>, what: &str) {
+        let wire = self.in_flight();
+        let held = self.0.held.borrow().clone();
+        for (name, busy) in [("on the wire", wire), ("held", held)] {
+            if let Some(busy) = busy {
+                assert!(
+                    !overlaps(span.clone(), busy.clone()),
+                    "{what} {span:?} over the frame {name} at {busy:?}"
+                );
+            }
+        }
     }
 
     /// The wire has read its span to the end: its bytes are as they were
@@ -431,6 +456,12 @@ struct EpState {
     host_in: RefCell<Vec<(Vec<u8>, bool)>>,
     /// The toggle the OUT endpoint's register expects (DATA1 true).
     rx_expect: Cell<bool>,
+    /// A refused packet is written at the parked address right before each
+    /// accept: the retry in flight while the address moves.
+    refuse_before_accept: Cell<bool>,
+    /// Accepts whose parked room overlapped the request start right ahead
+    /// of the new address.
+    park_over_partial: Cell<usize>,
     /// A transfer flag set together with the SETUP flag of the event at
     /// the front of the queue, or left set once that SETUP is finished.
     latched: Cell<Option<UsbEvent>>,
@@ -456,6 +487,8 @@ impl FakeEndpoints {
             armed: RefCell::new(None),
             host_in: RefCell::new(Vec::new()),
             rx_expect: Cell::new(false),
+            refuse_before_accept: Cell::new(false),
+            park_over_partial: Cell::new(0),
             latched: Cell::new(None),
             latch_next: Cell::new(false),
         }))
@@ -569,13 +602,27 @@ impl FakeEndpoints {
         self.write_out(at, bytes);
     }
 
+    /// A refused packet of 0xFF is written where the parked endpoint points
+    /// right before each accept, as when the controller writes the host's
+    /// retry while the driver moves the address. Off by default.
+    pub fn set_refuse_before_accept(&self, on: bool) {
+        self.0.refuse_before_accept.set(on);
+    }
+
+    /// The accepts so far whose parked room overlapped the request start
+    /// that sits right ahead of the new address.
+    pub fn park_over_partial(&self) -> usize {
+        self.0.park_over_partial.get()
+    }
+
     /// Returns true while the OUT endpoint takes a packet.
     pub fn out_accepting(&self) -> bool {
         self.0.out.borrow().accepting
     }
 
     /// An OUT address is a word (RM sec 22.2.2.6) with a packet of room
-    /// behind it inside the buffer, clear of the frame on the wire.
+    /// behind it inside the buffer, clear of the frame on the wire and of
+    /// the bytes last reported held.
     fn check_out_offset(&self, offset: usize) {
         assert_eq!(offset % 4, 0, "an OUT address off a word: {offset}");
         let room = offset..offset + self.mps();
@@ -583,12 +630,7 @@ impl FakeEndpoints {
             room.end <= REQUEST_BUFFER_LEN,
             "no packet of room at {offset}"
         );
-        if let Some(wire) = self.0.store.in_flight() {
-            assert!(
-                !overlaps(room.clone(), wire.clone()),
-                "OUT room {room:?} over the frame on the wire at {wire:?}"
-            );
-        }
+        self.0.store.check_clear(room, "OUT room");
     }
 
     pub fn set_host_reads(&self, on: bool) {
@@ -733,14 +775,8 @@ impl traits::Endpoints for FakeEndpoints {
             "a move while the OUT endpoint accepts"
         );
         let dest = to..to + from.len();
-        if let Some(wire) = self.0.store.in_flight() {
-            for span in [&from, &dest] {
-                assert!(
-                    !overlaps(span.clone(), wire.clone()),
-                    "a move over the frame on the wire at {wire:?}: {span:?}"
-                );
-            }
-        }
+        self.0.store.check_clear(from.clone(), "a move from");
+        self.0.store.check_clear(dest, "a move to");
         let bytes = self.0.store.read(from);
         self.0.store.write(to, &bytes);
     }
@@ -775,6 +811,20 @@ impl traits::Endpoints for FakeEndpoints {
         self.push(EpOp::InResetToggle);
     }
     fn out_accept(&mut self, offset: usize) {
+        let (accepting, parked_at, n) = {
+            let out = self.0.out.borrow();
+            (out.accepting, out.at, out.partial.len())
+        };
+        assert!(!accepting, "an accept while the OUT endpoint accepts");
+        let park = parked_at..parked_at + self.mps();
+        if n > 0 && overlaps(park.clone(), offset.saturating_sub(n)..offset) {
+            self.0
+                .park_over_partial
+                .set(self.0.park_over_partial.get() + 1);
+        }
+        if self.0.refuse_before_accept.get() && park.end <= REQUEST_BUFFER_LEN {
+            self.write_out(parked_at, &std::vec![0xFF; self.mps()]);
+        }
         self.check_out_offset(offset);
         let mut out = self.0.out.borrow_mut();
         // The start of a request the stream ends inside sits right ahead

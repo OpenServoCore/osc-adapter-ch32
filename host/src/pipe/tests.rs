@@ -177,6 +177,7 @@ fn take_out(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) -> Option<Vec<u8>> 
     p.receive(|bytes, _| {
         let n = bytes.len();
         got = Some(ep.store().read(bytes));
+        ep.store().report_held(None);
         (n, None)
     });
     got
@@ -186,7 +187,9 @@ fn take_out(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) -> Option<Vec<u8>> 
 fn serve(p: &mut Pipe<FakeEndpoints>, r: &mut Rig) -> bool {
     p.receive(|bytes, sink| {
         let n = r.server.on_pipe(bytes, &mut r.bus, sink);
-        (n, r.bus.held().map(|h| h.at..h.end()))
+        let held = r.bus.held().map(|h| h.at..h.end());
+        r.store.report_held(held.clone());
+        (n, held)
     })
 }
 
@@ -852,6 +855,75 @@ fn bytes_behind_the_write_address_survive_a_refused_packet() {
         ep.clear();
         drain(&mut p, &ep);
         assert_eq!(answered(&ep), [1, 2], "mps {mps}");
+    }
+}
+
+/// Requests just longer than a full-speed packet, enough to run the buffer
+/// to its end twice, so request starts move to the base. Returns the stream
+/// and the request count.
+fn straddling_requests(mps: usize) -> (Vec<u8>, usize) {
+    let size = (mps + 1).min(MAX_REQUEST - 3);
+    let count = 2 * REQUEST_BUFFER_LEN / size;
+    let stream = (0..count as u16)
+        .flat_map(|seq| request(seq, size))
+        .collect();
+    (stream, count)
+}
+
+/// Sends `stream` in full packets, the host reading every answer.
+fn send_reading(
+    p: &mut Pipe<FakeEndpoints>,
+    ep: &FakeEndpoints,
+    r: &mut Rig,
+    stream: &[u8],
+    mps: usize,
+) {
+    for packet in stream.chunks(mps) {
+        host_sends(p, ep, r, packet);
+        drain(p, ep);
+    }
+}
+
+/// With the buffer run to its end the endpoint parks at the base, and the
+/// start of a request then moves to the base under the parked room before
+/// the accept points the endpoint behind it.
+#[test]
+fn a_move_to_the_base_can_land_under_the_parked_room() {
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        let mut r = rig_on(ep.store());
+        let (stream, count) = straddling_requests(mps);
+        send_reading(&mut p, &ep, &mut r, &stream, mps);
+        assert_eq!(answered(&ep), (0..count as u16).collect::<Vec<_>>());
+        assert!(ep.park_over_partial() > 0, "mps {mps}");
+    }
+}
+
+/// A refused packet written where the endpoint is parked, right before each
+/// accept, changes no request while the request start stays in place or
+/// moves up to a word.
+#[test]
+fn a_refused_packet_before_an_accept_is_harmless_without_a_move_to_the_base() {
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        let mut r = rig_on(ep.store());
+        ep.set_refuse_before_accept(true);
+        let stream = [request(1, 9), request(2, MAX_REQUEST.min(mps * 7 / 2))].concat();
+        for packet in stream.chunks(mps) {
+            host_sends(&mut p, &ep, &mut r, packet);
+        }
+        drain(&mut p, &ep);
+        assert_eq!(answered(&ep), [1, 2], "mps {mps}");
+        for cut in 1..40 {
+            let (mut p, ep) = enumerated(hs);
+            let mut r = rig_on(ep.store());
+            ep.set_refuse_before_accept(true);
+            let stream = [request(1, 7), request(2, 40)].concat();
+            host_sends(&mut p, &ep, &mut r, &stream[..cut]);
+            host_sends(&mut p, &ep, &mut r, &stream[cut..]);
+            drain(&mut p, &ep);
+            assert_eq!(answered(&ep), [1, 2], "mps {mps} cut {cut}");
+        }
     }
 }
 
