@@ -3,7 +3,7 @@
 //! fleet's 1M default; the client moves both ends when it wants more.
 
 use ch32_metapac::USART3;
-use osc_protocol::wire::BaudRate;
+use osc_servo_abi::baud::BaudRate;
 
 use crate::hal::{dma, iwdg, pfic, systick, usart, usbhs};
 use crate::providers::clocks::Clocks;

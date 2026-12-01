@@ -7,7 +7,7 @@ use core::cell::SyncUnsafeCell;
 
 use osc_host::engine::HostBus;
 use osc_host::traits::Providers;
-use osc_protocol::wire::BaudRate;
+use osc_servo_abi::baud::BaudRate;
 
 use crate::hal::pfic;
 use crate::providers::deadline::Deadline;

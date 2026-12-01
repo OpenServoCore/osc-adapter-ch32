@@ -6,7 +6,7 @@
 //! the host has cycles to spare), and a separate monotonic
 //! (`Deadline::now` covers it).
 
-use osc_protocol::wire::BaudRate;
+use osc_servo_abi::baud::BaudRate;
 
 /// Counted circular RX DMA ring, armed once, plus the break marks: every
 /// received break, at the `written` count of its `0x00` ring byte, in a

@@ -17,8 +17,11 @@ pub mod tb_framer;
 mod tests;
 
 use osc_protocol::FrameBytes;
-use osc_protocol::reply::FrameBuf;
-use osc_protocol::wire::{self, BaudRate, Id, Inst};
+use osc_protocol::buf::FrameBuf;
+use osc_protocol::tel;
+use osc_protocol::wire::{self, Id, Inst};
+use osc_servo_abi::baud::BaudRate;
+use osc_servo_abi::table::config::DEFAULT_RESPONSE_DEADLINE_US;
 
 use crate::traits::{Deadline, Providers, RxRing, TxWire, UsartBaud, tick_reached};
 
@@ -48,7 +51,7 @@ pub enum Command<'a> {
     /// (the engine cannot know which writes are special; the client tags
     /// the exchange). After the arm's own ack -- none under NOREPLY or a
     /// silent broadcast -- the engine keeps collecting status frames until
-    /// one satisfies [`wire::stream_last`]. `window_us` is the
+    /// one satisfies [`tel::stream_last`]. `window_us` is the
     /// client-computed whole-burst allowance: one wide await window, never
     /// re-armed per frame; expiry before LAST is [`Outcome::Timeout`].
     ExchangeStream {
@@ -199,8 +202,8 @@ const RESCUE_HOLD_US: u32 = 1_000;
 /// Await-window slack beyond deadline + reply frame time, in byte-times --
 /// covers the reply gap and scheduling fuzz at any baud.
 const WINDOW_MARGIN_BYTES: u32 = 16;
-/// SAVE/FACTORY flash-stall allowance (protocol sec 8.4: erase + program run
-/// 5-10 ms; ~50 ms is the protocol's comfortable guidance).
+/// SAVE/FACTORY flash-stall allowance (protocol sec 8.4): the V006's
+/// erase + program run 5-10 ms, and 50 ms leaves room.
 const SLOW_OP_EXTRA_US: u32 = 50_000;
 /// How late after a GREAD's end its slots can be ready: every servo on the
 /// chain works through the same bus backlog, stretched by its control
@@ -295,7 +298,7 @@ impl<P: Providers> HostBus<P> {
             tb: None,
             tb_len: 0,
             bps: rate.as_hz(),
-            response_deadline_us: wire::DEFAULT_RESPONSE_DEADLINE_US,
+            response_deadline_us: DEFAULT_RESPONSE_DEADLINE_US,
             pace_until: None,
             quiet_mark: 0,
             rearm: 0,
@@ -456,8 +459,10 @@ impl<P: Providers> HostBus<P> {
         }
         self.buf.start(id, inst);
         self.buf.payload_mut()[..payload.len()].copy_from_slice(payload);
-        self.buf.finish(payload.len() as u8);
-        self.buf.seal();
+        let Ok(frame) = self.buf.finish(payload.len()) else {
+            return Err(SubmitError::Invalid(InvalidReason::TooLong));
+        };
+        frame.seal();
         self.plan = Some(plan);
         self.gate_tx();
         Ok(())
@@ -676,7 +681,7 @@ impl<P: Providers> HostBus<P> {
                     self.evidence.statuses = self.evidence.statuses.saturating_add(1);
                     self.evidence.garble_after_last_frame = false;
                     let done = if stream {
-                        wire::stream_last(f.inst, f.payload)
+                        tel::stream_last(f.inst, f.payload)
                     } else {
                         expected == Some(self.got)
                     };

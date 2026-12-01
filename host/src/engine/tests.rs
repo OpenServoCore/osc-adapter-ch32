@@ -5,7 +5,8 @@ use std::vec;
 use std::vec::Vec;
 
 use osc_protocol::build;
-use osc_protocol::wire::{BaudRate, Id, Inst, Opcode, ResultCode, UID_LEN};
+use osc_protocol::wire::{Id, Inst, Opcode, ResultCode, UID_LEN};
+use osc_servo_abi::baud::BaudRate;
 
 use super::*;
 use crate::testutil::{

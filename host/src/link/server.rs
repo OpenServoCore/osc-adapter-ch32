@@ -3,7 +3,8 @@
 //! feeds `on_pipe` with whatever the carrier delivered and drains records
 //! through a [`RecordSink`]; nothing here knows about USB.
 
-use osc_protocol::wire::{BaudRate, Id, Inst};
+use osc_protocol::wire::{Id, Inst};
+use osc_servo_abi::baud::BaudRate;
 
 use crate::engine::shape::InvalidReason;
 use crate::engine::{Command, Event, HostBus, MAX_TB_PAYLOAD, SubmitError, TbExpect, window_fits};
@@ -168,7 +169,7 @@ impl LinkServer {
                         seq,
                         slot,
                         id.as_byte(),
-                        inst.0,
+                        inst.as_byte(),
                         payload.segments(),
                     ));
                 }
@@ -325,7 +326,7 @@ fn parse<D: Deadline>(kind: u8, body: &[u8], features: u16) -> Result<Req<'_>, u
         },
         (rec::OSC_EXCHANGE, &[flags, id, inst, w0, w1, w2, w3, ref payload @ ..]) => {
             let window_us = u32::from_le_bytes([w0, w1, w2, w3]);
-            let (id, inst) = (Id::new(id), Inst(inst));
+            let (id, inst) = (Id::new(id), Inst::from_byte(inst));
             match flags {
                 rec::EXCHANGE_STREAM if window_fits::<D>(window_us) => {
                     Ok(Req::Engine(Command::ExchangeStream {
@@ -642,7 +643,7 @@ mod tests {
         r.ring.frame(&sealed_status(5, ResultCode::Ok, &[7, 0, 1]));
         r.pump();
         let got = r.take();
-        let inst = Inst::status(ResultCode::Ok, false).0;
+        let inst = Inst::status(ResultCode::Ok, false).as_byte();
         assert_eq!(
             got[0],
             Resp::Frame {
@@ -712,7 +713,7 @@ mod tests {
 
     #[test]
     fn exchange_body_checks() {
-        let inst = Inst::instruction(Opcode::Ping, 0).0;
+        let inst = Inst::instruction(Opcode::Ping, 0).as_byte();
         let cases: [(&[u8], u8); 5] = [
             // Short of the fixed fields.
             (&[0, 5, inst, 0, 0, 0], ERR_MALFORMED),
@@ -722,7 +723,15 @@ mod tests {
             (&[0x02, 5, inst, 0, 0, 0, 0], ERR_MALFORMED),
             (&[0, 0, inst, 0, 0, 0, 0], ERR_BAD_ID),
             (
-                &[0, 5, Inst::status(ResultCode::Ok, false).0, 0, 0, 0, 0],
+                &[
+                    0,
+                    5,
+                    Inst::status(ResultCode::Ok, false).as_byte(),
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
                 ERR_BAD_INST,
             ),
         ];
@@ -746,9 +755,17 @@ mod tests {
     fn exchange_payload_errors_map_from_the_engine() {
         let mut r = rig();
         // A READ needs addr + count.
-        let inst = Inst::instruction(Opcode::Read, 0).0;
+        let inst = Inst::instruction(Opcode::Read, 0).as_byte();
         r.send(&req(OSC_EXCHANGE, 1, &[0, 5, inst, 0, 0, 0, 0, 1]));
-        let mut body = vec![0, 5, Inst::instruction(Opcode::Write, 0).0, 0, 0, 0, 0];
+        let mut body = vec![
+            0,
+            5,
+            Inst::instruction(Opcode::Write, 0).as_byte(),
+            0,
+            0,
+            0,
+            0,
+        ];
         body.extend_from_slice(&[0; 300]);
         r.send(&req(OSC_EXCHANGE, 2, &body));
         let codes: Vec<u8> = r

@@ -253,6 +253,8 @@ fn mgmt(pay: FrameBytes<'_>, broadcast: bool) -> Result<Shape, InvalidReason> {
         }
         // REBOOT args are implementation-defined (protocol sec 8.5): pass through.
         MgmtOp::Reboot => Shape::plain(broadcast, ACK_REPLY),
+        // A sub-op this adapter does not know is refused like an unknown byte.
+        _ => return Err(InvalidReason::BadPayload),
     })
 }
 
@@ -262,7 +264,7 @@ mod tests {
     use osc_protocol::build;
     use osc_protocol::wire::MAX_PAYLOAD;
 
-    const UNI: Id = Id(5);
+    const UNI: Id = Id::new(5);
     const BC: Id = Id::BROADCAST;
 
     fn inst(op: Opcode, flags: u8) -> Inst {
@@ -289,15 +291,15 @@ mod tests {
             Err(InvalidReason::BadInst)
         );
         assert_eq!(
-            Shape::derive(Id(0), inst(Opcode::Ping, 0), &[]),
+            Shape::derive(Id::new(0), inst(Opcode::Ping, 0), &[]),
             Err(InvalidReason::BadId)
         );
         assert_eq!(
-            Shape::derive(Id(0xFA), inst(Opcode::Ping, 0), &[]),
+            Shape::derive(Id::new(0xFA), inst(Opcode::Ping, 0), &[]),
             Err(InvalidReason::BadId)
         );
         assert_eq!(
-            Shape::derive(UNI, Inst(0x00), &[]),
+            Shape::derive(UNI, Inst::from_byte(0x00), &[]),
             Err(InvalidReason::BadInst)
         );
     }
@@ -321,7 +323,7 @@ mod tests {
         let s = Shape::derive(UNI, inst(Opcode::Write, Inst::FLAG_NOREPLY), &b[..n]).unwrap();
         assert_eq!(s.replies, Replies::None);
 
-        let ids = [Id(1), Id(2)];
+        let ids = [Id::new(1), Id::new(2)];
         let n = build::gread_uniform(&mut b, 0, 4, &ids).unwrap();
         let s = Shape::derive(BC, inst(Opcode::Gread, Inst::FLAG_NOREPLY), &b[..n]).unwrap();
         assert_eq!(s.replies, Replies::Chain(2));
@@ -330,7 +332,7 @@ mod tests {
     #[test]
     fn gread_chain_counts_slots() {
         let mut b = [0u8; 32];
-        let ids = [Id(1), Id(2), Id(9)];
+        let ids = [Id::new(1), Id::new(2), Id::new(9)];
         let n = build::gread_uniform(&mut b, 0x0084, 8, &ids).unwrap();
         let s = Shape::derive(BC, inst(Opcode::Gread, 0), &b[..n]).unwrap();
         assert_eq!(s.replies, Replies::Chain(3));
@@ -342,12 +344,12 @@ mod tests {
         let mut b = [0u8; 32];
         let ts = [
             osc_protocol::group::GreadTarget {
-                id: Id(1),
+                id: Id::new(1),
                 addr: 0,
                 count: 2,
             },
             osc_protocol::group::GreadTarget {
-                id: Id(2),
+                id: Id::new(2),
                 addr: 0,
                 count: 40,
             },
@@ -361,8 +363,8 @@ mod tests {
     #[test]
     fn gwrite_is_silent_and_parse_gated() {
         let mut b = [0u8; 32];
-        let mut w = build::GwriteUniform::new(&mut b, 0x74, 4).unwrap();
-        w.push(Id(1), &[0, 8, 0, 0]).unwrap();
+        let mut w = build::GwriteUniformBuilder::new(&mut b, 0x74, 4).unwrap();
+        w.push(Id::new(1), &[0, 8, 0, 0]).unwrap();
         let n = w.finish().unwrap();
         let s = Shape::derive(BC, inst(Opcode::Gwrite, Inst::FLAG_HOLD), &b[..n]).unwrap();
         assert_eq!(s.replies, Replies::None);
@@ -385,11 +387,11 @@ mod tests {
         assert_eq!(s.replies, Replies::Single);
 
         let uid = [3u8; wire::UID_LEN];
-        let n = build::mgmt_assign(&mut b, &uid, 7).unwrap();
+        let n = build::mgmt_assign(&mut b, &uid, Id::new(7)).unwrap();
         let s = Shape::derive(BC, inst(Opcode::Mgmt, 0), &b[..n]).unwrap();
         assert_eq!(s.replies, Replies::Single);
 
-        let n = build::mgmt(&mut b, MgmtOp::Save).unwrap();
+        let n = build::mgmt_save(&mut b).unwrap();
         let s = Shape::derive(UNI, inst(Opcode::Mgmt, 0), &b[..n]).unwrap();
         assert!(s.slow);
         assert_eq!(s.replies, Replies::Single);
@@ -424,7 +426,7 @@ mod tests {
         );
 
         // Chain, Collect, and train carriers cannot arm a burst.
-        let ids = [Id(1), Id(2)];
+        let ids = [Id::new(1), Id::new(2)];
         let n = build::gread_uniform(&mut b, 0, 4, &ids).unwrap();
         let s = Shape::derive(BC, inst(Opcode::Gread, 0), &b[..n]).unwrap();
         assert_eq!(s.stream(9), Err(InvalidReason::BadInst));

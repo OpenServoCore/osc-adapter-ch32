@@ -10,7 +10,8 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 ch32-metapac     = { version = "0.1.2", default-features = false, features = ["pac", "ch32v305fbp6"] }
 osc-host         = { path = "../host" }
-osc-protocol     = { git = "https://github.com/OpenServoCore/osc-protocol", rev = "62e1ac7ee2bc572da79a0bdf4c23d8a6c139d269" }
+osc-protocol     = { git = "https://github.com/OpenServoCore/osc-protocol", branch = "main" }
+osc-servo-abi    = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
 critical-section = "1.2"
 
 # RISC-V targets lack hardware CAS; opt into the single-core assumption so

@@ -41,6 +41,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "control-table"
+version = "0.1.0"
+source = "git+https://github.com/OpenServoCore/control-table?branch=main#0a0d7f49daefa14f89245e6fca66072676f531c2"
+dependencies = [
+ "control-table-derive",
+]
+
+[[package]]
+name = "control-table-derive"
+version = "0.1.0"
+source = "git+https://github.com/OpenServoCore/control-table?branch=main#0a0d7f49daefa14f89245e6fca66072676f531c2"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
 name = "cortex-m"
 version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -104,6 +122,7 @@ name = "osc-host"
 version = "0.0.0"
 dependencies = [
  "osc-protocol",
+ "osc-servo-abi",
 ]
 
 [[package]]
@@ -114,13 +133,23 @@ dependencies = [
  "critical-section",
  "osc-host",
  "osc-protocol",
+ "osc-servo-abi",
  "portable-atomic",
 ]
 
 [[package]]
 name = "osc-protocol"
-version = "0.0.0"
-source = "git+https://github.com/OpenServoCore/osc-protocol?rev=62e1ac7ee2bc572da79a0bdf4c23d8a6c139d269#62e1ac7ee2bc572da79a0bdf4c23d8a6c139d269"
+version = "0.1.0"
+source = "git+https://github.com/OpenServoCore/osc-protocol?branch=main#1a46add3c523609ec2405d7fee5715f35d90c49c"
+
+[[package]]
+name = "osc-servo-abi"
+version = "0.1.0"
+source = "git+https://github.com/OpenServoCore/osc-servo-abi?branch=main#7582f451ff154968f119983841f3c80830c4ad3d"
+dependencies = [
+ "control-table",
+ "osc-protocol",
+]
 
 [[package]]
 name = "panic-halt"

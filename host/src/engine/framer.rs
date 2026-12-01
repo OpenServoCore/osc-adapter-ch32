@@ -13,7 +13,7 @@
 //! mark lands or the engine's window closes.
 
 use osc_protocol::FrameBytes;
-use osc_protocol::crc::{osc_crc, osc_crc_continue};
+use osc_protocol::crc::{checksum as osc_crc, update as osc_crc_continue};
 use osc_protocol::wire::{self, Id, Inst};
 
 /// One CRC-clean frame view over the ring. `payload_pos` names the
@@ -177,7 +177,7 @@ fn probe(ring: &[u8], mask: usize, at: usize, avail: usize) -> Probe {
     }
     let id = Id::new(ring[(at + 1) & mask]);
     let len = ring[(at + 2) & mask];
-    let inst = Inst(ring[(at + 3) & mask]);
+    let inst = Inst::from_byte(ring[(at + 3) & mask]);
     let valid_shape = len >= 3
         && id.is_valid()
         && (inst.is_status() || inst.opcode().is_some())
@@ -224,7 +224,7 @@ pub(crate) fn payload_view(ring: &[u8], start: usize, n: usize) -> FrameBytes<'_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use osc_protocol::reply::FrameBuf;
+    use osc_protocol::buf::FrameBuf;
     use osc_protocol::wire::{Opcode, ResultCode};
 
     /// A 64-byte test ring with a running write count and 8 break marks.
@@ -274,8 +274,7 @@ mod tests {
         let mut b = FrameBuf::<64>::new();
         b.start(Id::new(id), Inst::status(result, false));
         b.payload_mut()[..payload.len()].copy_from_slice(payload);
-        b.finish(payload.len() as u8);
-        heapless_vec::Vec::from(b.seal())
+        heapless_vec::Vec::from(b.finish(payload.len()).unwrap().seal())
     }
 
     /// Minimal fixed vec so tests stay no_std-friendly without heapless.
@@ -529,8 +528,7 @@ mod tests {
         let mut f = Framer::new();
         let mut b = FrameBuf::<64>::new();
         b.start(Id::new(1), Inst::instruction(Opcode::Ping, 0));
-        b.finish(0);
-        ring.frame(b.seal());
+        ring.frame(b.finish(0).unwrap().seal());
 
         let got = expect_frame(ring.step(&mut f));
         assert!(!got.inst.is_status());

@@ -6,8 +6,9 @@ use std::cell::{Cell, RefCell, UnsafeCell};
 use std::rc::Rc;
 use std::vec::Vec;
 
-use osc_protocol::reply::FrameBuf;
-use osc_protocol::wire::{BaudRate, Id, Inst, ResultCode};
+use osc_protocol::buf::FrameBuf;
+use osc_protocol::wire::{Id, Inst, ResultCode};
+use osc_servo_abi::baud::BaudRate;
 
 use crate::traits;
 
@@ -206,8 +207,7 @@ pub fn sealed_status(id: u8, result: ResultCode, payload: &[u8]) -> Vec<u8> {
     let mut b = FrameBuf::<264>::new();
     b.start(Id::new(id), Inst::status(result, false));
     b.payload_mut()[..payload.len()].copy_from_slice(payload);
-    b.finish(payload.len() as u8);
-    b.seal().to_vec()
+    b.finish(payload.len()).unwrap().seal().to_vec()
 }
 
 /// The instrument side of the fakes.
@@ -276,7 +276,8 @@ pub mod link {
     use std::vec::Vec;
 
     use osc_protocol::build;
-    use osc_protocol::wire::{BaudRate, Inst, Opcode};
+    use osc_protocol::wire::{Inst, Opcode};
+    use osc_servo_abi::baud::BaudRate;
 
     use crate::engine::HostBus;
     use crate::link::record::{
@@ -394,14 +395,18 @@ pub mod link {
 
     pub fn ping(seq: u16, id: u8) -> Vec<u8> {
         let inst = Inst::instruction(Opcode::Ping, 0);
-        req(OSC_EXCHANGE, seq, &[0, id, inst.0, 0, 0, 0, 0])
+        req(OSC_EXCHANGE, seq, &[0, id, inst.as_byte(), 0, 0, 0, 0])
     }
 
     /// A STREAM exchange to servo 5 arming a burst with a WRITE.
     pub fn stream_arm(seq: u16, window_us: u32) -> Vec<u8> {
         let mut p = [0u8; 8];
         let n = build::write(&mut p, 0x0192, &[2, 0]).unwrap();
-        let mut body = vec![EXCHANGE_STREAM, 5, Inst::instruction(Opcode::Write, 0).0];
+        let mut body = vec![
+            EXCHANGE_STREAM,
+            5,
+            Inst::instruction(Opcode::Write, 0).as_byte(),
+        ];
         body.extend_from_slice(&window_us.to_le_bytes());
         body.extend_from_slice(&p[..n]);
         req(OSC_EXCHANGE, seq, &body)

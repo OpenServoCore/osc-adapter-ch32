@@ -10,4 +10,5 @@ license.workspace = true
 bench = []
 
 [dependencies]
-osc-protocol = { workspace = true, features = ["software-crc"] }
+osc-protocol.workspace = true
+osc-servo-abi.workspace = true

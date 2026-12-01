@@ -4,7 +4,7 @@
 
 use ch32_metapac::USART3;
 use osc_host::link::record::TB_RATES;
-use osc_protocol::wire::BaudRate;
+use osc_servo_abi::baud::BaudRate;
 
 use crate::hal::rcc::PCLK1_HZ;
 use crate::hal::usart;
