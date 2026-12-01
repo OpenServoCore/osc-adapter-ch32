@@ -6,9 +6,10 @@ use osc_adapter_link::record::{
     FEATURE_ADAPTER_IAP, FEATURE_RAILS, FEATURE_TINYBOOT, PHASE_ADAPTER_REQ, PHASE_PIPE,
     PHASE_PUMP, PHASE_USB_POLL, PHASE_USB_TX,
 };
+use osc_host::led::Led;
 use osc_host::link::{AdapterRequest, LinkServer};
 use osc_host::pipe::{Identity, Pipe};
-use osc_host::traits::{DigitalOut as _, Level, tick_reached};
+use osc_host::traits::{DigitalOut as _, Level};
 
 use crate::hal::{iwdg, pfic, systick};
 use crate::providers::digital_out::DigitalOut;
@@ -25,13 +26,16 @@ const LED_PULSE_US: u32 = 30_000;
 
 /// Bring the adapter up and serve forever.
 pub fn run() -> ! {
-    let mut led = pins::led();
+    // The runtime holds the LED pin until bringup passes: a dead crystal
+    // blinks it from `fail_blink`, which never returns, before any driver
+    // exists. Otherwise the pin moves into the `Led` driver.
+    let mut led_pin = pins::led();
     let mut rail_3v3 = pins::rail_3v3();
     let mut rail_5v = pins::rail_5v();
 
     if !init::bringup() {
         crash::note_hse_fail();
-        fail_blink(&mut led);
+        fail_blink(&mut led_pin);
     }
 
     let identity = Identity {
@@ -41,9 +45,7 @@ pub fn run() -> ! {
     let mut pipe = Pipe::new(Endpoints, &identity);
     let mut server = LinkServer::new(FEATURE_RAILS | FEATURE_ADAPTER_IAP | FEATURE_TINYBOOT);
     server.set_diag(crash::diag());
-    // Latched out once reached: a bare tick comparison would re-fire every
-    // half wrap (~119 s) of the tick domain and strobe the idle LED.
-    let mut led_until: Option<u32> = None;
+    let mut led = Led::new(led_pin, LED_ON, LED_PULSE_US * systick::TICKS_PER_US);
 
     loop {
         iwdg::kick();
@@ -65,7 +67,7 @@ pub fn run() -> ! {
             server.set_uptime_ticks(systick::ticks64());
             Drivers::with_bus(|bus| server.on_pipe(bytes, bus, sink));
         }) {
-            led_until = Some(systick::ticks().wrapping_add(LED_PULSE_US * systick::TICKS_PER_US));
+            led.pulse(systick::ticks());
         }
 
         match server.take_adapter_request() {
@@ -90,15 +92,10 @@ pub fn run() -> ! {
         if pipe.can_send() {
             crash::phase(PHASE_USB_TX);
             pipe.send_packet();
-            led_until = Some(systick::ticks().wrapping_add(LED_PULSE_US * systick::TICKS_PER_US));
+            led.pulse(systick::ticks());
         }
 
-        if let Some(until) = led_until
-            && tick_reached(systick::ticks(), until)
-        {
-            led_until = None;
-        }
-        led.set(level(led_until.is_some(), LED_ON));
+        led.poll(systick::ticks());
     }
 }
 
