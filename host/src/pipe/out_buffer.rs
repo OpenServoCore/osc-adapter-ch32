@@ -149,12 +149,16 @@ impl OutBuffer {
             self.state = State::Accepting;
             return Some(0);
         }
-        // With nothing left to take, the frame's CRC may reach past `tail`.
+        // With nothing left to take, the next packet goes right behind the
+        // frame, whose CRC may reach past `tail`. Behind `tail` instead, the
+        // writes would creep up the buffer by a packet each until none fits
+        // before the end and the base is under the frame, so immediate
+        // requests would wait for the bus (link sec 3.1).
         let mut end = self.tail;
         if len == 0
             && let Some(h) = &self.held
         {
-            end = end.max(h.end);
+            end = h.end;
         }
         let in_place = end.next_multiple_of(4);
         let at_base = len.next_multiple_of(4);

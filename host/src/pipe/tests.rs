@@ -833,18 +833,75 @@ fn the_wire_reads_the_request_unchanged_until_release() {
             let mut r = rig_on(ep.store());
             frame_at_the_base(&mut p, &ep, &mut r, mps);
             // A new session drops the requests, not the frame: the endpoint
-            // waits until the cancel lets go of it.
+            // accepts right behind the frame, and a packet written there
+            // leaves the frame's bytes as they were sent.
             open_a_session(&mut p, &ep, how);
             assert!(p.take_new_session());
-            assert!(!ep.out_accepting(), "parked clear of the frame");
+            assert!(ep.out_accepting(), "session opener {how}");
+            let request = request(77, 9);
+            ep.host_out(&request, true);
+            p.poll();
             r.reset_session();
             assert!(ep.store().in_flight().is_none(), "the cancel released it");
             serve(&mut p, &mut r);
-            assert!(ep.out_accepting(), "session opener {how}");
-            host_sends(&mut p, &ep, &mut r, &request(77, 9));
             drain(&mut p, &ep);
             assert_eq!(answered(&ep).last(), Some(&77));
         }
+    }
+}
+
+/// Makes the bus pace with a cancelled exchange, then sends a request whose
+/// frame the bus holds until the quiet ends. Returns the frame.
+fn a_paced_frame(
+    p: &mut Pipe<FakeEndpoints>,
+    ep: &FakeEndpoints,
+    r: &mut Rig,
+    data: &[u8],
+) -> Vec<u8> {
+    let (first, _) = noreply_write(1, &[0x11; 8]);
+    host_sends(p, ep, r, &first);
+    open_a_session(p, ep, 2);
+    assert!(p.take_new_session());
+    r.reset_session();
+    serve(p, r);
+    drain(p, ep);
+    r.wire.clear();
+    let (request, frame) = noreply_write(2, data);
+    host_sends(p, ep, r, &request);
+    assert!(r.bus.held().is_some(), "the frame is held");
+    assert!(
+        !r.wire.log().iter().any(|op| matches!(op, WireOp::Send(_))),
+        "paced: not on the wire yet"
+    );
+    frame
+}
+
+#[test]
+fn immediate_requests_are_taken_while_the_bus_holds_a_frame() {
+    let count = if cfg!(miri) { 300 } else { 5000 };
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        let mut r = rig_on(ep.store());
+        let frame = a_paced_frame(&mut p, &ep, &mut r, &[0x3C; 8]);
+        for n in 0..count {
+            assert!(ep.out_accepting(), "mps {mps}: parked after {n} GET_INFO");
+            host_sends(&mut p, &ep, &mut r, &req(rec::GET_INFO, 100 + n, &[]));
+            drain(&mut p, &ep);
+        }
+        assert_eq!(answered(&ep), (100..100 + count).collect::<Vec<u16>>());
+        // The quiet ends and the frame goes out as it was sealed.
+        r.clock.advance(10_000_000);
+        r.server.pump(&mut r.bus, &mut p.sink());
+        let sends: Vec<Vec<u8>> = r
+            .wire
+            .log()
+            .into_iter()
+            .filter_map(|op| match op {
+                WireOp::Send(b) => Some(b),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sends, [frame], "mps {mps}");
     }
 }
 
