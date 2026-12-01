@@ -346,6 +346,7 @@ pub enum EpOp {
         data1: bool,
     },
     InNak,
+    InResetToggle,
     OutAccept {
         offset: usize,
     },
@@ -353,6 +354,7 @@ pub enum EpOp {
         offset: usize,
         data1: bool,
     },
+    OutResetToggle,
 }
 
 /// The IN storage, word-aligned as the controller's DMA requires.
@@ -421,10 +423,14 @@ struct EpState {
     in_storage: UnsafeCell<InStorage>,
     store: FakeStore,
     out: RefCell<OutState>,
-    /// The armed IN packet: its storage offset and its bytes when armed.
-    armed: RefCell<Option<(usize, Vec<u8>)>>,
-    /// Every IN packet the host took, as it read it at the IN's completion.
-    host_in: RefCell<Vec<Vec<u8>>>,
+    /// The armed IN packet: its storage offset, its bytes when armed and
+    /// the toggle in the endpoint's register (DATA1 true).
+    armed: RefCell<Option<(usize, Vec<u8>, bool)>>,
+    /// Every IN packet the host took, as it read it at the IN's completion,
+    /// and the toggle it came on.
+    host_in: RefCell<Vec<(Vec<u8>, bool)>>,
+    /// The toggle the OUT endpoint's register expects (DATA1 true).
+    rx_expect: Cell<bool>,
 }
 
 /// USB controller the test plays the host on: it queues the events, the
@@ -444,6 +450,7 @@ impl FakeEndpoints {
             out: RefCell::new(OutState::default()),
             armed: RefCell::new(None),
             host_in: RefCell::new(Vec::new()),
+            rx_expect: Cell::new(false),
         }))
     }
 
@@ -497,6 +504,15 @@ impl FakeEndpoints {
         });
     }
 
+    /// The host sends `bytes` on the toggle `data1`, and the endpoint's
+    /// register decides whether it is a new packet or a retry. Returns true
+    /// for a new packet.
+    pub fn host_out_on(&self, bytes: &[u8], data1: bool) -> bool {
+        let ok = data1 == self.0.rx_expect.get();
+        self.host_out(bytes, ok);
+        ok
+    }
+
     /// The host sends `bytes` while the OUT endpoint answers NAK, and the
     /// controller writes them where the endpoint points all the same. No
     /// event follows.
@@ -546,7 +562,17 @@ impl FakeEndpoints {
     /// The bulk IN packets the host took, in order, as read when each IN
     /// completed.
     pub fn host_in(&self) -> Vec<Vec<u8>> {
-        self.0.host_in.borrow().clone()
+        self.0
+            .host_in
+            .borrow()
+            .iter()
+            .map(|(b, _)| b.clone())
+            .collect()
+    }
+
+    /// The toggle of each bulk IN packet the host took, in order.
+    pub fn host_in_toggles(&self) -> Vec<bool> {
+        self.0.host_in.borrow().iter().map(|&(_, t)| t).collect()
     }
 
     /// Returns true while an IN packet is armed.
@@ -592,14 +618,14 @@ impl traits::Endpoints for FakeEndpoints {
     fn next_event(&mut self) -> Option<UsbEvent> {
         let event = self.0.events.borrow_mut().pop_front();
         if event == Some(UsbEvent::InComplete { ep: 1 })
-            && let Some((at, bytes)) = self.0.armed.borrow_mut().take()
+            && let Some((at, bytes, data1)) = self.0.armed.borrow_mut().take()
         {
             assert_eq!(
                 self.in_bytes()[at..at + bytes.len()],
                 bytes[..],
                 "the bytes of the packet in flight changed"
             );
-            self.0.host_in.borrow_mut().push(bytes);
+            self.0.host_in.borrow_mut().push((bytes, data1));
         }
         event
     }
@@ -640,6 +666,7 @@ impl traits::Endpoints for FakeEndpoints {
         out.new_session();
         out.accepting = false;
         drop(out);
+        self.0.rx_expect.set(false);
         self.push(EpOp::OpenBulk(mps));
     }
     fn close_bulk(&mut self) {
@@ -678,7 +705,7 @@ impl traits::Endpoints for FakeEndpoints {
             "a packet already in flight"
         );
         let bytes = self.in_bytes()[offset..offset + len].to_vec();
-        *self.0.armed.borrow_mut() = Some((offset, bytes.clone()));
+        *self.0.armed.borrow_mut() = Some((offset, bytes.clone(), data1));
         self.push(EpOp::InSend {
             offset,
             bytes,
@@ -692,6 +719,12 @@ impl traits::Endpoints for FakeEndpoints {
         // A parked endpoint sends nothing: the host never sees the packet.
         self.0.armed.borrow_mut().take();
         self.push(EpOp::InNak);
+    }
+    fn in_reset_toggle(&mut self) {
+        if let Some((_, _, data1)) = self.0.armed.borrow_mut().as_mut() {
+            *data1 = false;
+        }
+        self.push(EpOp::InResetToggle);
     }
     fn out_accept(&mut self, offset: usize) {
         self.check_out_offset(offset);
@@ -723,7 +756,12 @@ impl traits::Endpoints for FakeEndpoints {
         out.at = offset;
         out.accepting = false;
         drop(out);
+        self.0.rx_expect.set(data1);
         self.push(EpOp::OutPark { offset, data1 });
+    }
+    fn out_reset_toggle(&mut self) {
+        self.0.rx_expect.set(false);
+        self.push(EpOp::OutResetToggle);
     }
 }
 

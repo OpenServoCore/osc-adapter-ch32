@@ -205,6 +205,9 @@ pub trait Endpoints {
     fn in_send(&mut self, offset: usize, len: usize, data1: bool);
     /// Parks the bulk IN endpoint on NAK.
     fn in_nak(&mut self);
+    /// Sets the bulk IN endpoint's toggle to DATA0 and leaves its response
+    /// as it is, so an armed packet goes out on DATA0.
+    fn in_reset_toggle(&mut self);
     /// Points the bulk OUT endpoint at `offset` of the request buffer, then
     /// lets it accept the next packet there. `offset` is a multiple of 4
     /// (RM sec 22.2.2.6) with room for one packet behind it.
@@ -214,6 +217,9 @@ pub trait Endpoints {
     /// `offset` is as for [`out_accept`](Self::out_accept), and the room
     /// behind it holds no byte in use.
     fn out_park(&mut self, offset: usize, data1: bool);
+    /// Sets the toggle the bulk OUT endpoint expects to DATA0 and leaves its
+    /// response and address as they are.
+    fn out_reset_toggle(&mut self);
 }
 
 /// Two-state level of a digital line.

@@ -282,6 +282,12 @@ impl traits::Endpoints for Endpoints {
             .modify(|w| w.set_mask_uep_t_res(EpTxResponse::NAK));
     }
 
+    fn in_reset_toggle(&mut self) {
+        dregs()
+            .ep_tx_ctrl(1)
+            .modify(|w| w.set_mask_uep_t_tog(EpTog::DATA0));
+    }
+
     fn out_accept(&mut self, offset: usize) {
         let d = dregs();
         d.ep_rx_dma(0)
@@ -298,5 +304,11 @@ impl traits::Endpoints for Endpoints {
         });
         d.ep_rx_dma(0)
             .write_value(requests_base() as u32 + offset as u32);
+    }
+
+    fn out_reset_toggle(&mut self) {
+        dregs()
+            .ep_rx_ctrl(1)
+            .modify(|w| w.set_mask_uep_r_tog(EpTog::DATA0));
     }
 }

@@ -479,6 +479,43 @@ fn clear_feature_resets_the_named_toggle() {
     assert_eq!(send(&mut p, &ep, &[6]), [(vec![6], true)], "IN untouched");
 }
 
+/// The host's toggle and the register's both go back to DATA0, so after an
+/// odd number of packets no packet is taken for a retry.
+#[test]
+fn clear_halt_on_the_out_endpoint_resets_the_register_toggle_too() {
+    let (mut p, ep) = enumerated(true);
+    assert!(ep.host_out_on(&request(1, 5), false));
+    p.poll();
+    assert_eq!(take_out(&mut p, &ep), Some(request(1, 5)));
+    let ops = control_write(&mut p, &ep, setup(0x02, 1, 0, 0x01, 0));
+    assert!(ops.contains(&EpOp::OutResetToggle), "{ops:?}");
+    let mut host_tog = false;
+    for seq in 2..10u16 {
+        assert!(
+            ep.host_out_on(&request(seq, 5), host_tog),
+            "request {seq} taken for a retry"
+        );
+        host_tog = !host_tog;
+        p.poll();
+        assert_eq!(take_out(&mut p, &ep), Some(request(seq, 5)));
+    }
+}
+
+/// A packet armed when the host clears the halt goes out on DATA0, the
+/// toggle the host now expects, and the next one on DATA1.
+#[test]
+fn clear_halt_on_the_in_endpoint_moves_an_armed_packet_to_data0() {
+    let (mut p, ep) = enumerated(true);
+    toggles_at_data1(&mut p, &ep);
+    arm(&mut p, &[7]);
+    let ops = control_write(&mut p, &ep, setup(0x02, 1, 0, 0x81, 0));
+    assert!(ops.contains(&EpOp::InResetToggle), "{ops:?}");
+    host_takes(&mut p, &ep);
+    assert_eq!(send(&mut p, &ep, &[8]), [(vec![8], true)]);
+    let toggles = ep.host_in_toggles();
+    assert_eq!(toggles[toggles.len() - 2..], [false, true]);
+}
+
 // --- the IN queue ----------------------------------------------------------
 
 #[test]

@@ -268,11 +268,20 @@ impl<E: Endpoints> Pipe<E> {
                 Some(1)
             }
             (0x01, 11) if value == 0 => Some(0),
-            // CLEAR_FEATURE(ENDPOINT_HALT): reset the named EP1 toggle.
+            // CLEAR_FEATURE(ENDPOINT_HALT): the named EP1 toggle goes back
+            // to DATA0 in the pipe and in the endpoint's register both. The
+            // register is not rewritten until the next packet otherwise,
+            // and the packets in between are taken for duplicates.
             (0x02, 1) if value == 0 => {
                 match index as u8 {
-                    0x01 => self.rx_tog = false,
-                    0x81 => self.tx_tog = false,
+                    0x01 => {
+                        self.rx_tog = false;
+                        self.ep.out_reset_toggle();
+                    }
+                    0x81 => {
+                        self.tx_tog = false;
+                        self.ep.in_reset_toggle();
+                    }
                     _ => {}
                 }
                 Some(0)
