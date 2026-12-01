@@ -60,9 +60,10 @@ pub enum Command<'a> {
         payload: &'a [u8],
         window_us: u32,
     },
-    /// Rescue pulse (protocol sec 8.1: ~1 ms dominant low), then the host
-    /// UART drops to 0.5M in the same verb - rescued servos are at the
-    /// rescue rate by definition, so there is no way to half-do it.
+    /// Rescue pulse (protocol sec 8.1: a dominant low of at least 1 ms),
+    /// then the host UART drops to 0.5M in the same verb - rescued servos
+    /// are at the rescue rate by definition, so there is no way to half-do
+    /// it.
     Rescue,
     /// Host-side UART rate only, any rate (an osc catalog rate takes the
     /// provider's exact divisor). Servo-first ordering is the client
@@ -196,8 +197,8 @@ enum State {
     Wire,
 }
 
-/// Rescue pulse hold: the protocol sec 8.1 300 us sampler floor plus generous
-/// sampler-jitter margin under load (protocol guidance ~1 ms).
+/// Rescue pulse hold: the least a host sends (protocol sec 8.1). The release
+/// waits for the deadline, so the low is never shorter.
 const RESCUE_HOLD_US: u32 = 1_000;
 /// Await-window slack beyond deadline + reply frame time, in byte-times -
 /// covers the reply gap and scheduling fuzz at any baud.

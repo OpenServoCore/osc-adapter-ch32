@@ -289,11 +289,11 @@ the next frame (protocol sec 3.4).
 
 ### 6.3 OSC_RESCUE
 
-Holds the wire low for 1 ms, the rescue pulse (protocol sec 8.1), then
-moves the bus to 500000 in the same request: every servo that saw the
-pulse is at that rate now. The rate change carries the same 64 byte-time
-quiet as `SET_BUS` (sec 5). The result is an exchange result with outcome
-`SENT`.
+Holds the wire low for at least 1 ms, the rescue pulse (protocol sec
+8.1), then moves the bus to 500000 in the same request: every servo that
+saw the pulse is at that rate now. The rate change carries the same 64
+byte-time quiet as `SET_BUS` (sec 5). The result is an exchange result
+with outcome `SENT`.
 
 ### 6.4 OSC_DEADLINE
 
@@ -405,8 +405,10 @@ are bus requests; edge capture requests are immediate.
 
 - **`WIRE_SEND`**: one break, then the bytes as given. No shape check.
 - **`WIRE_BURST`**: frames back to back, each after its own break.
-- **`WIRE_PULSE`**: the wire held low for `us`, any width. A pulse of
-  300 µs or more is a real rescue to any servo on the bus.
+- **`WIRE_PULSE`**: the wire held low for `us`, any width. No servo
+  switches to the rescue rate on a pulse shorter than 250 µs, and every
+  servo that sees an unbroken low of 800 µs or more switches (protocol
+  sec 8.1). The adapter's own rate does not change.
 - **`WIRE_TRAIN`**: an announce frame, then `breaks` bare breaks every
   `gap_us`. The gap need not match the announce: that is how a lying train
   is injected.
