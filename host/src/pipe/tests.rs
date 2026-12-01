@@ -832,6 +832,17 @@ fn a_record_start_with_no_packet_of_room_behind_it_moves_to_the_base() {
     }
 }
 
+/// A packet the endpoint refuses, written where the parked endpoint points,
+/// changes no byte in use. This covers the endpoint parked with nothing
+/// moving. Three windows rely instead on the controller not writing a
+/// refused packet, which is not established (`Endpoints::out_park`). A
+/// packet refused before its predecessor is served lands on the
+/// predecessor. A request start moved to the base can lie under the parked
+/// room until the accept
+/// (`a_move_to_the_base_can_land_under_the_parked_room`), and a refused
+/// packet written right before that accept overwrites it, which the fake's
+/// check of the request start catches at both packet sizes. The accept
+/// rewrites the address with no flag pending.
 #[test]
 fn bytes_behind_the_write_address_survive_a_refused_packet() {
     for (hs, mps) in SPEEDS {

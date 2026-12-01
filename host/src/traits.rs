@@ -214,12 +214,32 @@ pub trait Endpoints {
     fn in_reset_toggle(&mut self);
     /// Points the bulk OUT endpoint at `offset` of the request buffer, then
     /// lets it accept the next packet there. `offset` is a multiple of 4
-    /// (RM sec 22.2.2.6) with room for one packet behind it.
+    /// (RM sec 22.2.2.6) with room for one packet behind it. The endpoint
+    /// is parked when this is called. The address is written from the main
+    /// loop with no flag pending, so a packet the endpoint refuses may be on
+    /// its way meanwhile (see [`out_park`](Self::out_park)).
     fn out_accept(&mut self, offset: usize);
     /// Parks the bulk OUT endpoint on NAK, points it at `offset` of the
     /// request buffer and sets the toggle the next packet must carry.
     /// `offset` is as for [`out_accept`](Self::out_accept), and the room
-    /// behind it holds no byte in use.
+    /// behind it holds no byte in use, so a packet the endpoint refuses
+    /// changes nothing even if the controller writes it.
+    ///
+    /// Three windows rely on the controller not writing a packet it refuses
+    /// with NAK at all. Whether it does is not established, nor whether it
+    /// takes a new address late.
+    ///
+    /// - Between an OUT completion and its service the endpoint still
+    ///   points at the packet just received, so a refused packet lands on
+    ///   that packet.
+    /// - With the buffer run to its end the endpoint parks at the base, and
+    ///   the driver may move the start of a request to the base before the
+    ///   accept. The moved bytes then lie under the parked address until
+    ///   [`out_accept`](Self::out_accept) rewrites it, and a refused packet
+    ///   written in between overwrites the request start.
+    /// - [`out_accept`](Self::out_accept) rewrites the address with no flag
+    ///   pending. A refused packet in flight at that moment may be written
+    ///   at the old address, the new one or across both.
     fn out_park(&mut self, offset: usize, data1: bool);
     /// Sets the toggle the bulk OUT endpoint expects to DATA0 and leaves its
     /// response and address as they are.
