@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stable:
+    name: stable (osc-host)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (stable + clippy + rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo clippy --features bench
+        run: cargo clippy --workspace --all-targets --features bench -- -D warnings
+      - name: cargo test
+        run: cargo test --workspace
+      - name: cargo test --features bench
+        run: cargo test --workspace --features bench
+      - name: cargo doc
+        run: cargo doc --workspace --no-deps --features bench
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  msrv:
+    name: rust 1.92 (rust-version)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.92
+        uses: dtolnay/rust-toolchain@1.92
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test
+        run: cargo test -p osc-host --features bench
+
+  miri:
+    name: miri (osc-host)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (nightly + miri)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo miri test
+        run: cargo +nightly miri test -p osc-host --features bench
+
+  chip:
+    name: chip (osc-host-ch32)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ch32
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (nightly + clippy + rustfmt)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ch32
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --locked --tests -- -D warnings
+      - name: cargo build
+        run: cargo build --locked
+      - name: cargo test
+        run: cargo test --locked --lib
+      - name: cargo check --no-default-features
+        run: cargo check --locked --no-default-features
+
+  # The release image under the IAP loader: the loader's validity words in
+  # the header, tinymem's mem routines only, and the section sizes.
+  image:
+    name: image (osc-adapter-wchlinke)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: boards/osc-adapter-wchlinke
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (nightly + target + llvm-tools)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools, clippy, rustfmt
+          targets: riscv32imc-unknown-none-elf
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: boards/osc-adapter-wchlinke
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --locked --workspace -- -D warnings
+      - name: cargo build --release
+        run: cargo build --locked --release
+      - name: IAP header
+        working-directory: ${{ github.workspace }}
+        run: bash ci/check-iap-header.sh
+      - name: mem routines
+        working-directory: ${{ github.workspace }}
+        run: bash ci/check-mem.sh
+      - name: llvm-size
+        run: |
+          size=$(find "$(rustc --print sysroot)" -name llvm-size | head -1)
+          "$size" target/riscv32imc-unknown-none-elf/release/osc-adapter-wchlinke
