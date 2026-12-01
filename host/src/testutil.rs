@@ -173,21 +173,30 @@ impl FakeStore {
         }))
     }
 
-    fn base(&self) -> usize {
-        self.0.bytes.get() as usize
+    fn base(&self) -> *mut u8 {
+        // SAFETY: the cell's pointer is valid while `self` is, and `&raw`
+        // makes no reference.
+        unsafe { (&raw mut (*self.0.bytes.get()).0).cast() }
+    }
+
+    /// The bytes at `range`, built from the raw pointer as the chip's
+    /// provider builds them, so a slice covers only the bytes asked for.
+    #[allow(clippy::mut_from_ref)]
+    fn slice(&self, range: Range<usize>) -> &mut [u8] {
+        assert!(range.start <= range.end && range.end <= REQUEST_BUFFER_LEN);
+        // SAFETY: in bounds by the assert. Test-only, single-threaded: each
+        // caller asks for bytes no other live slice covers.
+        unsafe { std::slice::from_raw_parts_mut(self.base().add(range.start), range.len()) }
     }
 
     /// A copy of the bytes at `range`.
     pub fn read(&self, range: Range<usize>) -> Vec<u8> {
-        // SAFETY: test-only, single-threaded; no store slice handed out is
-        // live while the test or a fake reads or writes through here.
-        unsafe { (&(*self.0.bytes.get()).0)[range].to_vec() }
+        self.slice(range).to_vec()
     }
 
     /// Writes `bytes` at `at`, as the controller or a test does.
     pub fn write(&self, at: usize, bytes: &[u8]) {
-        // SAFETY: as `read`.
-        unsafe { (&mut (*self.0.bytes.get()).0)[at..at + bytes.len()].copy_from_slice(bytes) };
+        self.slice(at..at + bytes.len()).copy_from_slice(bytes);
     }
 
     /// The store span the wire still reads, if any.
@@ -213,10 +222,8 @@ impl FakeStore {
 }
 
 impl traits::FrameStore for FakeStore {
-    fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: as `read`; the engine's slice ends before the test or a
-        // fake touches the store again.
-        unsafe { &mut (*self.0.bytes.get()).0 }
+    fn bytes(&mut self, range: Range<usize>) -> &mut [u8] {
+        self.slice(range)
     }
 }
 
@@ -262,7 +269,7 @@ impl traits::TxWire for FakeWire {
     }
     fn send(&mut self, span: &[u8]) {
         self.store.check_in_flight();
-        let at = (span.as_ptr() as usize).wrapping_sub(self.store.base());
+        let at = (span.as_ptr() as usize).wrapping_sub(self.store.base() as usize);
         assert!(
             at + span.len() <= REQUEST_BUFFER_LEN,
             "a span outside the frame store"
@@ -645,9 +652,22 @@ impl traits::Endpoints for FakeEndpoints {
         // while no returned slice is live.
         unsafe { &mut (*self.0.in_storage.get()).0 }
     }
-    fn requests(&mut self) -> &mut [u8] {
-        // SAFETY: as `FakeStore::read`.
-        unsafe { &mut (*self.0.store.0.bytes.get()).0 }
+    fn move_request(&mut self, from: Range<usize>, to: usize) {
+        assert!(
+            !self.0.out.borrow().accepting,
+            "a move while the OUT endpoint accepts"
+        );
+        let dest = to..to + from.len();
+        if let Some(wire) = self.0.store.in_flight() {
+            for span in [&from, &dest] {
+                assert!(
+                    !overlaps(span.clone(), wire.clone()),
+                    "a move over the frame on the wire at {wire:?}: {span:?}"
+                );
+            }
+        }
+        let bytes = self.0.store.read(from);
+        self.0.store.write(to, &bytes);
     }
     fn in_send(&mut self, offset: usize, len: usize, data1: bool) {
         let mps = if self.0.high_speed.get() { 512 } else { 64 };
@@ -722,7 +742,7 @@ impl HostBus<TestProviders> {
     /// Submits a client command, its payload staged in the store first.
     pub fn submit_cmd(&mut self, cmd: Command<'_>) -> Result<(), SubmitError> {
         let at = stage_at(self);
-        let req = stage(cmd, self.store(), at);
+        let req = stage(cmd, self, at);
         self.submit(req)
     }
 
@@ -730,7 +750,7 @@ impl HostBus<TestProviders> {
     #[cfg(feature = "bench")]
     fn put(&mut self, bytes: &[u8]) -> Span {
         let at = stage_at(self);
-        self.store()[at..at + bytes.len()].copy_from_slice(bytes);
+        self.store(at..at + bytes.len()).copy_from_slice(bytes);
         Span {
             at,
             len: bytes.len(),

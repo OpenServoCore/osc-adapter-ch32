@@ -52,6 +52,13 @@ enum State {
     Waiting,
 }
 
+/// The start of a request moving in the request buffer: the bytes at `from`
+/// go to `to`.
+pub(super) struct Move {
+    pub(super) from: Range<usize>,
+    pub(super) to: usize,
+}
+
 fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
 }
@@ -136,18 +143,19 @@ impl OutBuffer {
     }
 
     /// Readies the buffer for the next packet once the server has taken
-    /// every whole request, and returns where that packet is written. The
-    /// start of a request left in `buf` ends on a word so the packet
-    /// continues it, and moves to the base when less than a packet of room
-    /// is left behind it. `None` while no room clear of the bus's frame
-    /// takes a packet and then leaves room to park in behind it.
-    pub(super) fn settle(&mut self, buf: &mut [u8], mps: usize) -> Option<usize> {
+    /// every whole request, and returns where that packet is written, with
+    /// the move the caller makes before the endpoint accepts. The start of a
+    /// request left in the buffer ends on a word so the packet continues it,
+    /// and moves to the base when less than a packet of room is left behind
+    /// it. `None` while no room clear of the bus's frame takes a packet and
+    /// then leaves room to park in behind it.
+    pub(super) fn settle(&mut self, mps: usize) -> Option<(usize, Option<Move>)> {
         let len = self.tail - self.parsed;
         if len == 0 && self.held.is_none() {
             self.parsed = 0;
             self.tail = 0;
             self.state = State::Accepting;
-            return Some(0);
+            return Some((0, None));
         }
         // With nothing left to take, the next packet goes right behind the
         // frame, whose CRC may reach past `tail`. Behind `tail` instead, the
@@ -175,13 +183,14 @@ impl OutBuffer {
             return None;
         };
         let start = at - len;
-        if start != self.parsed {
-            buf.copy_within(self.parsed..self.tail, start);
-        }
+        let moved = (len > 0 && start != self.parsed).then_some(Move {
+            from: self.parsed..self.tail,
+            to: start,
+        });
         self.parsed = start;
         self.tail = at;
         self.state = State::Accepting;
-        Some(at)
+        Some((at, moved))
     }
 }
 
@@ -191,13 +200,22 @@ mod tests {
 
     use super::*;
 
+    /// [`OutBuffer::settle`] with its move made in `buf`.
+    fn settle(b: &mut OutBuffer, buf: &mut [u8], mps: usize) -> Option<usize> {
+        let (at, moved) = b.settle(mps)?;
+        if let Some(m) = moved {
+            buf.copy_within(m.from, m.to);
+        }
+        Some(at)
+    }
+
     #[test]
     fn a_packet_that_ends_on_a_request_returns_to_the_base() {
         let mut b = OutBuffer::new();
         let mut buf = vec![0; CAP];
         assert_eq!(b.on_packet(37, 512), 40);
         b.take(37, None);
-        assert_eq!(b.settle(&mut buf, 512), Some(0));
+        assert_eq!(settle(&mut b, &mut buf, 512), Some(0));
     }
 
     #[test]
@@ -206,7 +224,7 @@ mod tests {
         let mut buf = vec![0; CAP];
         b.on_packet(64, 64);
         b.take(50, None);
-        assert_eq!(b.settle(&mut buf, 64), Some(64), "no byte moved");
+        assert_eq!(settle(&mut b, &mut buf, 64), Some(64), "no byte moved");
         assert_eq!(b.unparsed(), 50..64);
     }
 
@@ -217,7 +235,7 @@ mod tests {
         buf[..7].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7]);
         b.on_packet(7, 512);
         b.take(2, None);
-        assert_eq!(b.settle(&mut buf, 512), Some(8));
+        assert_eq!(settle(&mut b, &mut buf, 512), Some(8));
         assert_eq!(b.unparsed(), 3..8);
         assert_eq!(buf[3..8], [3, 4, 5, 6, 7]);
     }
@@ -228,7 +246,7 @@ mod tests {
         for _ in 0..CAP / mps - 1 {
             b.on_packet(mps, mps);
             b.take(mps - 1, None);
-            b.settle(buf, mps);
+            settle(b, buf, mps);
             b.take(1, None);
         }
     }
@@ -243,7 +261,7 @@ mod tests {
             assert_eq!(b.on_packet(mps, mps), 0, "parked at the base");
             b.take(mps - 5, None);
             buf[CAP - 5..].copy_from_slice(&[9, 8, 7, 6, 5]);
-            assert_eq!(b.settle(&mut buf, mps), Some(8));
+            assert_eq!(settle(&mut b, &mut buf, mps), Some(8));
             assert_eq!(buf[3..8], [9, 8, 7, 6, 5], "mps {mps}");
         }
     }
@@ -254,7 +272,7 @@ mod tests {
         let mut buf = vec![0; CAP];
         b.on_packet(20, 512);
         b.take(20, Some(5..22));
-        assert_eq!(b.settle(&mut buf, 512), Some(24));
+        assert_eq!(settle(&mut b, &mut buf, 512), Some(24));
     }
 
     #[test]
@@ -265,9 +283,9 @@ mod tests {
         b.on_packet(512, 512);
         // A frame of the base's requests still on the wire.
         b.take(512 - 5, Some(0..300));
-        assert_eq!(b.settle(&mut buf, 512), None);
+        assert_eq!(settle(&mut b, &mut buf, 512), None);
         assert!(b.busy());
         b.take(0, None);
-        assert_eq!(b.settle(&mut buf, 512), Some(8), "released");
+        assert_eq!(settle(&mut b, &mut buf, 512), Some(8), "released");
     }
 }

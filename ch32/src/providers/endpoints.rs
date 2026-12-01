@@ -7,6 +7,7 @@
 //! holds the host off while a flag waits for service.
 
 use core::cell::SyncUnsafeCell;
+use core::ops::Range;
 
 use ch32_metapac::usbhs::regs::EpConfig;
 use ch32_metapac::usbhs::vals::{EpRxResponse, EpTog, EpTxResponse, SpeedType, UsbToken};
@@ -32,21 +33,43 @@ static EP0_BUF: SyncUnsafeCell<DmaBuf<EP0_MPS>> = SyncUnsafeCell::new(DmaBuf([0;
 static EP1_REQUESTS: SyncUnsafeCell<DmaBuf<REQUEST_BUFFER_LEN>> =
     SyncUnsafeCell::new(DmaBuf([0; REQUEST_BUFFER_LEN]));
 
-/// The request buffer, for the pipe in the main loop and for the bus.
-pub(crate) fn requests() -> &'static mut [u8] {
-    // SAFETY: no reference outlives the call that takes it, and the users
-    // touch disjoint bytes. The pipe touches no byte behind the OUT
-    // endpoint's address while it may accept, and no byte of the frame the
-    // bus still sends from (the server tells it which). The bus writes a
-    // frame's header and CRC only inside `Drivers::with_bus`, around a
-    // request the server has handed over, and its engine-level vector reads
-    // only the bytes of that frame.
-    unsafe { &mut (*EP1_REQUESTS.get()).0 }
+/// The first byte of the request buffer. No reference to the whole buffer
+/// is ever made: the main loop and the engine's vectors hold slices of it
+/// at once.
+fn requests_base() -> *mut u8 {
+    // SAFETY: the static's pointer is always valid, and `&raw` makes no
+    // reference.
+    unsafe { (&raw mut (*EP1_REQUESTS.get()).0).cast() }
 }
+
+/// The request buffer's bytes at `range`, for the bus's frame store.
+pub(crate) fn requests(range: Range<usize>) -> &'static mut [u8] {
+    assert!(range.start <= range.end && range.end <= REQUEST_BUFFER_LEN);
+    // SAFETY: in bounds by the assert. The slice covers `range` only, and
+    // each caller asks only for bytes it owns at that moment, so no two
+    // live slices share a byte whichever context holds them. The server
+    // owns the requests the pipe hands it, from the hand-over until it
+    // reports what it took. The engine owns a request's frame, up to the
+    // CRC 2 bytes behind the request, from its submit until the wire lets
+    // go of it, and its vectors touch no other byte. The pipe moves only
+    // bytes outside both (`move_request`) and makes no slice. The
+    // controller writes only the packet of room behind the RX address,
+    // which no owner holds while the endpoint accepts, and nothing while
+    // the endpoint is parked, provided a refused packet is not written
+    // (`out_park`).
+    unsafe { core::slice::from_raw_parts_mut(requests_base().add(range.start), range.len()) }
+}
+
 /// The pipe's IN queue: the endpoint's TX DMA address points into it for
 /// every packet.
 static EP1_IN_QUEUE: SyncUnsafeCell<DmaBuf<IN_QUEUE_LEN>> =
     SyncUnsafeCell::new(DmaBuf([0; IN_QUEUE_LEN]));
+
+/// The first byte of the IN queue's storage, the field the DMA reads.
+fn in_queue_base() -> *mut u8 {
+    // SAFETY: as `requests_base`.
+    unsafe { (&raw mut (*EP1_IN_QUEUE.get()).0).cast() }
+}
 
 fn tog(data1: bool) -> EpTog {
     if data1 { EpTog::DATA1 } else { EpTog::DATA0 }
@@ -214,20 +237,38 @@ impl traits::Endpoints for Endpoints {
     }
 
     fn in_storage(&mut self) -> &mut [u8] {
-        // SAFETY: the driver writes no byte of an armed IN packet (trait
-        // contract), so no write overlaps a DMA access. Main-loop-only
-        // access: the controller has no vector.
-        unsafe { &mut (*EP1_IN_QUEUE.get()).0 }
+        // SAFETY: the main loop is the one software owner of the IN queue:
+        // no vector touches it, and the slice is dropped before the pipe
+        // takes it again, so no two slices are live at once. The controller
+        // only reads, and only the bytes of an armed IN packet, which the
+        // driver does not write until its IN completes or the endpoint is
+        // parked (trait contract).
+        unsafe { core::slice::from_raw_parts_mut(in_queue_base(), IN_QUEUE_LEN) }
     }
 
-    fn requests(&mut self) -> &mut [u8] {
-        requests()
+    fn move_request(&mut self, from: Range<usize>, to: usize) {
+        assert!(
+            from.start <= from.end
+                && from.end <= REQUEST_BUFFER_LEN
+                && to + from.len() <= REQUEST_BUFFER_LEN
+        );
+        // SAFETY: both spans in bounds by the asserts, and `copy` takes
+        // overlapping spans. No reference is made, so no slice another
+        // context holds is aliased. The pipe owns both spans: the start of
+        // a request the server has not taken, and the room `settle` chose
+        // for it clear of the bus's frame. The endpoint is parked, so the
+        // controller writes neither span unless it writes a refused packet
+        // (`out_park`).
+        unsafe {
+            let base = requests_base();
+            core::ptr::copy(base.add(from.start), base.add(to), from.len());
+        }
     }
 
     fn in_send(&mut self, offset: usize, len: usize, data1: bool) {
         let d = dregs();
         d.ep_tx_dma(0)
-            .write_value(EP1_IN_QUEUE.get() as u32 + offset as u32);
+            .write_value(in_queue_base() as u32 + offset as u32);
         d.ep_t_len(1).write(|w| w.set_len(len as u16));
         d.ep_tx_ctrl(1).modify(|w| {
             w.set_mask_uep_t_tog(tog(data1));
@@ -244,7 +285,7 @@ impl traits::Endpoints for Endpoints {
     fn out_accept(&mut self, offset: usize) {
         let d = dregs();
         d.ep_rx_dma(0)
-            .write_value(EP1_REQUESTS.get() as u32 + offset as u32);
+            .write_value(requests_base() as u32 + offset as u32);
         d.ep_rx_ctrl(1)
             .modify(|w| w.set_mask_uep_r_res(EpRxResponse::ACK));
     }
@@ -256,6 +297,6 @@ impl traits::Endpoints for Endpoints {
             w.set_mask_uep_r_res(EpRxResponse::NAK);
         });
         d.ep_rx_dma(0)
-            .write_value(EP1_REQUESTS.get() as u32 + offset as u32);
+            .write_value(requests_base() as u32 + offset as u32);
     }
 }

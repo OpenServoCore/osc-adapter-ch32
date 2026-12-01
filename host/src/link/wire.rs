@@ -60,7 +60,7 @@ pub(super) fn handle<P: Providers>(
     bus: &mut HostBus<P>,
     out: &mut [u8],
 ) -> usize {
-    let Some(op) = parse(kind, &bus.store()[body.at..body.end()], body.at) else {
+    let Some(op) = parse(kind, bus.store(body.at..body.end()), body.at) else {
         return record::error(out, seq, kind, record::ERR_MALFORMED).len();
     };
     let res = match op {

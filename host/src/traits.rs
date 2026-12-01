@@ -8,6 +8,8 @@
 //! spare), and a separate monotonic (`Deadline::now` covers it, and the
 //! main-loop drivers take the tick count as an argument).
 
+use core::ops::Range;
+
 use osc_servo_abi::baud::BaudRate;
 
 /// Counted circular RX DMA ring, armed once, plus the break marks: every
@@ -72,7 +74,16 @@ pub trait TxWire {
 /// provider binds the same memory the [`Endpoints`] provider writes OUT
 /// packets into.
 pub trait FrameStore {
-    fn bytes(&mut self) -> &mut [u8];
+    /// Returns the store's bytes at `range`, and no byte outside it. The
+    /// engine asks only for bytes it owns: a request the server handed it,
+    /// or the frame it still sends from. A slice the engine holds in an
+    /// interrupt and one the pipe holds in the main loop thus never share a
+    /// byte.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range` reaches past the store.
+    fn bytes(&mut self, range: Range<usize>) -> &mut [u8];
 }
 
 /// Host-side UART rate: the four operational rates; `BaudRate::RESCUE` is
@@ -177,12 +188,17 @@ pub trait Endpoints {
     /// bytes, word-aligned. The bytes of an armed IN packet are not written
     /// until its IN completes or the endpoint is parked.
     fn in_storage(&mut self) -> &mut [u8];
-    /// Returns the request buffer of
-    /// [`REQUEST_BUFFER_LEN`](crate::pipe::REQUEST_BUFFER_LEN) bytes,
-    /// word-aligned, the same memory the bus's
-    /// [`FrameStore`] sends frames from. The bytes behind the OUT endpoint's
-    /// address are not touched while it may accept.
-    fn requests(&mut self) -> &mut [u8];
+    /// Copies the bytes at `from` of the request buffer to `to`, as
+    /// `slice::copy_within` does, and makes no reference to the buffer. The
+    /// buffer is [`REQUEST_BUFFER_LEN`](crate::pipe::REQUEST_BUFFER_LEN)
+    /// bytes, word-aligned, the same memory the bus's [`FrameStore`] sends
+    /// frames from. The driver moves only bytes it owns, while the OUT
+    /// endpoint is parked, and never over a frame the bus sends from.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either span reaches past the buffer.
+    fn move_request(&mut self, from: Range<usize>, to: usize);
     /// Arms the `len` bytes of the IN storage at `offset` on the given
     /// toggle: the endpoint's DMA address, then the length, then ACK.
     /// `offset` is a multiple of 4 (RM sec 22.2.2.5).

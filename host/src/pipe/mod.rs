@@ -124,10 +124,12 @@ impl<E: Endpoints> Pipe<E> {
     /// Lets the OUT endpoint accept once there is room clear of the frame
     /// the bus sends from.
     fn try_accept(&mut self) -> bool {
-        let mps = self.mps();
-        let Some(at) = self.out.settle(self.ep.requests(), mps) else {
+        let Some((at, moved)) = self.out.settle(self.mps()) else {
             return false;
         };
+        if let Some(m) = moved {
+            self.ep.move_request(m.from, m.to);
+        }
         self.ep.out_accept(at);
         true
     }
