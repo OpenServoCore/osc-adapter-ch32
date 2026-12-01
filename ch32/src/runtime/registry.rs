@@ -1,5 +1,5 @@
 //! Driver registry - one cell, one accessor: the `HostBus` engine
-//! instance. The link server and USB device are main-loop locals in
+//! instance. The link server and the pipe are main-loop locals in
 //! `runtime::run` (nothing else reaches them); only the bus is shared
 //! between the transport ISRs and the main loop.
 

@@ -7,6 +7,7 @@ use osc_servo_abi::baud::BaudRate;
 use crate::hal::{iwdg, pfic, systick, usbhs};
 use crate::providers::clocks::Clocks;
 use crate::providers::edges::Edges;
+use crate::providers::endpoints::Endpoints;
 use crate::providers::pins::Pins;
 use crate::providers::ring::RxRing;
 use crate::providers::tx_wire::TxWire;
@@ -51,7 +52,7 @@ pub fn bringup() -> bool {
     RxRing::init();
     Edges::arm();
 
-    usbhs::init_device();
+    Endpoints::init();
 
     // SAFETY: bringup-only, pre-IRQ; sole writer.
     unsafe { Drivers::install(BOOT_RATE) };

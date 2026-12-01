@@ -7,15 +7,17 @@ use osc_adapter_link::record::{
     PHASE_PUMP, PHASE_USB_POLL, PHASE_USB_TX,
 };
 use osc_host::link::{AdapterRequest, LinkServer, RecordSink};
+use osc_host::pipe::{Identity, Pipe};
 use osc_host::traits::{DigitalOut as _, Level, tick_reached};
 
 use crate::hal::{iwdg, pfic, systick};
 use crate::providers::digital_out::DigitalOut;
 use crate::providers::edges::Edges;
+use crate::providers::endpoints::Endpoints;
 use crate::providers::loader::Loader;
 use crate::providers::pins::{self, LED_ON, RAIL_ON};
 use crate::providers::ring::RxRing;
-use crate::runtime::{Drivers, crash, init, usb::UsbDevice};
+use crate::runtime::{Drivers, crash, init};
 
 /// Outbound record staging between the sans-io server and USB IN packets.
 /// Sized so a whole RX ring of statuses fits; the pump gate below keeps
@@ -114,7 +116,11 @@ pub fn run() -> ! {
         fail_blink(&mut led);
     }
 
-    let mut usb = UsbDevice::new();
+    let identity = Identity {
+        product: "osc-adapter-wchlinke",
+        uid: Endpoints::uid(),
+    };
+    let mut usb = Pipe::new(Endpoints, &identity);
     let mut server = LinkServer::new(FEATURE_RAILS | FEATURE_ADAPTER_IAP | FEATURE_TINYBOOT);
     server.set_diag(crash::diag());
     let mut txq = TxQueue::new();
@@ -193,7 +199,7 @@ fn level(on: bool, active: Level) -> Level {
 
 /// One IN packet off the queue; returns whether the burst still owes a
 /// zero-length packet.
-fn send_packet(usb: &mut UsbDevice, txq: &mut TxQueue) -> bool {
+fn send_packet(usb: &mut Pipe<Endpoints>, txq: &mut TxQueue) -> bool {
     let mut pkt = [0u8; 512];
     let mps = usb.mps().min(pkt.len());
     let n = txq.pop_into(&mut pkt[..mps]);
@@ -210,7 +216,7 @@ fn owes_zlp(sent: usize, mps: usize, drained: bool) -> bool {
 
 /// Drain the queued records (the ADAPTER_IAP DONE among them) out the IN
 /// endpoint, bounded - then the port is allowed to die.
-fn flush_pipe(usb: &mut UsbDevice, txq: &mut TxQueue, mut zlp_owed: bool) {
+fn flush_pipe(usb: &mut Pipe<Endpoints>, txq: &mut TxQueue, mut zlp_owed: bool) {
     let start = systick::ticks();
     let bound = FLUSH_BOUND_US.saturating_mul(systick::TICKS_PER_US);
     while systick::ticks().wrapping_sub(start) < bound {

@@ -1,0 +1,299 @@
+//! The USB pipe: a vendor-class device with endpoint 0 for control
+//! transfers and one bulk pair (EP1 OUT carries requests in, EP1 IN carries
+//! records out), link sec 8. It answers enumeration and the vendor
+//! OPEN_SESSION request, and keeps the data toggles and the sessions. The
+//! link layer owns the framing of the bytes it carries.
+//!
+//! The pipe is polled. [`Pipe::poll`] takes one controller event from the
+//! [`Endpoints`] provider and routes it to the matching `on_*` handler. The
+//! controller answers NAK until the provider finishes the event, so a
+//! handler's answer is armed before the host sees the endpoint again.
+
+mod control;
+#[cfg(test)]
+mod tests;
+
+pub use control::Identity;
+
+use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
+
+use crate::traits::{Endpoints, UsbEvent};
+
+use control::{BULK_MPS_FS, BULK_MPS_HS, Control, EP0_MPS, Ep0, MS_VENDOR_CODE};
+
+/// The USB pipe driver over the controller's endpoints `E`.
+pub struct Pipe<E: Endpoints> {
+    ep: E,
+    ctl: Control,
+    configured: bool,
+    tx_busy: bool,
+    tx_tog: bool,
+    rx_tog: bool,
+    /// Bytes of the last accepted OUT packet, until `rx_consume`.
+    rx_pending: Option<usize>,
+    /// A bus reset, SET_CONFIGURATION or OPEN_SESSION since the last take.
+    new_session: bool,
+}
+
+impl<E: Endpoints> Pipe<E> {
+    /// Returns a pipe that waits for the host's bus reset. `identity` fills
+    /// the product and serial number strings.
+    pub fn new(ep: E, identity: &Identity) -> Self {
+        Self {
+            ep,
+            ctl: Control::new(identity),
+            configured: false,
+            tx_busy: false,
+            tx_tog: false,
+            rx_tog: false,
+            rx_pending: None,
+            new_session: false,
+        }
+    }
+
+    /// Services one pending controller event, if any. Called freely from the
+    /// main loop.
+    pub fn poll(&mut self) {
+        let Some(event) = self.ep.next_event() else {
+            return;
+        };
+        match event {
+            UsbEvent::BusReset => self.on_bus_reset(),
+            UsbEvent::Setup(packet) => self.on_setup(packet),
+            UsbEvent::InComplete { ep } => self.on_in_complete(ep),
+            UsbEvent::OutComplete { ep, len, toggle_ok } => self.on_out(ep, len, toggle_ok),
+        }
+        self.ep.finish(event);
+    }
+
+    /// Returns true once per session opened since the last call.
+    pub fn take_new_session(&mut self) -> bool {
+        core::mem::take(&mut self.new_session)
+    }
+
+    /// Bytes of the last accepted OUT packet, until `rx_consume`.
+    pub fn rx(&self) -> Option<&[u8]> {
+        self.rx_pending.map(|n| &self.ep.out_buf()[..n])
+    }
+
+    /// Lets the OUT endpoint accept the next packet.
+    pub fn rx_consume(&mut self) {
+        if self.rx_pending.take().is_some() {
+            self.ep.out_accept();
+        }
+    }
+
+    /// Returns true when the bulk IN endpoint is free.
+    pub fn tx_ready(&self) -> bool {
+        self.configured && !self.tx_busy
+    }
+
+    /// Queues one IN packet (at most the bulk packet size).
+    pub fn tx(&mut self, bytes: &[u8]) {
+        debug_assert!(self.tx_ready() && bytes.len() <= self.mps());
+        self.ep.in_buf()[..bytes.len()].copy_from_slice(bytes);
+        self.ep.in_send(bytes.len(), self.tx_tog);
+        self.tx_busy = true;
+    }
+
+    /// Current bulk packet ceiling (per negotiated speed).
+    pub fn mps(&self) -> usize {
+        if self.ep.high_speed() {
+            BULK_MPS_HS
+        } else {
+            BULK_MPS_FS
+        }
+    }
+
+    fn on_bus_reset(&mut self) {
+        self.ep.set_address(0);
+        self.ep.ep0_reset();
+        // EP1 parks until SET_CONFIGURATION re-enables it.
+        self.ep.close_bulk();
+        self.ctl.state = Ep0::Idle;
+        self.ctl.address_pending = None;
+        self.configured = false;
+        self.tx_busy = false;
+        self.rx_pending = None;
+        self.new_session = true;
+    }
+
+    // --- control pipe -------------------------------------------------------
+
+    fn on_setup(&mut self, setup: [u8; 8]) {
+        self.ep.ep0_out_nak();
+        self.ep.ep0_in_nak();
+
+        let req_type = setup[0];
+        let request = setup[1];
+        let value = tinyslice::get_le_bytes(&setup[2..4]) as u16;
+        let index = tinyslice::get_le_bytes(&setup[4..6]) as u16;
+        let length = tinyslice::get_le_bytes(&setup[6..8]) as usize;
+
+        // A SETUP mid-transfer aborts the old one (control-pipe law).
+        self.ctl.state = Ep0::Idle;
+
+        let reply: Option<usize> = match (req_type, request) {
+            // GET_DESCRIPTOR
+            (0x80, 6) => {
+                let mps = self.mps();
+                self.ctl
+                    .load_descriptor((value >> 8) as u8, (value & 0xFF) as u8, mps)
+            }
+            // GET_STATUS (device/interface/endpoint)
+            (0x80..=0x82, 0) => {
+                self.ctl.stage[..2].copy_from_slice(&[0, 0]);
+                Some(2)
+            }
+            // SET_ADDRESS: applied after the status stage (controller law).
+            (0x00, 5) => {
+                self.ctl.address_pending = Some((value & 0x7F) as u8);
+                Some(0)
+            }
+            // SET_CONFIGURATION
+            (0x00, 9) => match value {
+                0 => {
+                    self.configured = false;
+                    Some(0)
+                }
+                1 => {
+                    self.configure_bulk();
+                    Some(0)
+                }
+                _ => None,
+            },
+            // GET_CONFIGURATION
+            (0x80, 8) => {
+                self.ctl.stage[0] = self.configured as u8;
+                Some(1)
+            }
+            // GET_INTERFACE / SET_INTERFACE (one interface, one alt)
+            (0x81, 10) => {
+                self.ctl.stage[0] = 0;
+                Some(1)
+            }
+            (0x01, 11) if value == 0 => Some(0),
+            // CLEAR_FEATURE(ENDPOINT_HALT): reset the named EP1 toggle.
+            (0x02, 1) if value == 0 => {
+                match index as u8 {
+                    0x01 => self.rx_tog = false,
+                    0x81 => self.tx_tog = false,
+                    _ => {}
+                }
+                Some(0)
+            }
+            // MS OS 2.0 descriptor set request
+            (0xC0, MS_VENDOR_CODE) if index == 7 => Some(control::ms_os_desc(&mut self.ctl.stage)),
+            (0x41, USB_REQ_OPEN_SESSION) if self.configured && index == 0 => {
+                self.open_session();
+                Some(0)
+            }
+            _ => None,
+        };
+
+        match reply {
+            None => self.ep0_stall(),
+            Some(0) if length == 0 => {
+                // No-data request: zero-length status IN, DATA1.
+                self.ep.ep0_send(&[], true);
+                self.ctl.state = Ep0::StatusIn;
+            }
+            Some(n) => {
+                self.ctl.state = Ep0::DataIn {
+                    pos: 0,
+                    len: n.min(length),
+                };
+                self.ctl.tog = true;
+                self.ep0_send_chunk();
+            }
+        }
+    }
+
+    fn ep0_send_chunk(&mut self) {
+        let Ep0::DataIn { pos, len } = self.ctl.state else {
+            return;
+        };
+        let n = (len - pos).min(EP0_MPS);
+        self.ep
+            .ep0_send(&self.ctl.stage[pos..pos + n], self.ctl.tog);
+        self.ctl.state = Ep0::DataIn { pos: pos + n, len };
+        self.ctl.tog = !self.ctl.tog;
+    }
+
+    fn ep0_stall(&mut self) {
+        self.ep.ep0_stall();
+        self.ctl.state = Ep0::Idle;
+    }
+
+    fn on_in_complete(&mut self, ep: u8) {
+        match ep {
+            0 => match self.ctl.state {
+                Ep0::DataIn { pos, len } if pos < len => self.ep0_send_chunk(),
+                Ep0::DataIn { .. } => {
+                    // Data phase done: arm the zero-length status OUT.
+                    self.ep.ep0_expect_status();
+                    self.ctl.state = Ep0::StatusOut;
+                }
+                Ep0::StatusIn => {
+                    self.ep.ep0_in_nak();
+                    if let Some(addr) = self.ctl.address_pending.take() {
+                        self.ep.set_address(addr);
+                    }
+                    self.ctl.state = Ep0::Idle;
+                }
+                _ => {}
+            },
+            1 => {
+                self.tx_tog = !self.tx_tog;
+                self.ep.in_nak();
+                self.tx_busy = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn on_out(&mut self, ep: u8, len: usize, toggle_ok: bool) {
+        match ep {
+            0 if self.ctl.state == Ep0::StatusOut => {
+                self.ep.ep0_out_nak();
+                self.ctl.state = Ep0::Idle;
+            }
+            1 => {
+                if !toggle_ok {
+                    // Duplicate packet (lost ACK): keep our toggle, stay
+                    // ACK-armed; the host's retry lands with the right one.
+                    return;
+                }
+                self.rx_tog = !self.rx_tog;
+                self.ep.out_park(self.rx_tog);
+                self.rx_pending = Some(len);
+            }
+            _ => {}
+        }
+    }
+
+    // --- bulk pair ----------------------------------------------------------
+
+    fn configure_bulk(&mut self) {
+        let mps = self.mps();
+        self.ep.open_bulk(mps);
+        self.rx_tog = false;
+        self.tx_tog = false;
+        self.tx_busy = false;
+        self.rx_pending = None;
+        self.new_session = true;
+        self.configured = true;
+    }
+
+    /// Drop the bulk pair's in-flight packets. Both toggles stay: the host
+    /// keeps its own across a reopen, and an IN packet never ACKed never
+    /// advanced ours.
+    fn open_session(&mut self) {
+        self.ep.in_nak();
+        self.tx_busy = false;
+        if self.rx_pending.take().is_some() {
+            self.ep.out_accept();
+        }
+        self.new_session = true;
+    }
+}
