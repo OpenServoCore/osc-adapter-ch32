@@ -1,78 +1,137 @@
-//! The IN queue: response records staged between the link server and the
-//! bulk IN packets.
+//! The IN queue: response records staged in the IN storage between the
+//! link server and the bulk IN packets. The server builds each record in a
+//! slot of the storage, and the controller sends each packet straight from
+//! it.
 
 use crate::link::{MAX_RESPONSE, RecordSink};
 
-/// Sized so a whole RX ring of statuses fits.
-pub(super) const CAP: usize = 4096;
+/// Bytes of IN storage the [`Endpoints`](crate::traits::Endpoints)
+/// provider owns. Sized so a whole RX ring of statuses fits.
+pub const IN_QUEUE_LEN: usize = 4096;
 
-/// A byte ring of whole records. Records are a byte stream, so a packet
-/// boundary may fall anywhere in one.
-pub struct InQueue {
-    buf: [u8; CAP],
-    read: usize,
-    len: usize,
-    /// The record being built, queued at its commit.
-    slot: [u8; MAX_RESPONSE],
+const CAP: usize = IN_QUEUE_LEN;
+const SLOT: usize = MAX_RESPONSE;
+
+// Positions are byte counts that wrap. `% CAP` gives the storage offset,
+// and stays exact across the counter's wrap because CAP is a power of two.
+const _: () = assert!(CAP.is_power_of_two() && SLOT <= CAP);
+
+/// Where the records stand in the IN storage. A record is never split
+/// across the end of the storage: a slot that does not fit before the end
+/// starts at the base, and the bytes ahead of that wrap end at a mark.
+pub(super) struct InQueue {
+    /// First byte still in use: the packet in flight, else the first unsent
+    /// byte. The controller may read an armed packet until its IN completes.
+    head: usize,
+    /// First byte not yet armed.
+    sent: usize,
+    /// End of the committed records.
+    tail: usize,
+    /// End of the bytes ahead of a wrap, until `sent` passes it.
+    mark: Option<usize>,
+    /// Start of the slot last handed out.
+    slot: usize,
 }
 
 impl InQueue {
-    pub(super) fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
-            buf: [0; CAP],
-            read: 0,
-            len: 0,
-            slot: [0; MAX_RESPONSE],
+            head: 0,
+            sent: 0,
+            tail: 0,
+            mark: None,
+            slot: 0,
         }
     }
 
-    pub(super) fn free(&self) -> usize {
-        CAP - self.len
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
+    /// Forgets every record. Called only with the IN endpoint parked on
+    /// NAK, so the controller reads no byte of the storage.
     pub(super) fn clear(&mut self) {
-        self.read = 0;
-        self.len = 0;
+        *self = Self::new();
     }
 
-    /// Dequeues up to `dst.len()` bytes.
-    pub(super) fn pop_into(&mut self, dst: &mut [u8]) -> usize {
-        let n = dst.len().min(self.len);
-        let head = n.min(CAP - self.read);
-        tinyslice::copy_from_split(
-            &mut dst[..n],
-            &self.buf[self.read..self.read + head],
-            &self.buf[..n - head],
-        );
-        self.read = (self.read + n) % CAP;
-        self.len -= n;
-        n
+    pub(super) fn has_unsent(&self) -> bool {
+        self.sent != self.tail
+    }
+
+    /// Returns the storage room for the next record, or `None` while that
+    /// room would reach bytes still in use.
+    fn slot<'a>(&mut self, storage: &'a mut [u8]) -> Option<&'a mut [u8]> {
+        let t = self.tail;
+        let left = CAP - t % CAP;
+        let at = if left >= SLOT {
+            t
+        } else {
+            t.wrapping_add(left)
+        };
+        if at.wrapping_add(SLOT).wrapping_sub(self.head) > CAP {
+            return None;
+        }
+        self.slot = at;
+        let p = at % CAP;
+        Some(&mut storage[p..p + SLOT])
+    }
+
+    /// Queues the first `len` bytes of the last slot.
+    fn commit(&mut self, len: usize) {
+        debug_assert!(len <= SLOT, "a record past its slot");
+        if self.slot != self.tail {
+            debug_assert!(self.mark.is_none(), "a second wrap in flight");
+            self.mark = Some(self.tail);
+            self.pass_mark();
+        }
+        self.tail = self.slot.wrapping_add(len);
+        self.slot = self.tail;
+    }
+
+    /// Arms the next packet of at most `mps` bytes: returns its storage
+    /// offset and length. A packet stops at the mark, so it may be short
+    /// with records still queued behind it.
+    pub(super) fn take_packet(&mut self, mps: usize) -> (usize, usize) {
+        let end = self.mark.unwrap_or(self.tail);
+        let n = end.wrapping_sub(self.sent).min(mps);
+        let at = self.sent % CAP;
+        self.sent = self.sent.wrapping_add(n);
+        if n < mps && self.sent == self.tail {
+            // The next packet starts on a word (RM sec 22.2.2.5). Full
+            // packets keep that, and a short one drained the queue.
+            self.tail = self.tail.next_multiple_of(4);
+            self.sent = self.tail;
+        }
+        self.pass_mark();
+        (at, n)
+    }
+
+    /// The armed packet went out: its bytes are free.
+    pub(super) fn on_sent(&mut self) {
+        self.head = self.sent;
+        if self.head == self.tail {
+            self.clear();
+        }
+    }
+
+    fn pass_mark(&mut self) {
+        if self.mark == Some(self.sent) {
+            self.sent = self.sent.wrapping_add(CAP - self.sent % CAP);
+            self.mark = None;
+        }
     }
 }
 
-impl RecordSink for InQueue {
-    /// A slot only while a whole response fits, so no record is dropped.
+/// The IN queue as the link server's [`RecordSink`]: slots in the IN
+/// storage.
+pub struct InSink<'a> {
+    pub(super) queue: &'a mut InQueue,
+    pub(super) storage: &'a mut [u8],
+}
+
+impl RecordSink for InSink<'_> {
     fn slot(&mut self) -> Option<&mut [u8]> {
-        (self.free() >= MAX_RESPONSE).then_some(&mut self.slot[..])
+        self.queue.slot(self.storage)
     }
 
-    // Out of line: the server commits from every response site, and an
-    // inlined copy repeats at each.
-    #[inline(never)]
     fn commit(&mut self, len: usize) {
-        let write = (self.read + self.len) % CAP;
-        let head = len.min(CAP - write);
-        let (wrapped, from_write) = self.buf.split_at_mut(write);
-        tinyslice::copy_to_split(
-            &mut from_write[..head],
-            &mut wrapped[..len - head],
-            &self.slot[..len],
-        );
-        self.len += len;
+        self.queue.commit(len);
     }
 }
 
@@ -85,23 +144,40 @@ pub(super) fn owes_zlp(sent: usize, mps: usize, drained: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::vec;
     use std::vec::Vec;
 
     use super::*;
 
-    fn record(q: &mut InQueue, record: &[u8]) {
-        q.slot().expect("room")[..record.len()].copy_from_slice(record);
-        q.commit(record.len());
+    struct Q {
+        q: InQueue,
+        storage: Vec<u8>,
     }
 
-    fn drain(q: &mut InQueue) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut pkt = [0u8; 64];
-        while !q.is_empty() {
-            let n = q.pop_into(&mut pkt);
-            out.extend_from_slice(&pkt[..n]);
+    impl Q {
+        fn new() -> Self {
+            Self {
+                q: InQueue::new(),
+                storage: vec![0; CAP],
+            }
         }
-        out
+
+        fn record(&mut self, bytes: &[u8]) -> bool {
+            let Some(slot) = self.q.slot(&mut self.storage) else {
+                return false;
+            };
+            slot[..bytes.len()].copy_from_slice(bytes);
+            self.q.commit(bytes.len());
+            true
+        }
+
+        /// Arms one packet, the host takes it at once.
+        fn packet(&mut self, mps: usize) -> Vec<u8> {
+            let (at, n) = self.q.take_packet(mps);
+            let bytes = self.storage[at..at + n].to_vec();
+            self.q.on_sent();
+            bytes
+        }
     }
 
     #[test]
@@ -115,36 +191,32 @@ mod tests {
     }
 
     #[test]
-    fn a_record_half_sent_before_a_new_session_never_reaches_it() {
-        let mut q = InQueue::new();
-        record(&mut q, &[0xAA; 100]);
-        let mut pkt = [0u8; 64];
-        q.pop_into(&mut pkt);
-        q.clear();
-        record(&mut q, &[1, 2, 3]);
-        assert_eq!(drain(&mut q), [1, 2, 3]);
-        assert_eq!(q.free(), CAP);
+    fn a_cleared_queue_starts_at_the_base() {
+        let mut q = Q::new();
+        assert!(q.record(&[0xAA; 100]));
+        q.q.take_packet(64);
+        q.q.clear();
+        assert!(!q.q.has_unsent());
+        assert!(q.record(&[1, 2, 3]));
+        assert_eq!(q.packet(64), [1, 2, 3]);
     }
 
     #[test]
-    fn records_and_pops_wrap_the_ring_in_order() {
-        let mut q = InQueue::new();
-        let mut big = [0u8; CAP];
-        for _ in 0..13 {
-            record(&mut q, &[0; MAX_RESPONSE]);
-            assert_eq!(q.pop_into(&mut big), MAX_RESPONSE);
-        }
-        record(&mut q, &[0; CAP - 13 * MAX_RESPONSE - 3]);
-        assert_eq!(q.pop_into(&mut big), CAP - 13 * MAX_RESPONSE - 3);
-        let rec: Vec<u8> = (1..=200).collect();
-        record(&mut q, &rec);
-        assert_eq!(q.free(), CAP - 200);
-        let mut pkt = [0u8; 2];
-        assert_eq!(q.pop_into(&mut pkt), 2);
-        assert_eq!(pkt, [1, 2]);
-        let mut pkt = [0u8; 2];
-        assert_eq!(q.pop_into(&mut pkt), 2, "a pop across the wrap");
-        assert_eq!(pkt, [3, 4]);
-        assert_eq!(drain(&mut q), rec[4..]);
+    fn a_short_packet_moves_the_write_position_to_a_word() {
+        let mut q = Q::new();
+        q.record(&[1; 7]);
+        let (at, n) = q.q.take_packet(64);
+        assert_eq!((at, n), (0, 7));
+        q.record(&[2; 5]);
+        assert_eq!(q.q.take_packet(64), (8, 5), "one byte skipped");
+    }
+
+    #[test]
+    fn an_idle_queue_returns_to_the_base() {
+        let mut q = Q::new();
+        q.record(&[1; 70]);
+        q.packet(64);
+        q.packet(64);
+        assert_eq!(q.q.take_packet(64), (0, 0), "nothing queued, at the base");
     }
 }

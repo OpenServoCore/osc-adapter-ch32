@@ -86,7 +86,7 @@ pub fn run() -> ! {
 
         // Engine events -> records, while the queue has slots.
         crash::phase(PHASE_PUMP);
-        Drivers::with_bus(|bus| server.pump(bus, pipe.sink()));
+        Drivers::with_bus(|bus| server.pump(bus, &mut pipe.sink()));
 
         if pipe.can_send() {
             crash::phase(PHASE_USB_TX);

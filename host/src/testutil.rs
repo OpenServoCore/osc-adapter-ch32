@@ -11,6 +11,7 @@ use osc_protocol::buf::FrameBuf;
 use osc_protocol::wire::{Id, Inst, ResultCode};
 use osc_servo_abi::baud::BaudRate;
 
+use crate::pipe::IN_QUEUE_LEN;
 use crate::traits::{self, UsbEvent};
 
 pub const RING_LEN: usize = 512;
@@ -210,20 +211,33 @@ pub enum EpOp {
     Finish(UsbEvent),
     SetAddress(u8),
     Ep0Reset,
-    Ep0Send { bytes: Vec<u8>, data1: bool },
+    Ep0Send {
+        bytes: Vec<u8>,
+        data1: bool,
+    },
     Ep0InNak,
     Ep0OutNak,
     Ep0ExpectStatus,
     Ep0Stall,
     OpenBulk(usize),
     CloseBulk,
-    InSend { bytes: Vec<u8>, data1: bool },
+    InSend {
+        offset: usize,
+        bytes: Vec<u8>,
+        data1: bool,
+    },
     InNak,
     OutAccept,
-    OutPark { data1: bool },
+    OutPark {
+        data1: bool,
+    },
 }
 
 pub const EP_BUF: usize = 512;
+
+/// The IN storage, word-aligned as the controller's DMA requires.
+#[repr(align(4))]
+struct InStorage([u8; IN_QUEUE_LEN]);
 
 struct EpState {
     events: RefCell<VecDeque<UsbEvent>>,
@@ -232,8 +246,12 @@ struct EpState {
     /// A host that takes every IN packet: each `in_send` queues its
     /// `InComplete`.
     host_reads: Cell<bool>,
-    in_buf: UnsafeCell<[u8; EP_BUF]>,
+    in_storage: UnsafeCell<InStorage>,
     out_buf: UnsafeCell<[u8; EP_BUF]>,
+    /// The armed IN packet: its storage offset and its bytes when armed.
+    armed: RefCell<Option<(usize, Vec<u8>)>>,
+    /// Every IN packet the host took, as it read it at the IN's completion.
+    host_in: RefCell<Vec<Vec<u8>>>,
 }
 
 /// USB controller the test plays the host on: it queues the events, the
@@ -248,8 +266,10 @@ impl FakeEndpoints {
             log: RefCell::new(Vec::new()),
             high_speed: Cell::new(high_speed),
             host_reads: Cell::new(false),
-            in_buf: UnsafeCell::new([0; EP_BUF]),
+            in_storage: UnsafeCell::new(InStorage([0; IN_QUEUE_LEN])),
             out_buf: UnsafeCell::new([0; EP_BUF]),
+            armed: RefCell::new(None),
+            host_in: RefCell::new(Vec::new()),
         }))
     }
 
@@ -259,8 +279,8 @@ impl FakeEndpoints {
 
     /// The host sends `bytes` on the bulk OUT endpoint.
     pub fn host_out(&self, bytes: &[u8], toggle_ok: bool) {
-        // SAFETY: test-only, single-threaded; never called while an
-        // `out_buf()` slice is live.
+        // SAFETY: test-only, single-threaded; never called while a
+        // `storage()` slice is live.
         let buf = unsafe { &mut *self.0.out_buf.get() };
         buf[..bytes.len()].copy_from_slice(bytes);
         self.event(UsbEvent::OutComplete {
@@ -282,12 +302,41 @@ impl FakeEndpoints {
         self.0.log.borrow_mut().clear();
     }
 
+    /// The bulk IN packets the host took, in order, as read when each IN
+    /// completed.
+    pub fn host_in(&self) -> Vec<Vec<u8>> {
+        self.0.host_in.borrow().clone()
+    }
+
+    /// Returns true while an IN packet is armed.
+    pub fn in_armed(&self) -> bool {
+        self.0.armed.borrow().is_some()
+    }
+
+    fn in_storage(&self) -> &[u8; IN_QUEUE_LEN] {
+        // SAFETY: test-only, single-threaded; no `storage()` slice is live
+        // while the fake itself reads the storage.
+        unsafe { &(*self.0.in_storage.get()).0 }
+    }
+
+    /// The storage offset and length of each bulk IN packet armed since
+    /// the last clear.
+    pub fn in_spans(&self) -> Vec<(usize, usize)> {
+        self.log()
+            .into_iter()
+            .filter_map(|op| match op {
+                EpOp::InSend { offset, bytes, .. } => Some((offset, bytes.len())),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The bulk IN packets armed since the last clear.
     pub fn in_packets(&self) -> Vec<(Vec<u8>, bool)> {
         self.log()
             .into_iter()
             .filter_map(|op| match op {
-                EpOp::InSend { bytes, data1 } => Some((bytes, data1)),
+                EpOp::InSend { bytes, data1, .. } => Some((bytes, data1)),
                 _ => None,
             })
             .collect()
@@ -300,7 +349,18 @@ impl FakeEndpoints {
 
 impl traits::Endpoints for FakeEndpoints {
     fn next_event(&mut self) -> Option<UsbEvent> {
-        self.0.events.borrow_mut().pop_front()
+        let event = self.0.events.borrow_mut().pop_front();
+        if event == Some(UsbEvent::InComplete { ep: 1 })
+            && let Some((at, bytes)) = self.0.armed.borrow_mut().take()
+        {
+            assert_eq!(
+                self.in_storage()[at..at + bytes.len()],
+                bytes[..],
+                "the bytes of the packet in flight changed"
+            );
+            self.0.host_in.borrow_mut().push(bytes);
+        }
+        event
     }
     fn finish(&mut self, event: UsbEvent) {
         self.push(EpOp::Finish(event));
@@ -334,22 +394,34 @@ impl traits::Endpoints for FakeEndpoints {
         self.push(EpOp::Ep0Stall);
     }
     fn open_bulk(&mut self, mps: usize) {
+        self.0.armed.borrow_mut().take();
         self.push(EpOp::OpenBulk(mps));
     }
     fn close_bulk(&mut self) {
+        self.0.armed.borrow_mut().take();
         self.push(EpOp::CloseBulk);
     }
-    fn in_buf(&mut self) -> &mut [u8] {
-        // SAFETY: test-only aliasing; `in_send` reads the buffer only after
-        // the returned slice is dead.
-        let arr: &mut [u8; EP_BUF] = unsafe { &mut *self.0.in_buf.get() };
-        &mut arr[..]
+    fn storage(&mut self) -> (&[u8], &mut [u8]) {
+        // SAFETY: test-only aliasing; the fake reads the IN storage and
+        // `host_out` writes the OUT buffer only while no returned slice is
+        // live.
+        let out: &[u8; EP_BUF] = unsafe { &*self.0.out_buf.get() };
+        let storage = unsafe { &mut (*self.0.in_storage.get()).0 };
+        (&out[..], &mut storage[..])
     }
-    fn in_send(&mut self, len: usize, data1: bool) {
-        // SAFETY: as `in_buf`.
-        let arr: &[u8; EP_BUF] = unsafe { &*self.0.in_buf.get() };
+    fn in_send(&mut self, offset: usize, len: usize, data1: bool) {
+        let mps = if self.0.high_speed.get() { 512 } else { 64 };
+        assert!(len <= mps, "a packet of {len} bytes at {mps}");
+        assert_eq!(offset % 4, 0, "a packet starts on a word (RM sec 22.2.2.5)");
+        assert!(
+            self.0.armed.borrow().is_none(),
+            "a packet already in flight"
+        );
+        let bytes = self.in_storage()[offset..offset + len].to_vec();
+        *self.0.armed.borrow_mut() = Some((offset, bytes.clone()));
         self.push(EpOp::InSend {
-            bytes: arr[..len].to_vec(),
+            offset,
+            bytes,
             data1,
         });
         if self.0.host_reads.get() {
@@ -357,12 +429,9 @@ impl traits::Endpoints for FakeEndpoints {
         }
     }
     fn in_nak(&mut self) {
+        // A parked endpoint sends nothing: the host never sees the packet.
+        self.0.armed.borrow_mut().take();
         self.push(EpOp::InNak);
-    }
-    fn out_buf(&self) -> &[u8] {
-        // SAFETY: as `host_out`.
-        let arr: &[u8; EP_BUF] = unsafe { &*self.0.out_buf.get() };
-        &arr[..]
     }
     fn out_accept(&mut self) {
         self.push(EpOp::OutAccept);
