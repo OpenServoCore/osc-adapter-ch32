@@ -1,7 +1,10 @@
 //! The request buffer: the controller writes each bulk OUT packet into it,
-//! and the link server parses the requests where they were written. A
-//! request that a packet ends inside stays in place, and the next packet is
-//! written right behind it, so the request is whole without a copy.
+//! the link server parses the requests where they were written, and the
+//! bus sends a request's frame from the request's own bytes. A request that
+//! a packet ends inside stays in place, and the next packet is written
+//! right behind it, so the request is whole without a copy.
+
+use core::ops::Range;
 
 use super::control::BULK_MPS_HS;
 use crate::link::MAX_REQUEST;
@@ -12,23 +15,45 @@ pub const REQUEST_BUFFER_LEN: usize = 2048;
 
 const CAP: usize = REQUEST_BUFFER_LEN;
 
+/// Bytes a frame may reach past the request it is sent from: its CRC, when
+/// nothing follows the request.
+const CRC_SLACK: usize = 2;
+
 // The start of a request (shorter than a whole one), the word pad ahead of
 // it and one high-speed packet fit from the base.
 const _: () = assert!(MAX_REQUEST - 1 + 3 + BULK_MPS_HS <= CAP);
 
 /// Where the requests stand in the request buffer. The bytes in use are
-/// `parsed..tail`. The endpoint accepts a packet only once the server has
-/// taken every whole request, so at that moment the bytes in use are the
-/// start of one request at most.
+/// `parsed..tail` and the frame the bus still sends from. The endpoint
+/// accepts a packet only once the server has taken every whole request, so
+/// at that moment `parsed..tail` is the start of one request at most.
 pub(super) struct OutBuffer {
     /// First byte the server has not taken.
     parsed: usize,
     /// End of the bytes received. The next packet is written here, and it is
     /// a multiple of 4 whenever the endpoint may accept (RM sec 22.2.2.6).
     tail: usize,
+    /// The bytes the bus sends from, as the server last reported them. A
+    /// frame is held only by a request the server took, so this only ever
+    /// shrinks between reports.
+    held: Option<Range<usize>>,
+    state: State,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum State {
+    /// The endpoint may accept a packet at `tail`.
+    Accepting,
     /// A packet was written and the server has not yet taken every whole
     /// request behind `parsed`.
-    pending: bool,
+    Pending,
+    /// The server has taken every whole request and no packet fits yet:
+    /// the endpoint stays parked until the bus lets go of its frame.
+    Waiting,
+}
+
+fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
 }
 
 impl OutBuffer {
@@ -36,31 +61,59 @@ impl OutBuffer {
         Self {
             parsed: 0,
             tail: 0,
-            pending: false,
+            held: None,
+            state: State::Accepting,
         }
     }
 
-    /// Forgets every byte. The endpoint then accepts at the base.
-    pub(super) fn clear(&mut self) {
-        *self = Self::new();
+    /// Forgets every request, and waits to accept until [`settle`]
+    /// (Self::settle) finds room clear of the frame the bus may still send
+    /// from.
+    pub(super) fn restart(&mut self) {
+        self.parsed = self.tail;
+        self.state = State::Waiting;
     }
 
+    /// Returns true while the server has something to do: requests to take,
+    /// or a frame to let go of before the endpoint can accept.
+    pub(super) fn busy(&self) -> bool {
+        self.state != State::Accepting
+    }
+
+    /// Returns true while a packet waits for the server to take its
+    /// requests.
+    #[cfg(test)]
     pub(super) fn pending(&self) -> bool {
-        self.pending
+        self.state == State::Pending
     }
 
     /// The bytes the server has not taken.
-    pub(super) fn unparsed(&self) -> core::ops::Range<usize> {
+    pub(super) fn unparsed(&self) -> Range<usize> {
         self.parsed..self.tail
     }
 
-    pub(super) fn take(&mut self, n: usize) {
+    /// The server took `n` bytes, and the bus sends from `held`.
+    pub(super) fn take(&mut self, n: usize, held: Option<Range<usize>>) {
         debug_assert!(n <= self.tail - self.parsed);
         self.parsed += n;
+        self.held = held;
     }
 
     pub(super) fn drained(&self) -> bool {
         self.parsed == self.tail
+    }
+
+    /// The start of room for one packet of `mps` bytes that holds no byte in
+    /// use, if any.
+    fn room(&self, used: Range<usize>, mps: usize) -> Option<usize> {
+        let held = self.held.clone().unwrap_or(0..0);
+        [used.end, held.end, 0]
+            .into_iter()
+            .map(|c| c.next_multiple_of(4))
+            .find(|&c| {
+                let room = c..c + mps;
+                room.end <= CAP && !overlaps(&room, &used) && !overlaps(&room, &held)
+            })
     }
 
     /// A packet of `len` bytes was written at `tail`. Returns where the
@@ -69,41 +122,62 @@ impl OutBuffer {
     /// nothing even if the controller writes it.
     pub(super) fn on_packet(&mut self, len: usize, mps: usize) -> usize {
         self.tail += len;
-        self.pending = true;
-        let next = self.tail.next_multiple_of(4);
-        if next + mps <= CAP {
-            return next;
-        }
-        // In use is one request start and one packet, both behind `next`.
-        debug_assert!(self.parsed >= mps, "the base holds bytes in use");
-        0
+        self.state = State::Pending;
+        let room = self.room(self.parsed..self.tail + CRC_SLACK, mps);
+        // `settle` accepted the packet only with such room behind it.
+        debug_assert!(room.is_some(), "no room to park in");
+        room.unwrap_or(0)
+    }
+
+    /// Where the endpoint points while parked with nothing pending.
+    pub(super) fn park_room(&self, mps: usize) -> usize {
+        self.room(self.parsed..self.tail + CRC_SLACK, mps)
+            .unwrap_or(0)
     }
 
     /// Readies the buffer for the next packet once the server has taken
     /// every whole request, and returns where that packet is written. The
     /// start of a request left in `buf` ends on a word so the packet
     /// continues it, and moves to the base when less than a packet of room
-    /// is left behind it.
-    pub(super) fn settle(&mut self, buf: &mut [u8], mps: usize) -> usize {
-        self.pending = false;
-        if self.parsed == self.tail {
+    /// is left behind it. `None` while no room clear of the bus's frame
+    /// takes a packet and then leaves room to park in behind it.
+    pub(super) fn settle(&mut self, buf: &mut [u8], mps: usize) -> Option<usize> {
+        let len = self.tail - self.parsed;
+        if len == 0 && self.held.is_none() {
             self.parsed = 0;
             self.tail = 0;
-            return 0;
+            self.state = State::Accepting;
+            return Some(0);
         }
-        let len = self.tail - self.parsed;
-        let pad = self.tail.next_multiple_of(4) - self.tail;
-        let start = if self.tail + pad + mps <= CAP {
-            self.parsed + pad
-        } else {
-            len.next_multiple_of(4) - len
+        // With nothing left to take, the frame's CRC may reach past `tail`.
+        let mut end = self.tail;
+        if len == 0
+            && let Some(h) = &self.held
+        {
+            end = end.max(h.end);
+        }
+        let in_place = end.next_multiple_of(4);
+        let at_base = len.next_multiple_of(4);
+        let fits = |at: usize| {
+            let start = at - len;
+            let packet = start..at + mps;
+            packet.end <= CAP
+                && !self.held.as_ref().is_some_and(|h| overlaps(h, &packet))
+                && self.room(start..packet.end + CRC_SLACK, mps).is_some()
         };
+        let at = [in_place, at_base].into_iter().find(|&at| fits(at));
+        let Some(at) = at else {
+            self.state = State::Waiting;
+            return None;
+        };
+        let start = at - len;
         if start != self.parsed {
             buf.copy_within(self.parsed..self.tail, start);
-            self.parsed = start;
-            self.tail = start + len;
         }
-        self.tail
+        self.parsed = start;
+        self.tail = at;
+        self.state = State::Accepting;
+        Some(at)
     }
 }
 
@@ -118,8 +192,8 @@ mod tests {
         let mut b = OutBuffer::new();
         let mut buf = vec![0; CAP];
         assert_eq!(b.on_packet(37, 512), 40);
-        b.take(37);
-        assert_eq!(b.settle(&mut buf, 512), 0);
+        b.take(37, None);
+        assert_eq!(b.settle(&mut buf, 512), Some(0));
     }
 
     #[test]
@@ -127,8 +201,8 @@ mod tests {
         let mut b = OutBuffer::new();
         let mut buf = vec![0; CAP];
         b.on_packet(64, 64);
-        b.take(50);
-        assert_eq!(b.settle(&mut buf, 64), 64, "no byte moved");
+        b.take(50, None);
+        assert_eq!(b.settle(&mut buf, 64), Some(64), "no byte moved");
         assert_eq!(b.unparsed(), 50..64);
     }
 
@@ -138,10 +212,21 @@ mod tests {
         let mut buf = vec![0; CAP];
         buf[..7].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7]);
         b.on_packet(7, 512);
-        b.take(2);
-        assert_eq!(b.settle(&mut buf, 512), 8);
+        b.take(2, None);
+        assert_eq!(b.settle(&mut buf, 512), Some(8));
         assert_eq!(b.unparsed(), 3..8);
         assert_eq!(buf[3..8], [3, 4, 5, 6, 7]);
+    }
+
+    /// Fills the buffer with packets that each end inside a request, up to
+    /// the last packet of room.
+    fn near_the_end(b: &mut OutBuffer, buf: &mut [u8], mps: usize) {
+        for _ in 0..CAP / mps - 1 {
+            b.on_packet(mps, mps);
+            b.take(mps - 1, None);
+            b.settle(buf, mps);
+            b.take(1, None);
+        }
     }
 
     #[test]
@@ -149,18 +234,36 @@ mod tests {
         for mps in [64, 512] {
             let mut b = OutBuffer::new();
             let mut buf = vec![0; CAP];
-            for _ in 0..CAP / mps - 1 {
-                b.on_packet(mps, mps);
-                b.take(mps - 1);
-                b.settle(&mut buf, mps);
-                b.take(1);
-            }
+            near_the_end(&mut b, &mut buf, mps);
             assert_eq!(b.tail, CAP - mps);
-            buf[CAP - 5..].copy_from_slice(&[9, 8, 7, 6, 5]);
             assert_eq!(b.on_packet(mps, mps), 0, "parked at the base");
-            b.take(mps - 5);
-            assert_eq!(b.settle(&mut buf, mps), 8);
+            b.take(mps - 5, None);
+            buf[CAP - 5..].copy_from_slice(&[9, 8, 7, 6, 5]);
+            assert_eq!(b.settle(&mut buf, mps), Some(8));
             assert_eq!(buf[3..8], [9, 8, 7, 6, 5], "mps {mps}");
         }
+    }
+
+    #[test]
+    fn the_crc_of_the_last_request_stays_clear_of_the_next_packet() {
+        let mut b = OutBuffer::new();
+        let mut buf = vec![0; CAP];
+        b.on_packet(20, 512);
+        b.take(20, Some(5..22));
+        assert_eq!(b.settle(&mut buf, 512), Some(24));
+    }
+
+    #[test]
+    fn out_waits_while_the_held_frame_blocks_every_room() {
+        let mut b = OutBuffer::new();
+        let mut buf = vec![0; CAP];
+        near_the_end(&mut b, &mut buf, 512);
+        b.on_packet(512, 512);
+        // A frame of the base's requests still on the wire.
+        b.take(512 - 5, Some(0..300));
+        assert_eq!(b.settle(&mut buf, 512), None);
+        assert!(b.busy());
+        b.take(0, None);
+        assert_eq!(b.settle(&mut buf, 512), Some(8), "released");
     }
 }

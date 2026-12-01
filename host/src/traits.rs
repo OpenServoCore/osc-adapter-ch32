@@ -52,7 +52,9 @@ pub trait TxWire {
     /// One law break: a 10-bit `0x00` character (protocol sec 3). Wire
     /// claimed. Never the off-law hardware SBK (~14 bits).
     fn send_break(&mut self);
-    /// Stream one span (DMA arm or PIO - provider's choice).
+    /// Stream one span (DMA arm or PIO - provider's choice). The span's
+    /// bytes stay unchanged until the wire is released or the next span is
+    /// sent, so a DMA arm may read them in place.
     fn send(&mut self, span: &[u8]);
     /// Drive the line dominant and hold it (rescue pulse, protocol sec 8.1);
     /// ends at [`release`](Self::release). The engine times the pulse.
@@ -61,6 +63,16 @@ pub trait TxWire {
     /// mid-span: the span is cut short, though the characters already in
     /// the UART still leave.
     fn release(&mut self);
+}
+
+/// The bytes a frame is sent from: the request buffer the pipe receives
+/// into, word-aligned, [`REQUEST_BUFFER_LEN`](crate::pipe::REQUEST_BUFFER_LEN)
+/// bytes. The engine writes a frame's header and CRC around a payload that
+/// is already in place and hands the frame to [`TxWire::send`], so the
+/// provider binds the same memory the [`Endpoints`] provider writes OUT
+/// packets into.
+pub trait FrameStore {
+    fn bytes(&mut self) -> &mut [u8];
 }
 
 /// Host-side UART rate: the four operational rates; `BaudRate::RESCUE` is
@@ -101,6 +113,7 @@ pub trait Providers {
     type Deadline: Deadline;
     type Tx: TxWire;
     type Baud: UsartBaud;
+    type Store: FrameStore;
     /// `Default`: the capture organ is a handle to armed-at-boot rings,
     /// so the engine constructs it rather than threading it through `new`.
     #[cfg(feature = "bench")]
@@ -155,18 +168,21 @@ pub trait Endpoints {
     /// Stalls both directions of endpoint 0 until the next SETUP.
     fn ep0_stall(&mut self);
 
-    /// Enables the bulk pair with `mps`-byte packets: OUT accepts on DATA0
-    /// at offset 0 of the request buffer, IN waits on NAK with DATA0.
+    /// Enables the bulk pair with `mps`-byte packets: both directions wait
+    /// on NAK with DATA0.
     fn open_bulk(&mut self, mps: usize);
     /// Disables the bulk pair and parks both directions on NAK.
     fn close_bulk(&mut self);
+    /// Returns the IN storage of [`IN_QUEUE_LEN`](crate::pipe::IN_QUEUE_LEN)
+    /// bytes, word-aligned. The bytes of an armed IN packet are not written
+    /// until its IN completes or the endpoint is parked.
+    fn in_storage(&mut self) -> &mut [u8];
     /// Returns the request buffer of
-    /// [`REQUEST_BUFFER_LEN`](crate::pipe::REQUEST_BUFFER_LEN) bytes and the
-    /// IN storage of [`IN_QUEUE_LEN`](crate::pipe::IN_QUEUE_LEN) bytes, both
-    /// word-aligned. The bytes of an armed IN packet are not written until
-    /// its IN completes or the endpoint is parked. The bytes behind the OUT
-    /// endpoint's address are not read while it may accept.
-    fn storage(&mut self) -> (&mut [u8], &mut [u8]);
+    /// [`REQUEST_BUFFER_LEN`](crate::pipe::REQUEST_BUFFER_LEN) bytes,
+    /// word-aligned, the same memory the bus's
+    /// [`FrameStore`] sends frames from. The bytes behind the OUT endpoint's
+    /// address are not touched while it may accept.
+    fn requests(&mut self) -> &mut [u8];
     /// Arms the `len` bytes of the IN storage at `offset` on the given
     /// toggle: the endpoint's DMA address, then the length, then ACK.
     /// `offset` is a multiple of 4 (RM sec 22.2.2.5).

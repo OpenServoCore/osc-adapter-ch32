@@ -61,13 +61,17 @@ pub fn run() -> ! {
         RxRing::poll_accumulate();
 
         // Inbound pipe bytes -> server -> engine, parsed where they were
-        // received. The OUT endpoint stays NAK-parked until the server has
-        // taken every whole request, each only once the queue has a slot
-        // for its answer.
+        // received and sent from there. The OUT endpoint stays NAK-parked
+        // until the server has taken every whole request, each only once
+        // the queue has a slot for its answer, and until a packet fits
+        // clear of the frame the bus still sends from.
         if pipe.receive(|bytes, sink| {
             crash::phase(PHASE_PIPE);
             server.set_uptime_ticks(systick::ticks64());
-            Drivers::with_bus(|bus| server.on_pipe(bytes, bus, sink))
+            Drivers::with_bus(|bus| {
+                let taken = server.on_pipe(bytes, bus, sink);
+                (taken, bus.held().map(|h| h.at..h.end()))
+            })
         }) {
             led.pulse(systick::ticks());
         }

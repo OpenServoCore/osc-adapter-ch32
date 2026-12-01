@@ -10,7 +10,7 @@ use osc_servo_abi::baud::BaudRate;
 
 use super::*;
 use crate::testutil::{
-    FakeBaud, FakeDeadline, FakeRing, FakeWire, TestProviders, WireOp, sealed_status,
+    FakeBaud, FakeDeadline, FakeRing, FakeStore, FakeWire, TestProviders, WireOp, sealed_status,
 };
 
 struct Rig {
@@ -24,13 +24,15 @@ struct Rig {
 fn rig() -> Rig {
     let ring = FakeRing::new();
     let clock = FakeDeadline::new();
-    let wire = FakeWire::default();
+    let store = FakeStore::new();
+    let wire = FakeWire::new(&store);
     let baud = FakeBaud::default();
     let bus = HostBus::new(
         ring.clone(),
         clock.clone(),
         wire.clone(),
         baud.clone(),
+        store,
         BaudRate::B1000000,
     );
     Rig {
@@ -49,7 +51,7 @@ fn ping(id: u8) -> (Id, Inst) {
 /// Submit + drive the TX to completion (claim/break/send observed).
 fn exchange(r: &mut Rig, id: Id, inst: Inst, payload: &[u8]) {
     r.bus
-        .submit(Command::Exchange { id, inst, payload })
+        .submit_cmd(Command::Exchange { id, inst, payload })
         .expect("valid exchange");
     r.bus.on_tx_complete();
 }
@@ -73,7 +75,7 @@ fn ping_round_trip() {
     let mut r = rig();
     let (id, inst) = ping(1);
     r.bus
-        .submit(Command::Exchange {
+        .submit_cmd(Command::Exchange {
             id,
             inst,
             payload: &[],
@@ -106,7 +108,7 @@ fn ping_round_trip() {
     let (id, inst) = ping(5);
     assert!(
         r.bus
-            .submit(Command::Exchange {
+            .submit_cmd(Command::Exchange {
                 id,
                 inst,
                 payload: &[]
@@ -120,14 +122,14 @@ fn one_outstanding_command_ever() {
     let mut r = rig();
     let (id, inst) = ping(5);
     r.bus
-        .submit(Command::Exchange {
+        .submit_cmd(Command::Exchange {
             id,
             inst,
             payload: &[],
         })
         .unwrap();
     assert_eq!(
-        r.bus.submit(Command::Rescue),
+        r.bus.submit_cmd(Command::Rescue),
         Err(SubmitError::Busy),
         "mid-exchange"
     );
@@ -136,15 +138,15 @@ fn one_outstanding_command_ever() {
     r.ring.frame(&sealed_status(5, ResultCode::Ok, &[1, 2, 3]));
     let _ = expect_status(&mut r);
     // Terminal queued but unconsumed: still busy.
-    assert_eq!(r.bus.submit(Command::Rescue), Err(SubmitError::Busy));
+    assert_eq!(r.bus.submit_cmd(Command::Rescue), Err(SubmitError::Busy));
     let _ = expect_done(&mut r);
-    assert!(r.bus.submit(Command::Rescue).is_ok());
+    assert!(r.bus.submit_cmd(Command::Rescue).is_ok());
 }
 
 #[test]
 fn invalid_exchange_never_touches_the_wire() {
     let mut r = rig();
-    let err = r.bus.submit(Command::Exchange {
+    let err = r.bus.submit_cmd(Command::Exchange {
         id: Id::new(0),
         inst: Inst::instruction(Opcode::Ping, 0),
         payload: &[],
@@ -155,7 +157,7 @@ fn invalid_exchange_never_touches_the_wire() {
     let (id, inst) = ping(1);
     assert!(
         r.bus
-            .submit(Command::Exchange {
+            .submit_cmd(Command::Exchange {
                 id,
                 inst,
                 payload: &[]
@@ -293,7 +295,7 @@ fn garble_is_evidence_and_paces_the_next_exchange() {
     r.wire.clear();
     let (id, inst) = ping(5);
     r.bus
-        .submit(Command::Exchange {
+        .submit_cmd(Command::Exchange {
             id,
             inst,
             payload: &[],
@@ -318,7 +320,7 @@ fn pacing_waits_for_ring_silence_and_drops_what_it_heard() {
 
     r.wire.clear();
     r.bus
-        .submit(Command::Exchange {
+        .submit_cmd(Command::Exchange {
             id,
             inst,
             payload: &[],
@@ -356,7 +358,7 @@ fn cancel_mid_await_keeps_the_old_reply_window_quiet() {
 
     r.wire.clear();
     r.bus
-        .submit(Command::Exchange {
+        .submit_cmd(Command::Exchange {
             id,
             inst,
             payload: &[],
@@ -394,7 +396,7 @@ fn cancel_mid_stream_holds_the_bus_to_the_burst_window() {
     r.wire.clear();
     let (id, inst) = ping(5);
     r.bus
-        .submit(Command::Exchange {
+        .submit_cmd(Command::Exchange {
             id,
             inst,
             payload: &[],
@@ -421,7 +423,7 @@ fn cancel_mid_transmit_releases_the_wire() {
     let mut r = rig();
     let (id, inst) = ping(5);
     r.bus
-        .submit(Command::Exchange {
+        .submit_cmd(Command::Exchange {
             id,
             inst,
             payload: &[],
@@ -441,7 +443,7 @@ fn cancel_when_idle_costs_no_quiet() {
     r.bus.cancel();
     let (id, inst) = ping(5);
     r.bus
-        .submit(Command::Exchange {
+        .submit_cmd(Command::Exchange {
             id,
             inst,
             payload: &[],
@@ -558,7 +560,7 @@ fn cal_train_rides_a_drift_free_grid() {
 #[test]
 fn rescue_pulses_then_drops_to_the_rescue_rate() {
     let mut r = rig();
-    r.bus.submit(Command::Rescue).unwrap();
+    r.bus.submit_cmd(Command::Rescue).unwrap();
     assert_eq!(r.wire.log(), vec![WireOp::Claim, WireOp::HoldLow]);
     assert!(r.bus.poll().is_none(), "pulse still held");
 
@@ -572,7 +574,7 @@ fn rescue_pulses_then_drops_to_the_rescue_rate() {
     r.wire.clear();
     let (id, inst) = ping(5);
     r.bus
-        .submit(Command::Exchange {
+        .submit_cmd(Command::Exchange {
             id,
             inst,
             payload: &[],
@@ -585,7 +587,7 @@ fn rescue_pulses_then_drops_to_the_rescue_rate() {
 fn host_baud_applies_and_completes() {
     let mut r = rig();
     r.bus
-        .submit(Command::HostBaud {
+        .submit_cmd(Command::HostBaud {
             bps: BaudRate::B3000000.as_hz(),
         })
         .unwrap();
@@ -600,7 +602,7 @@ fn byte_ticks_at(bps: u32) -> u32 {
 }
 
 fn host_baud(r: &mut Rig, bps: u32) {
-    r.bus.submit(Command::HostBaud { bps }).unwrap();
+    r.bus.submit_cmd(Command::HostBaud { bps }).unwrap();
     assert_eq!(expect_done(r).outcome, Outcome::Complete);
 }
 
@@ -615,7 +617,7 @@ fn host_baud_to_a_non_osc_rate_applies_raw_and_paces_at_it() {
     let horizon = osc_protocol::wire::STARVE_HORIZON_BYTE_TIMES * byte_ticks_at(115_200);
     let (id, inst) = ping(5);
     r.bus
-        .submit(Command::Exchange {
+        .submit_cmd(Command::Exchange {
             id,
             inst,
             payload: &[],
@@ -634,7 +636,7 @@ fn host_baud_below_the_floor_is_refused() {
     let mut r = rig();
     for bps in [0, MIN_BPS - 1] {
         assert_eq!(
-            r.bus.submit(Command::HostBaud { bps }),
+            r.bus.submit_cmd(Command::HostBaud { bps }),
             Err(SubmitError::Invalid(InvalidReason::BadPayload))
         );
     }
@@ -681,7 +683,7 @@ fn byte_time_follows_bps() {
 fn response_deadline_setting_stretches_the_window() {
     let mut r = rig();
     r.bus
-        .submit(Command::SetResponseDeadline { us: 1_000 })
+        .submit_cmd(Command::SetResponseDeadline { us: 1_000 })
         .unwrap();
     let _ = expect_done(&mut r);
 
@@ -701,7 +703,7 @@ fn arm_stream(r: &mut Rig, id: Id, window_us: u32) {
     let mut p = [0u8; 8];
     let n = build::write(&mut p, 0x0192, &[2, 0]).unwrap();
     r.bus
-        .submit(Command::ExchangeStream {
+        .submit_cmd(Command::ExchangeStream {
             id,
             inst: Inst::instruction(Opcode::Write, 0),
             payload: &p[..n],
@@ -742,7 +744,7 @@ fn broadcast_stream_arm_owes_no_ack_but_still_collects() {
     let mut r = rig();
     // Broadcast COMMIT as the carrier: silent arm, the burst still streams.
     r.bus
-        .submit(Command::ExchangeStream {
+        .submit_cmd(Command::ExchangeStream {
             id: Id::BROADCAST,
             inst: Inst::instruction(Opcode::Commit, 0),
             payload: &[],
@@ -878,7 +880,7 @@ fn stream_refuses_chain_and_collect_carriers() {
     let ids = [Id::new(1), Id::new(2)];
     let n = build::gread_uniform(&mut p, 0x0084, 4, &ids).unwrap();
     assert!(matches!(
-        r.bus.submit(Command::ExchangeStream {
+        r.bus.submit_cmd(Command::ExchangeStream {
             id: Id::BROADCAST,
             inst: Inst::instruction(Opcode::Gread, 0),
             payload: &p[..n],
@@ -896,7 +898,7 @@ fn tb_submit(
     expect: TbExpect,
     window_us: u32,
 ) -> Result<(), SubmitError> {
-    r.bus.submit(Command::TbExchange {
+    r.bus.submit_cmd(Command::TbExchange {
         cmd: 3,
         addr: 0x0008_0400,
         flags: 0x01,
@@ -1079,7 +1081,7 @@ fn tb_submit_rejects_bad_bodies() {
         bad(InvalidReason::TooLong)
     );
     assert_eq!(
-        r.bus.submit(Command::TbExchange {
+        r.bus.submit_cmd(Command::TbExchange {
             cmd: 3,
             addr: 0x0100_0000,
             flags: 0,
@@ -1103,11 +1105,11 @@ fn tb_submit_rejects_bad_bodies() {
     }
     assert!(r.wire.log().is_empty(), "refused before the wire");
 
-    // The largest legal data fills the TX scratch exactly.
+    // The largest legal data goes out whole.
     let max = [0u8; MAX_TB_PAYLOAD];
     tb_submit(&mut r, &max, TbExpect::None, 0).unwrap();
     match &r.wire.log()[1] {
-        WireOp::Send(f) => assert_eq!(f.len(), TX_LEN),
+        WireOp::Send(f) => assert_eq!(f.len(), tb_framer::OVERHEAD + MAX_TB_PAYLOAD),
         other => panic!("expected Send, got {other:?}"),
     }
 }
@@ -1123,7 +1125,7 @@ fn tb_cancel_mid_await_keeps_the_fixed_window_quiet() {
     r.wire.clear();
     let (id, inst) = ping(5);
     r.bus
-        .submit(Command::Exchange {
+        .submit_cmd(Command::Exchange {
             id,
             inst,
             payload: &[],
@@ -1202,7 +1204,7 @@ fn stream_window_past_the_tick_horizon_is_refused() {
     let n = build::write(&mut p, 0x0192, &[2, 0]).unwrap();
     for window_us in [MAX_WINDOW_US + 1, u32::MAX] {
         assert_eq!(
-            r.bus.submit(Command::ExchangeStream {
+            r.bus.submit_cmd(Command::ExchangeStream {
                 id: Id::new(5),
                 inst: Inst::instruction(Opcode::Write, 0),
                 payload: &p[..n],
@@ -1271,7 +1273,7 @@ mod wire {
     fn wire_send_is_break_plus_raw_bytes_then_wire_done() {
         let mut r = rig();
         // Deliberately not a legal frame - raw means raw.
-        r.bus.wire_send(&[0xDE, 0xAD]).unwrap();
+        r.bus.wire_send_bytes(&[0xDE, 0xAD]).unwrap();
         let log = r.wire.log();
         assert_eq!(log[0], WireOp::Claim);
         assert_eq!(log[1], WireOp::Break);
@@ -1288,7 +1290,7 @@ mod wire {
     #[test]
     fn wire_burst_chains_frames_on_tc() {
         let mut r = rig();
-        r.bus.wire_burst(&[2, 0xAA, 0xBB, 1, 0xCC]).unwrap();
+        r.bus.wire_burst_bytes(&[2, 0xAA, 0xBB, 1, 0xCC]).unwrap();
         let log = r.wire.log();
         assert_eq!(
             log,
@@ -1323,10 +1325,10 @@ mod wire {
     #[test]
     fn wire_ops_and_commands_reject_each_other_as_busy() {
         let mut r = rig();
-        r.bus.wire_send(&[0x55]).unwrap();
+        r.bus.wire_send_bytes(&[0x55]).unwrap();
         let (id, inst) = ping(1);
         assert_eq!(
-            r.bus.submit(Command::Exchange {
+            r.bus.submit_cmd(Command::Exchange {
                 id,
                 inst,
                 payload: &[]
@@ -1334,7 +1336,7 @@ mod wire {
             Err(SubmitError::Busy),
             "command rejected while a wire op owns the wire"
         );
-        assert_eq!(r.bus.wire_send(&[0x55]), Err(SubmitError::Busy));
+        assert_eq!(r.bus.wire_send_bytes(&[0x55]), Err(SubmitError::Busy));
         r.bus.on_tx_complete();
         assert_eq!(
             r.bus.wire_pulse_low(10),
@@ -1347,29 +1349,32 @@ mod wire {
         // And the mirror: a command in flight rejects wire ops.
         let mut r = rig();
         r.bus
-            .submit(Command::Exchange {
+            .submit_cmd(Command::Exchange {
                 id,
                 inst,
                 payload: &[],
             })
             .unwrap();
-        assert_eq!(r.bus.wire_send(&[0x55]), Err(SubmitError::Busy));
+        assert_eq!(r.bus.wire_send_bytes(&[0x55]), Err(SubmitError::Busy));
     }
 
     #[test]
     fn malformed_wire_ops_reject_without_touching_the_wire() {
         let mut r = rig();
-        assert!(matches!(r.bus.wire_send(&[]), Err(SubmitError::Invalid(_))));
         assert!(matches!(
-            r.bus.wire_burst(&[]),
+            r.bus.wire_send_bytes(&[]),
             Err(SubmitError::Invalid(_))
         ));
         assert!(matches!(
-            r.bus.wire_burst(&[0]),
+            r.bus.wire_burst_bytes(&[]),
+            Err(SubmitError::Invalid(_))
+        ));
+        assert!(matches!(
+            r.bus.wire_burst_bytes(&[0]),
             Err(SubmitError::Invalid(_)),
         ));
         assert!(matches!(
-            r.bus.wire_burst(&[3, 0xAA]),
+            r.bus.wire_burst_bytes(&[3, 0xAA]),
             Err(SubmitError::Invalid(_)),
         ));
         assert!(matches!(
@@ -1386,7 +1391,7 @@ mod wire {
         // engine's own CAL path cannot express.
         let mut p = [0u8; 8];
         let n = build::mgmt_cal(&mut p, 392, 3).unwrap();
-        r.bus.wire_train(&p[..n], 400, 4).unwrap();
+        r.bus.wire_train_bytes(&p[..n], 400, 4).unwrap();
         assert_eq!(r.wire.log()[..2], [WireOp::Claim, WireOp::Break]);
         assert!(r.bus.poll().is_none(), "announce still in flight");
 
@@ -1414,19 +1419,22 @@ mod wire {
     fn wire_train_rejects_empty_and_busy() {
         let mut r = rig();
         assert!(matches!(
-            r.bus.wire_train(&[], 400, 4),
+            r.bus.wire_train_bytes(&[], 400, 4),
             Err(SubmitError::Invalid(_))
         ));
         assert!(matches!(
-            r.bus.wire_train(&[0xFE], 0, 4),
+            r.bus.wire_train_bytes(&[0xFE], 0, 4),
             Err(SubmitError::Invalid(_))
         ));
         assert!(matches!(
-            r.bus.wire_train(&[0xFE], 400, 0),
+            r.bus.wire_train_bytes(&[0xFE], 400, 0),
             Err(SubmitError::Invalid(_))
         ));
-        r.bus.wire_send(&[0x55]).unwrap();
-        assert_eq!(r.bus.wire_train(&[0xFE], 400, 4), Err(SubmitError::Busy));
+        r.bus.wire_send_bytes(&[0x55]).unwrap();
+        assert_eq!(
+            r.bus.wire_train_bytes(&[0xFE], 400, 4),
+            Err(SubmitError::Busy)
+        );
     }
 
     #[test]
@@ -1440,7 +1448,7 @@ mod wire {
         // The change paces like any baud change.
         let (id, inst) = ping(5);
         r.bus
-            .submit(Command::Exchange {
+            .submit_cmd(Command::Exchange {
                 id,
                 inst,
                 payload: &[],
@@ -1475,7 +1483,7 @@ mod wire {
     fn wire_baud_rejects_zero_and_busy() {
         let mut r = rig();
         assert!(matches!(r.bus.wire_baud(0), Err(SubmitError::Invalid(_))));
-        r.bus.wire_send(&[0x55]).unwrap();
+        r.bus.wire_send_bytes(&[0x55]).unwrap();
         assert_eq!(r.bus.wire_baud(1_000_000), Err(SubmitError::Busy));
     }
 

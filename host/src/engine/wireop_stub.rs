@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 
 use crate::traits::Providers;
 
-use super::HostBus;
+use super::{HostBus, Span};
 
 pub(super) struct Wire<P>(PhantomData<P>);
 
@@ -26,6 +26,10 @@ impl<P: Providers> Wire<P> {
 }
 
 impl<P: Providers> HostBus<P> {
+    pub(super) fn wire_held(&self) -> Option<Span> {
+        None
+    }
+
     pub(super) fn wire_tx_complete(&mut self) {}
 
     pub(super) fn wire_deadline(&mut self) {}

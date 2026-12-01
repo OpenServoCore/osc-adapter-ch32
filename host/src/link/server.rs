@@ -1,17 +1,22 @@
 //! The chip-agnostic link server: pipe bytes in, engine commands down,
 //! engine events up, records out. Sans-io: the chip (or a test) offers
-//! `on_pipe` the bytes the carrier received and not yet taken, contiguous
-//! and in place, and the server builds records in the slots of a
-//! [`RecordSink`]; nothing here knows about USB.
+//! `on_pipe` where the bytes the carrier received and not yet taken are in
+//! the engine's frame store, and the server builds records in the slots of
+//! a [`RecordSink`]; nothing here knows about USB. A bus request's frame is
+//! sent from the bytes of the request itself.
+
+use core::ops::Range;
 
 use osc_protocol::wire::{Id, Inst};
 use osc_servo_abi::baud::BaudRate;
 
 use osc_adapter_link::record::{self as rec, ExchangeResult, HEADER, Info, KIND_NONE, SEQ_NONE};
-use osc_adapter_link::request::{Command, TbExpect};
+use osc_adapter_link::request::TbExpect;
 
 use crate::engine::shape::InvalidReason;
-use crate::engine::{Event, HostBus, MAX_TB_PAYLOAD, SubmitError, Terminal, window_fits};
+use crate::engine::{
+    Event, HostBus, MAX_TB_PAYLOAD, Request, Span, SubmitError, Terminal, window_fits,
+};
 use crate::traits::{Deadline, Providers};
 
 use super::{MAX_REQUEST, MAX_RESPONSE, wire};
@@ -59,8 +64,7 @@ struct AdapterState {
     uptime_ticks: u64,
 }
 
-/// Everything but the breach flag, so a request borrowed from the pipe's
-/// bytes can drive the rest.
+/// Everything but the breach flag.
 struct Core {
     features: u16,
     /// The bus mode (link sec 5), `MODE_OSC` until a SET_BUS moves it.
@@ -137,35 +141,43 @@ impl LinkServer {
     }
 
     /// Serves the whole requests at the front of `bytes` and returns how
-    /// many bytes it took. `bytes` are the pipe's bytes not yet taken, in the
-    /// order received, and they are parsed where they are. A request drives
-    /// the engine and answers into `sink`, and it is taken only while `sink`
-    /// has a slot for its answer (link sec 3.2). The server stops short at a
-    /// request the sink has no slot for, or at the start of a request whose
-    /// rest has not arrived. The caller offers the bytes left again, with
-    /// the rest of the request behind them. After a framing breach every
-    /// byte is taken and ignored.
+    /// many bytes it took. `bytes` are where the pipe's bytes not yet taken
+    /// are in the bus's frame store, in the order received, and they are
+    /// parsed where they are. A request drives the engine and answers into
+    /// `sink`, and it is taken only while `sink` has a slot for its answer
+    /// (link sec 3.2). The server stops short at a request the sink has no
+    /// slot for, or at the start of a request whose rest has not arrived.
+    /// The caller offers the bytes left again, with the rest of the request
+    /// behind them. After a framing breach every byte is taken and ignored.
+    ///
+    /// A bus request's frame is sent from the request's own bytes, with its
+    /// CRC in the two bytes behind the request when nothing follows it in
+    /// `bytes`. [`HostBus::held`] names the bytes the bus still sends from.
     pub fn on_pipe<P: Providers>(
         &mut self,
-        bytes: &[u8],
+        bytes: Range<usize>,
         bus: &mut HostBus<P>,
         sink: &mut impl RecordSink,
     ) -> usize {
-        let mut taken = 0;
-        while taken < bytes.len() && !self.breached {
+        let mut at = bytes.start;
+        while at < bytes.end && !self.breached {
             let Some(out) = sink.slot() else {
-                return taken;
+                break;
             };
-            let (n, record) = self.take(&bytes[taken..], bus, out);
+            let (n, record) = self.take(at..bytes.end, bus, out);
             if record > 0 {
                 sink.commit(record);
             }
             if n == 0 {
-                return taken;
+                break;
             }
-            taken += n;
+            at += n;
         }
-        bytes.len()
+        if self.breached {
+            bytes.len()
+        } else {
+            at - bytes.start
+        }
     }
 
     /// Drain engine events into records while `sink` has slots. Call freely
@@ -236,26 +248,32 @@ impl LinkServer {
     /// of the record built in `out`, 0 for none.
     fn take<P: Providers>(
         &mut self,
-        bytes: &[u8],
+        bytes: Range<usize>,
         bus: &mut HostBus<P>,
         out: &mut [u8],
     ) -> (usize, usize) {
-        let Some(len) = bytes.get(..2) else {
+        let b = &bus.store()[bytes.clone()];
+        let Some(len) = b.get(..2) else {
             return (0, 0);
         };
-        let len = tinyslice::get_le_bytes(len) as usize;
-        if len < HEADER - 2 || 2 + len > MAX_REQUEST {
+        let len = 2 + tinyslice::get_le_bytes(len) as usize;
+        if !(HEADER..=MAX_REQUEST).contains(&len) {
             self.breached = true;
             return (2, error(out, SEQ_NONE, KIND_NONE, rec::ERR_FRAMING));
         }
-        let Some(request) = bytes.get(..2 + len) else {
+        let Some(request) = b.get(..len) else {
             return (0, 0);
         };
-        let seq = tinyslice::get_le_bytes(&request[3..5]) as u16;
-        let record = self
-            .core
-            .request(request[2], seq, &request[HEADER..], bus, out);
-        (request.len(), record)
+        let (kind, seq) = (request[2], tinyslice::get_le_bytes(&request[3..5]) as u16);
+        let body = Span {
+            at: bytes.start + HEADER,
+            len: len - HEADER,
+        };
+        // With nothing behind the request the CRC goes behind it, so the
+        // store needs the room.
+        let followed = len < b.len() || bytes.start + len + 2 > bus.store().len();
+        let record = self.core.request(kind, seq, body, followed, bus, out);
+        (len, record)
     }
 }
 
@@ -314,18 +332,30 @@ pub(super) fn invalid_code(r: InvalidReason) -> u8 {
 }
 
 /// A non-instrument request whose body parsed.
-enum Req<'a> {
+enum Req {
     Info,
     Rails { state: u8, mask: u8 },
     AdapterIap,
     SetBus { mode: u8, bps: u32 },
-    Engine(Command<'a>),
+    Engine(Request),
 }
 
-/// Parse a body exactly; `Err` carries the ERROR code.
-fn parse<D: Deadline>(kind: u8, body: &[u8], features: u16) -> Result<Req<'_>, u8> {
+/// Bytes of an OSC_EXCHANGE body ahead of the payload: `flags id inst
+/// window_us`.
+const EXCHANGE_FIELDS: usize = 7;
+/// Bytes of a TB_EXCHANGE body ahead of the data: `expect window_us cmd
+/// addr flags`.
+const TB_FIELDS: usize = 10;
+
+/// Parse a body exactly; `Err` carries the ERROR code. `body` is at `at` in
+/// the frame store, and a payload is named by where it is there.
+fn parse<D: Deadline>(kind: u8, body: &[u8], at: usize, features: u16) -> Result<Req, u8> {
     const RAIL_BITS: u8 = 0b11;
     let malformed = Err(rec::ERR_MALFORMED);
+    let tail = |fields: usize| Span {
+        at: at + fields,
+        len: body.len() - fields,
+    };
     match (kind, body) {
         (rec::GET_INFO, []) => Ok(Req::Info),
         (rec::RAILS, &[state, mask]) if (state | mask) & !RAIL_BITS == 0 => {
@@ -342,39 +372,22 @@ fn parse<D: Deadline>(kind: u8, body: &[u8], features: u16) -> Result<Req<'_>, u
             }),
             _ => malformed,
         },
-        (rec::OSC_EXCHANGE, &[flags, id, inst, w0, w1, w2, w3, ref payload @ ..]) => {
+        (rec::OSC_EXCHANGE, &[flags, id, inst, w0, w1, w2, w3, ..]) => {
             let window_us = u32::from_le_bytes([w0, w1, w2, w3]);
-            let (id, inst) = (Id::new(id), Inst::from_byte(inst));
-            match flags {
-                rec::EXCHANGE_STREAM if window_fits::<D>(window_us) => {
-                    Ok(Req::Engine(Command::ExchangeStream {
-                        id,
-                        inst,
-                        payload,
-                        window_us,
-                    }))
-                }
-                0 if window_us == 0 => Ok(Req::Engine(Command::Exchange { id, inst, payload })),
-                _ => malformed,
-            }
+            let stream_window_us = match flags {
+                rec::EXCHANGE_STREAM if window_fits::<D>(window_us) => Some(window_us),
+                0 if window_us == 0 => None,
+                _ => return malformed,
+            };
+            Ok(Req::Engine(Request::Exchange {
+                id: Id::new(id),
+                inst: Inst::from_byte(inst),
+                payload: tail(EXCHANGE_FIELDS),
+                stream_window_us,
+            }))
         }
-        (rec::OSC_RESCUE, []) => Ok(Req::Engine(Command::Rescue)),
-        (
-            rec::TB_EXCHANGE,
-            &[
-                expect,
-                w0,
-                w1,
-                w2,
-                w3,
-                cmd,
-                a0,
-                a1,
-                a2,
-                flags,
-                ref data @ ..,
-            ],
-        ) => {
+        (rec::OSC_RESCUE, []) => Ok(Req::Engine(Request::Rescue)),
+        (rec::TB_EXCHANGE, &[expect, w0, w1, w2, w3, cmd, a0, a1, a2, flags, ..]) => {
             let window_us = u32::from_le_bytes([w0, w1, w2, w3]);
             let expect = match (expect, window_us) {
                 (rec::EXPECT_NONE, 0) => TbExpect::None,
@@ -384,19 +397,60 @@ fn parse<D: Deadline>(kind: u8, body: &[u8], features: u16) -> Result<Req<'_>, u
                 (rec::EXPECT_COLLECT, _) => TbExpect::Collect,
                 _ => return malformed,
             };
-            Ok(Req::Engine(Command::TbExchange {
+            Ok(Req::Engine(Request::TbExchange {
                 cmd,
                 addr: u32::from_le_bytes([a0, a1, a2, 0]),
                 flags,
-                data,
+                data: tail(TB_FIELDS),
                 expect,
                 window_us,
             }))
         }
-        (rec::OSC_DEADLINE, &[u0, u1]) => Ok(Req::Engine(Command::SetResponseDeadline {
+        (rec::OSC_DEADLINE, &[u0, u1]) => Ok(Req::Engine(Request::SetResponseDeadline {
             us: u16::from_le_bytes([u0, u1]),
         })),
         _ => malformed,
+    }
+}
+
+/// Moves a payload down 2 bytes inside its own request, so the frame's CRC
+/// lands on the request's last two bytes and not on the request behind it.
+fn make_room<P: Providers>(req: Request, bus: &mut HostBus<P>) -> Request {
+    let down = |p: Span, bus: &mut HostBus<P>| {
+        bus.store().copy_within(p.at..p.end(), p.at - 2);
+        Span {
+            at: p.at - 2,
+            len: p.len,
+        }
+    };
+    match req {
+        Request::Exchange {
+            id,
+            inst,
+            payload,
+            stream_window_us,
+        } => Request::Exchange {
+            id,
+            inst,
+            payload: down(payload, bus),
+            stream_window_us,
+        },
+        Request::TbExchange {
+            cmd,
+            addr,
+            flags,
+            data,
+            expect,
+            window_us,
+        } => Request::TbExchange {
+            cmd,
+            addr,
+            flags,
+            data: down(data, bus),
+            expect,
+            window_us,
+        },
+        other => other,
     }
 }
 
@@ -408,13 +462,15 @@ impl Core {
         })
     }
 
-    /// One complete request: `body` follows the header. Returns the length
-    /// of the answer built in `out`, 0 when the answer comes later.
+    /// One complete request: `body` follows the header, and `followed`
+    /// tells whether more bytes follow the request. Returns the length of
+    /// the answer built in `out`, 0 when the answer comes later.
     fn request<P: Providers>(
         &mut self,
         kind: u8,
         seq: u16,
-        body: &[u8],
+        body: Span,
+        followed: bool,
         bus: &mut HostBus<P>,
         out: &mut [u8],
     ) -> usize {
@@ -434,7 +490,8 @@ impl Core {
             }
             return record;
         }
-        let req = match parse::<P::Deadline>(kind, body, self.features) {
+        let bytes = &bus.store()[body.at..body.end()];
+        let req = match parse::<P::Deadline>(kind, bytes, body.at, self.features) {
             Ok(req) => req,
             Err(code) => return error(out, seq, kind, code),
         };
@@ -492,13 +549,16 @@ impl Core {
                 if !defined {
                     return error(out, seq, kind, rec::ERR_BAD_RATE);
                 }
-                let record = self.submit(seq, kind, Command::HostBaud { bps }, bus, out);
+                let record = self.submit(seq, kind, Request::HostBaud { bps }, bus, out);
                 if record == 0 {
                     self.mode = mode;
                 }
                 record
             }
-            Req::Engine(cmd) => self.submit(seq, kind, cmd, bus, out),
+            Req::Engine(req) => {
+                let req = if followed { make_room(req, bus) } else { req };
+                self.submit(seq, kind, req, bus, out)
+            }
         }
     }
 
@@ -508,11 +568,11 @@ impl Core {
         &mut self,
         seq: u16,
         kind: u8,
-        cmd: Command<'_>,
+        req: Request,
         bus: &mut HostBus<P>,
         out: &mut [u8],
     ) -> usize {
-        let code = match bus.submit(cmd) {
+        let code = match bus.submit(req) {
             Ok(()) => {
                 self.active = Some(Active { seq, kind });
                 return 0;
@@ -591,12 +651,13 @@ mod tests {
             slot: [0; MAX_RESPONSE],
             records: Vec::new(),
         };
-        let mut taken = r.server.on_pipe(&packet, &mut r.bus, &mut sink);
+        r.store.write(0, &packet);
+        let mut taken = r.server.on_pipe(0..packet.len(), &mut r.bus, &mut sink);
         assert!(taken < packet.len(), "the queue fills first");
         while taken < packet.len() {
             // The host reads the queue empty, the packet is offered again.
             sink.free = 4096;
-            taken += r.server.on_pipe(&packet[taken..], &mut r.bus, &mut sink);
+            taken += r.server.on_pipe(taken..packet.len(), &mut r.bus, &mut sink);
         }
         assert_eq!(
             sink.refused, 0,
@@ -1253,6 +1314,93 @@ mod tests {
         r.send(&joined);
         r.send(&next[3..]);
         assert_eq!(done_seqs(&mut r), [1, 2]);
+    }
+
+    /// The frame a NOREPLY WRITE of `data` to servo 5 puts on the bus
+    /// behind the break, and the request that asks for it.
+    fn noreply_write(seq: u16, data: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let inst = Inst::instruction(Opcode::Write, Inst::FLAG_NOREPLY);
+        let mut payload = [0u8; 256];
+        let n = osc_protocol::build::write(&mut payload, 0x0100, data).unwrap();
+        let mut body = vec![0, 5, inst.as_byte(), 0, 0, 0, 0];
+        body.extend_from_slice(&payload[..n]);
+        let mut frame = osc_protocol::buf::FrameBuf::<264>::new();
+        frame.start(Id::new(5), inst);
+        frame.payload_mut()[..n].copy_from_slice(&payload[..n]);
+        let frame = frame.finish(n).unwrap().seal()[1..].to_vec();
+        (req(OSC_EXCHANGE, seq, &body), frame)
+    }
+
+    fn sent(r: &Rig) -> Vec<Vec<u8>> {
+        r.wire
+            .log()
+            .into_iter()
+            .filter_map(|op| match op {
+                WireOp::Send(b) => Some(b),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_lone_bus_request_is_sent_where_it_is_with_its_crc_behind_it() {
+        let mut r = rig();
+        let (request, frame) = noreply_write(1, &[7; 250]);
+        r.send(&request);
+        // `ID LEN INST` over the window's last three bytes, the CRC in the
+        // two bytes behind the request: no payload byte moved.
+        let start = HEADER + 4;
+        assert_eq!(r.store.in_flight(), Some(start..request.len() + 2));
+        assert_eq!(sent(&r), [frame]);
+    }
+
+    #[test]
+    fn a_bus_request_followed_by_a_record_keeps_both() {
+        for len in [1, 2, 3, 100, 250] {
+            let mut r = rig();
+            let data: Vec<u8> = (0..len).map(|i| i as u8 ^ 0x5A).collect();
+            let (request, frame) = noreply_write(1, &data);
+            let info = req(GET_INFO, 2, &[]);
+            r.send(&[request.clone(), info].concat());
+            // The payload moved down 2 inside its own request, so the CRC
+            // ends where the request does and the GET_INFO behind it parsed
+            // whole.
+            assert_eq!(
+                r.store.in_flight(),
+                Some(HEADER + 2..request.len()),
+                "len {len}"
+            );
+            assert_eq!(sent(&r), [frame], "len {len}");
+            assert_eq!(done_seqs(&mut r), [2]);
+            r.wire.complete();
+            r.bus.on_tx_complete();
+            r.pump();
+            assert_eq!(done_seqs(&mut r), [1]);
+        }
+    }
+
+    #[test]
+    fn a_tinyboot_request_followed_by_a_record_keeps_both() {
+        for followed in [false, true] {
+            let mut r = tb_rig();
+            to_tinyboot(&mut r, 115_200);
+            let data = [0x11, 0x22, 0x33];
+            let mut bytes = tb_req(2, EXPECT_NONE, 0, &data);
+            if followed {
+                bytes.extend_from_slice(&req(GET_INFO, 3, &[]));
+            }
+            r.send(&bytes);
+            // The rate change paces the frame.
+            r.clock.advance(100_000);
+            r.pump();
+            let frame = tb_wire(3, 0, 0x080400, 0x01, &data);
+            assert_eq!(sent(&r), [frame], "followed {followed}");
+            r.wire.complete();
+            r.bus.on_tx_complete();
+            r.pump();
+            let want: &[u16] = if followed { &[3, 2] } else { &[2] };
+            assert_eq!(done_seqs(&mut r), want);
+        }
     }
 
     fn done_seqs(r: &mut Rig) -> Vec<u16> {

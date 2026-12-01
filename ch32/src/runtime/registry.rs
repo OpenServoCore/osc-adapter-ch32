@@ -11,6 +11,7 @@ use osc_servo_abi::baud::BaudRate;
 
 use crate::hal::pfic;
 use crate::providers::deadline::Deadline;
+use crate::providers::frame_store::FrameStore;
 use crate::providers::ring::RxRing;
 use crate::providers::tx_wire::TxWire;
 use crate::providers::usart_baud::UsartBaud;
@@ -24,6 +25,7 @@ impl Providers for LinkEProviders {
     type Deadline = Deadline;
     type Tx = TxWire;
     type Baud = UsartBaud;
+    type Store = FrameStore;
     #[cfg(feature = "bench")]
     type Edges = crate::providers::edges::Edges;
 }
@@ -54,7 +56,9 @@ impl Drivers {
         // SAFETY: see fn doc.
         let bus = unsafe { &mut *BUS.0.get() };
         debug_assert!(bus.is_none(), "Drivers: bus already installed");
-        *bus = Some(HostBus::new(RxRing, Deadline, TxWire, UsartBaud, boot_rate));
+        *bus = Some(HostBus::new(
+            RxRing, Deadline, TxWire, UsartBaud, FrameStore, boot_rate,
+        ));
     }
 
     /// SAFETY: bringup installs the bus before any IRQ unmasks; runtime
