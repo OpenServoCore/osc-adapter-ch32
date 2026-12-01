@@ -449,19 +449,30 @@ pub mod link {
     use osc_servo_abi::baud::BaudRate;
 
     use crate::engine::HostBus;
-    use crate::link::{LinkServer, RecordSink};
+    use crate::link::{LinkServer, MAX_RESPONSE, RecordSink};
     use osc_adapter_link::record::{
         DONE, ERROR, EXCHANGE_STREAM, FEATURE_ADAPTER_IAP, FEATURE_RAILS, FRAME, OSC_EXCHANGE,
     };
 
     use super::{FakeBaud, FakeDeadline, FakeRing, FakeWire, TestProviders};
 
+    /// A sink that always has a slot: every record in a list.
     #[derive(Default)]
-    pub struct Sink(pub Vec<Vec<u8>>);
+    pub struct Sink {
+        pub records: Vec<Vec<u8>>,
+        slot: Vec<u8>,
+    }
 
     impl RecordSink for Sink {
-        fn record(&mut self, record: &[u8]) {
-            self.0.push(record.to_vec());
+        fn slot(&mut self) -> Option<&mut [u8]> {
+            // Stale bytes in every slot: a builder must write what it sends.
+            self.slot.clear();
+            self.slot.resize(MAX_RESPONSE, 0xA5);
+            Some(&mut self.slot)
+        }
+
+        fn commit(&mut self, len: usize) {
+            self.records.push(self.slot[..len].to_vec());
         }
     }
 
@@ -515,7 +526,8 @@ pub mod link {
 
     impl Rig {
         pub fn send(&mut self, bytes: &[u8]) {
-            self.server.on_pipe(bytes, &mut self.bus, &mut self.sink);
+            let taken = self.server.on_pipe(bytes, &mut self.bus, &mut self.sink);
+            assert_eq!(taken, bytes.len(), "a sink with room takes every byte");
         }
 
         pub fn pump(&mut self) {
@@ -524,7 +536,11 @@ pub mod link {
 
         /// Every response recorded since the last take.
         pub fn take(&mut self) -> Vec<Resp> {
-            self.sink.0.drain(..).map(|r| Resp::parse(&r)).collect()
+            self.sink
+                .records
+                .drain(..)
+                .map(|r| Resp::parse(&r))
+                .collect()
         }
     }
 

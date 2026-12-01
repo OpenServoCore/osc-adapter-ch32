@@ -9,7 +9,7 @@ use osc_adapter_link::usb::{PID, USB_REQ_OPEN_SESSION, VID};
 
 use super::in_queue::CAP;
 use super::*;
-use crate::link::{AdapterRequest, RecordSink};
+use crate::link::{AdapterRequest, MAX_RESPONSE, RecordSink};
 use crate::testutil::link::{Resp, req, rig};
 use crate::testutil::{EpOp, FakeEndpoints};
 use crate::traits::UsbEvent;
@@ -105,9 +105,14 @@ fn enumerated(high_speed: bool) -> (Pipe<FakeEndpoints>, FakeEndpoints) {
     (p, ep)
 }
 
-/// Queues `record` through the sink the server writes to.
-fn queue(p: &mut Pipe<FakeEndpoints>, record: &[u8]) {
-    p.sink().expect("room").record(record);
+/// Queues `bytes` through the sink the server writes to, as records of at
+/// most one slot each.
+fn queue(p: &mut Pipe<FakeEndpoints>, bytes: &[u8]) {
+    let sink = p.sink();
+    for record in bytes.chunks(MAX_RESPONSE) {
+        sink.slot().expect("room")[..record.len()].copy_from_slice(record);
+        sink.commit(record.len());
+    }
 }
 
 /// Sends until the queue is drained and the burst closed, the host taking
@@ -137,7 +142,10 @@ fn arm(p: &mut Pipe<FakeEndpoints>, bytes: &[u8]) {
 /// The bytes of the OUT packet waiting, if any, and the endpoint let go.
 fn take_out(p: &mut Pipe<FakeEndpoints>) -> Option<Vec<u8>> {
     let mut got = None;
-    p.receive(|bytes, _| got = Some(bytes.to_vec()));
+    p.receive(|bytes, _| {
+        got = Some(bytes.to_vec());
+        bytes.len()
+    });
     got
 }
 
@@ -494,22 +502,25 @@ fn records_leave_in_order_across_the_queue_wrap() {
 }
 
 #[test]
-fn an_out_packet_waits_parked_until_the_queue_has_headroom() {
+fn an_out_packet_stays_parked_until_every_byte_is_taken() {
     let (mut p, ep) = enumerated(true);
-    queue(&mut p, &vec![0; CAP - HEADROOM + 1]);
     ep.host_out(&[0x55; 9], true);
     p.poll();
-    assert!(p.sink().is_none(), "no pump either");
     ep.clear();
-    assert!(!p.receive(|_, _| panic!("no room for the answer")));
-    assert!(ep.log().is_empty(), "the endpoint stays parked");
-    p.send_packet();
-    ep.event(EP1_IN);
-    p.poll();
+    assert!(!p.receive(|_, _| 0), "nothing taken");
     let mut got = Vec::new();
-    assert!(p.receive(|bytes, _| got.extend_from_slice(bytes)));
-    assert_eq!(got, [0x55; 9]);
-    assert_eq!(ep.log().last(), Some(&EpOp::OutAccept));
+    assert!(p.receive(|bytes, _| {
+        got.extend_from_slice(&bytes[..4]);
+        4
+    }));
+    assert!(ep.log().is_empty(), "the endpoint stays parked");
+    assert!(p.receive(|bytes, _| {
+        got.extend_from_slice(bytes);
+        bytes.len()
+    }));
+    assert_eq!(got, [0x55; 9], "the rest offered again");
+    assert_eq!(ep.log(), [EpOp::OutAccept]);
+    assert!(!p.receive(|_, _| panic!("no packet waits")));
 }
 
 #[test]
@@ -541,6 +552,7 @@ fn the_iap_done_and_its_zlp_leave_before_the_reset() {
         ep.host_out(&req(ADAPTER_IAP, 0x31, &[]), true);
         p.poll();
         assert!(p.receive(|bytes, sink| r.server.on_pipe(bytes, &mut r.bus, sink)));
+        assert_eq!(take_out(&mut p), None, "the request taken whole");
         assert_eq!(
             r.server.take_adapter_request(),
             Some(AdapterRequest::EnterBootloader)

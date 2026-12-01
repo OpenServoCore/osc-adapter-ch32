@@ -1,15 +1,10 @@
 //! The IN queue: response records staged between the link server and the
 //! bulk IN packets.
 
-use crate::link::RecordSink;
+use crate::link::{MAX_RESPONSE, RecordSink};
 
-/// Sized so a whole RX ring of statuses fits. The headroom gate keeps
-/// `record` from ever meeting a full queue (a reliable pipe must not drop).
+/// Sized so a whole RX ring of statuses fits.
 pub(super) const CAP: usize = 4096;
-
-/// Free space required before the server may produce more records: it
-/// bounds the worst-case output of one `pump` or `on_pipe` call.
-pub(super) const HEADROOM: usize = 2048;
 
 /// A byte ring of whole records. Records are a byte stream, so a packet
 /// boundary may fall anywhere in one.
@@ -17,6 +12,8 @@ pub struct InQueue {
     buf: [u8; CAP],
     read: usize,
     len: usize,
+    /// The record being built, queued at its commit.
+    slot: [u8; MAX_RESPONSE],
 }
 
 impl InQueue {
@@ -25,6 +22,7 @@ impl InQueue {
             buf: [0; CAP],
             read: 0,
             len: 0,
+            slot: [0; MAX_RESPONSE],
         }
     }
 
@@ -57,26 +55,24 @@ impl InQueue {
 }
 
 impl RecordSink for InQueue {
-    // Out of line: the server records from every response site, and an
-    // inlined copy repeats at each (about 1.8 KB of text).
+    /// A slot only while a whole response fits, so no record is dropped.
+    fn slot(&mut self) -> Option<&mut [u8]> {
+        (self.free() >= MAX_RESPONSE).then_some(&mut self.slot[..])
+    }
+
+    // Out of line: the server commits from every response site, and an
+    // inlined copy repeats at each.
     #[inline(never)]
-    fn record(&mut self, record: &[u8]) {
-        // SAFETY-net, not flow control: the HEADROOM gate makes a full queue
-        // unreachable. A breach would corrupt record framing, so the whole
-        // record drops instead (and asserts in dev builds).
-        debug_assert!(record.len() <= self.free(), "in queue overrun");
-        if record.len() > self.free() {
-            return;
-        }
+    fn commit(&mut self, len: usize) {
         let write = (self.read + self.len) % CAP;
-        let head = record.len().min(CAP - write);
+        let head = len.min(CAP - write);
         let (wrapped, from_write) = self.buf.split_at_mut(write);
         tinyslice::copy_to_split(
             &mut from_write[..head],
-            &mut wrapped[..record.len() - head],
-            record,
+            &mut wrapped[..len - head],
+            &self.slot[..len],
         );
-        self.len += record.len();
+        self.len += len;
     }
 }
 
@@ -92,6 +88,11 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
+
+    fn record(q: &mut InQueue, record: &[u8]) {
+        q.slot().expect("room")[..record.len()].copy_from_slice(record);
+        q.commit(record.len());
+    }
 
     fn drain(q: &mut InQueue) -> Vec<u8> {
         let mut out = Vec::new();
@@ -116,11 +117,11 @@ mod tests {
     #[test]
     fn a_record_half_sent_before_a_new_session_never_reaches_it() {
         let mut q = InQueue::new();
-        q.record(&[0xAA; 100]);
+        record(&mut q, &[0xAA; 100]);
         let mut pkt = [0u8; 64];
         q.pop_into(&mut pkt);
         q.clear();
-        q.record(&[1, 2, 3]);
+        record(&mut q, &[1, 2, 3]);
         assert_eq!(drain(&mut q), [1, 2, 3]);
         assert_eq!(q.free(), CAP);
     }
@@ -128,11 +129,15 @@ mod tests {
     #[test]
     fn records_and_pops_wrap_the_ring_in_order() {
         let mut q = InQueue::new();
-        q.record(&[0; CAP - 3]);
         let mut big = [0u8; CAP];
-        assert_eq!(q.pop_into(&mut big), CAP - 3);
+        for _ in 0..13 {
+            record(&mut q, &[0; MAX_RESPONSE]);
+            assert_eq!(q.pop_into(&mut big), MAX_RESPONSE);
+        }
+        record(&mut q, &[0; CAP - 13 * MAX_RESPONSE - 3]);
+        assert_eq!(q.pop_into(&mut big), CAP - 13 * MAX_RESPONSE - 3);
         let rec: Vec<u8> = (1..=200).collect();
-        q.record(&rec);
+        record(&mut q, &rec);
         assert_eq!(q.free(), CAP - 200);
         let mut pkt = [0u8; 2];
         assert_eq!(q.pop_into(&mut pkt), 2);

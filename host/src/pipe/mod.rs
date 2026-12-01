@@ -23,7 +23,7 @@ use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
 use crate::traits::{Endpoints, UsbEvent};
 
 use control::{BULK_MPS_FS, BULK_MPS_HS, Control, EP0_MPS, Ep0, MS_VENDOR_CODE};
-use in_queue::{HEADROOM, owes_zlp};
+use in_queue::owes_zlp;
 
 /// Bound of the flush ahead of the loader reset (`Pipe::flush`). A host
 /// that stops reading after it asked for the bootloader forfeits its DONE.
@@ -41,6 +41,8 @@ pub struct Pipe<E: Endpoints> {
     rx_tog: bool,
     /// Bytes of the last accepted OUT packet, until it is received.
     rx_pending: Option<usize>,
+    /// Bytes of that packet the link server has taken.
+    rx_taken: usize,
     /// A bus reset, SET_CONFIGURATION or OPEN_SESSION since the last take.
     new_session: bool,
     queue: InQueue,
@@ -59,6 +61,7 @@ impl<E: Endpoints> Pipe<E> {
             tx_tog: false,
             rx_tog: false,
             rx_pending: None,
+            rx_taken: 0,
             new_session: false,
             queue: InQueue::new(),
             zlp_owed: false,
@@ -93,26 +96,27 @@ impl<E: Endpoints> Pipe<E> {
         true
     }
 
-    /// Hands the last OUT packet and the IN queue to `f`, then lets the
-    /// endpoint accept the next packet. Returns false, without calling `f`,
-    /// when no packet waits or when the queue lacks the room for the
-    /// worst-case answer, in which case the endpoint stays parked.
-    pub fn receive(&mut self, f: impl FnOnce(&[u8], &mut InQueue)) -> bool {
-        if self.queue.free() < HEADROOM {
-            return false;
-        }
+    /// Hands the rest of the last OUT packet and the IN queue to `f`, which
+    /// returns how many of the bytes it took. Once every byte is taken the
+    /// endpoint accepts the next packet; until then it stays parked and the
+    /// rest is offered again. Returns true when `f` took bytes or the packet
+    /// was released, false when no packet waits or `f` took nothing.
+    pub fn receive(&mut self, f: impl FnOnce(&[u8], &mut InQueue) -> usize) -> bool {
         let Some(n) = self.rx_pending else {
             return false;
         };
-        f(&self.ep.out_buf()[..n], &mut self.queue);
+        let taken = f(&self.ep.out_buf()[self.rx_taken..n], &mut self.queue);
+        self.rx_taken += taken;
+        if self.rx_taken < n {
+            return taken > 0;
+        }
         self.rx_consume();
         true
     }
 
-    /// Returns the IN queue while it has the room for the worst-case output
-    /// of one engine pump.
-    pub fn sink(&mut self) -> Option<&mut InQueue> {
-        (self.queue.free() >= HEADROOM).then_some(&mut self.queue)
+    /// Returns the IN queue as the sink for engine records.
+    pub fn sink(&mut self) -> &mut InQueue {
+        &mut self.queue
     }
 
     /// Returns true when the IN endpoint is free and a packet is due:
@@ -162,6 +166,7 @@ impl<E: Endpoints> Pipe<E> {
     }
 
     fn rx_consume(&mut self) {
+        self.rx_taken = 0;
         if self.rx_pending.take().is_some() {
             self.ep.out_accept();
         }
@@ -185,6 +190,7 @@ impl<E: Endpoints> Pipe<E> {
         self.configured = false;
         self.tx_busy = false;
         self.rx_pending = None;
+        self.rx_taken = 0;
         self.new_session = true;
     }
 
@@ -351,6 +357,7 @@ impl<E: Endpoints> Pipe<E> {
         self.tx_tog = false;
         self.tx_busy = false;
         self.rx_pending = None;
+        self.rx_taken = 0;
         self.new_session = true;
         self.configured = true;
     }
@@ -361,9 +368,7 @@ impl<E: Endpoints> Pipe<E> {
     fn open_session(&mut self) {
         self.ep.in_nak();
         self.tx_busy = false;
-        if self.rx_pending.take().is_some() {
-            self.ep.out_accept();
-        }
+        self.rx_consume();
         self.new_session = true;
     }
 }
