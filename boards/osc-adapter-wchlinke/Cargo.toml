@@ -17,6 +17,9 @@ osc-host-ch32 = { path = "../../ch32", features = ["rt"] }
 qingke        = { version = "0.8.2", features = ["v4f", "critical-section-impl"] }
 qingke-rt     = { version = "0.8.2", features = ["v4f"] }
 panic-halt    = "1"
+# The program picks the shape of its mem routines: tinymem's unrolled
+# memcpy and memset, as on the servo.
+tinymem       = { git = "https://github.com/OpenServoCore/tinymem", features = ["unrolled"] }
 
 [profile.dev]
 opt-level     = 3

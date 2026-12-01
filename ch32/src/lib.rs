@@ -13,6 +13,9 @@
 #![feature(sync_unsafe_cell)]
 #![cfg_attr(target_arch = "riscv32", feature(abi_riscv_interrupt))]
 
+#[cfg(feature = "tinymem")]
+use tinymem as _;
+
 pub mod hal;
 pub(crate) mod providers;
 pub mod runtime;

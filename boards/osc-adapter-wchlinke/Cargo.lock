@@ -115,6 +115,7 @@ dependencies = [
  "panic-halt",
  "qingke",
  "qingke-rt",
+ "tinymem",
 ]
 
 [[package]]
@@ -136,6 +137,7 @@ dependencies = [
  "osc-protocol",
  "osc-servo-abi",
  "portable-atomic",
+ "tinymem",
  "tinyslice",
 ]
 
@@ -322,6 +324,11 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
+
+[[package]]
+name = "tinymem"
+version = "0.1.0"
+source = "git+https://github.com/OpenServoCore/tinymem#2c7f73ecde42e384634eb11a81c65e97aff36b0d"
 
 [[package]]
 name = "tinyslice"
