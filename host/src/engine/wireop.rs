@@ -6,7 +6,7 @@
 //! and the one-owner rule - a wire op and a command reject each other as
 //! Busy through the same State machine.
 
-use crate::traits::{Deadline, FrameStore, Providers, TxWire, UsartBaud, tick_reached};
+use crate::traits::{AfterSend, Deadline, FrameStore, Providers, TxWire, UsartBaud, tick_reached};
 
 use super::shape::InvalidReason;
 use super::{HostBus, MIN_BPS, Span, State, SubmitError};
@@ -119,9 +119,13 @@ impl<P: Providers> HostBus<P> {
 
     fn wire_single(&mut self) {
         let b = self.wire.bytes;
+        let after = match self.wire.train {
+            Some(_) => AfterSend::Keep,
+            None => AfterSend::Release,
+        };
         self.tx.claim();
         self.tx.send_break();
-        self.tx.send(self.store.bytes(b.at..b.end()));
+        self.tx.send(self.store.bytes(b.at..b.end()), after);
         self.wire.phase = Phase::Tx;
         self.state = State::Wire;
     }
@@ -263,8 +267,13 @@ impl<P: Providers> HostBus<P> {
         let at = self.wire.cursor;
         let flen = self.store.bytes(at..at + 1)[0] as usize;
         self.wire.cursor = at + 1 + flen;
+        let after = if self.wire.cursor < self.wire.bytes.end() {
+            AfterSend::Keep
+        } else {
+            AfterSend::Release
+        };
         self.tx.send_break();
-        self.tx.send(self.store.bytes(at + 1..at + 1 + flen));
+        self.tx.send(self.store.bytes(at + 1..at + 1 + flen), after);
     }
 
     fn wire_finish(&mut self) {

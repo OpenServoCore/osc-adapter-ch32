@@ -56,6 +56,15 @@ pub trait Deadline {
     fn cancel(&mut self);
 }
 
+/// What the wire does when the span of a [`TxWire::send`] has left.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum AfterSend {
+    /// The receiver comes back on when the last stop bit is out.
+    Release,
+    /// The wire stays claimed, because a break or another span follows.
+    Keep,
+}
+
 /// TX side of the wire: drive discipline + law break + byte streaming.
 /// Send completion surfaces as the chip calling the engine's
 /// `on_tx_complete`. The provider owns break/M-bit sequencing internally -
@@ -71,7 +80,15 @@ pub trait TxWire {
     /// Stream one span (DMA arm or PIO - provider's choice). The span's
     /// bytes stay unchanged until the wire is released or the next span is
     /// sent, so a DMA arm may read them in place.
-    fn send(&mut self, span: &[u8]);
+    ///
+    /// With [`AfterSend::Release`] the provider turns its receiver back on
+    /// as soon as the last stop bit is out, from the earliest context it
+    /// has (on a chip, the vector of the transmit-complete flag), whatever
+    /// the main loop masks at that moment. A servo may reply 12 us after
+    /// the frame ends (protocol sec 6), and `on_tx_complete` can run later
+    /// than that. The engine still calls [`release`](Self::release) from
+    /// `on_tx_complete`, and that later call is harmless.
+    fn send(&mut self, span: &[u8], after: AfterSend);
     /// Drive the line dominant and hold it (rescue pulse, protocol sec 8.1);
     /// ends at [`release`](Self::release). The engine times the pulse.
     fn hold_low(&mut self);

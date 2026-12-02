@@ -32,9 +32,12 @@ struct RingState {
     written: Cell<u32>,
     marks: UnsafeCell<[u32; MARKS_LEN]>,
     marked: Cell<u32>,
+    /// The receiver is on. A [`FakeWire`] built over the ring switches it.
+    receiving: Cell<bool>,
 }
 
-/// Counted RX ring the test feeds like the wire would.
+/// Counted RX ring the test feeds like the wire would. Bytes and breaks
+/// that arrive while the wire's receiver is off are lost.
 #[derive(Clone)]
 pub struct FakeRing(Rc<RingState>);
 
@@ -45,12 +48,16 @@ impl FakeRing {
             written: Cell::new(0),
             marks: UnsafeCell::new([0; MARKS_LEN]),
             marked: Cell::new(0),
+            receiving: Cell::new(true),
         }))
     }
 
     /// A break plus the bytes behind it: `bytes[0]` is the break's ring
     /// byte and gets the detector's mark.
     pub fn frame(&self, bytes: &[u8]) {
+        if !self.0.receiving.get() {
+            return;
+        }
         let at = self.0.written.get();
         self.feed(bytes);
         // SAFETY: as `feed`.
@@ -62,6 +69,9 @@ impl FakeRing {
 
     /// Ring bytes no break heads, in at the cursor - one wire arrival.
     pub fn feed(&self, bytes: &[u8]) {
+        if !self.0.receiving.get() {
+            return;
+        }
         // SAFETY: test-only, single-threaded; never called while a
         // `bytes()` slice is live.
         let buf = unsafe { &mut *self.0.buf.get() };
@@ -254,19 +264,35 @@ impl traits::FrameStore for FakeStore {
 
 /// The TX wire: a log of the calls, and the span it reads checked unchanged
 /// from its send until the wire is done with it (the next span, a break,
-/// a release, or a test's [`complete`](Self::complete)).
+/// a release, or a test's [`complete`](Self::complete)). It switches the
+/// receiver of its ring as a chip does: off at a claim, on at a release
+/// and at the completion of a send that asked for it.
 #[derive(Clone)]
 pub struct FakeWire {
     log: Rc<RefCell<Vec<WireOp>>>,
     store: FakeStore,
+    ring: FakeRing,
+    /// What the span in flight asked for at its end.
+    after: Rc<Cell<Option<traits::AfterSend>>>,
 }
 
 impl FakeWire {
-    pub fn new(store: &FakeStore) -> Self {
+    pub fn new(store: &FakeStore, ring: &FakeRing) -> Self {
         Self {
             log: Rc::default(),
             store: store.clone(),
+            ring: ring.clone(),
+            after: Rc::default(),
         }
+    }
+
+    /// The receiver is on.
+    pub fn receiving(&self) -> bool {
+        self.ring.0.receiving.get()
+    }
+
+    fn set_receiving(&self, on: bool) {
+        self.ring.0.receiving.set(on);
     }
 
     pub fn log(&self) -> Vec<WireOp> {
@@ -278,22 +304,27 @@ impl FakeWire {
     }
 
     /// The last byte of the span in flight left: TC, before the engine
-    /// hears of it.
+    /// hears of it. The receiver comes on here if the send asked for it.
     pub fn complete(&self) {
         self.store.check_in_flight();
+        if self.after.take() == Some(traits::AfterSend::Release) {
+            self.set_receiving(true);
+        }
     }
 }
 
 impl traits::TxWire for FakeWire {
     fn claim(&mut self) {
+        self.set_receiving(false);
         self.log.borrow_mut().push(WireOp::Claim);
     }
     fn send_break(&mut self) {
         self.store.check_in_flight();
         self.log.borrow_mut().push(WireOp::Break);
     }
-    fn send(&mut self, span: &[u8]) {
+    fn send(&mut self, span: &[u8], after: traits::AfterSend) {
         self.store.check_in_flight();
+        self.after.set(Some(after));
         let at = (span.as_ptr() as usize).wrapping_sub(self.store.base() as usize);
         assert!(
             at + span.len() <= REQUEST_BUFFER_LEN,
@@ -308,6 +339,8 @@ impl traits::TxWire for FakeWire {
     }
     fn release(&mut self) {
         self.store.check_in_flight();
+        self.after.set(None);
+        self.set_receiving(true);
         self.log.borrow_mut().push(WireOp::Release);
     }
 }
@@ -1156,7 +1189,7 @@ pub mod link {
         let store = store.clone();
         let ring = FakeRing::new();
         let clock = FakeDeadline::new();
-        let wire = FakeWire::new(&store);
+        let wire = FakeWire::new(&store, &ring);
         let baud = FakeBaud::default();
         let bus = HostBus::new(
             ring.clone(),

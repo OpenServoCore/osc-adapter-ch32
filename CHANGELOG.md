@@ -15,5 +15,6 @@ The first release.
 - `osc-host`: the activity LED, which lights for a short stretch on each USB packet in either direction.
 - `osc-host`: the `bench` feature, with the instrument requests (raw wire operations and edge capture).
 - `osc-host-ch32`: the CH32V305 HAL and providers, the USBHS endpoints among them, the crash record and the watchdog, and the hand-off to WCH's IAP loader. When a bulk IN or OUT completion is flagged beside a SETUP, the endpoints provider serves the completion first, in the session the SETUP may close. The IN toggle moves and the OUT packet is taken in that session, and a new session then drops the old session's request unanswered. An endpoint 0 completion flagged beside a SETUP is retired unserved, because the SETUP aborts its control transfer.
+- `osc-host`, `osc-host-ch32`: the receiver comes back on in the USART3 vector at transmit-complete, so a reply that starts while the main loop serves other requests is received in full. `TxWire::send` takes an `AfterSend` that asks for this, and a CAL train keeps the receiver off between its breaks.
 - `osc-adapter-wchlinke`: the image for the WCH-LinkE, linked under WCH's IAP loader.
 - The link specification and the driver pattern, in the `docs` folder.
