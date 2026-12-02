@@ -2068,3 +2068,42 @@ fn a_host_that_writes_without_reading_parks_the_endpoint_until_it_reads() {
         assert!(s.to_base > 0 && s.over_partial > 0, "mps {mps}: {s:?}");
     }
 }
+
+/// Every descriptor the device sends, at both speeds, for the identity of
+/// the WCH-LinkE image and a fixed UID, as `testdata/descriptors.txt` holds
+/// them.
+#[test]
+fn the_descriptors_keep_their_bytes() {
+    let mut dump = std::string::String::new();
+    for (hs, speed) in [(true, "high"), (false, "full")] {
+        let ep = FakeEndpoints::new(hs);
+        let identity = Identity {
+            product: "osc-adapter-wchlinke",
+            uid: UID,
+        };
+        let mut p = Pipe::new(ep.clone(), &identity);
+        step(&mut p, &ep, UsbEvent::BusReset);
+        let mut reads = vec![
+            ("device", get_descriptor(1, 0, 0xFFFF)),
+            ("configuration", get_descriptor(2, 0, 0xFFFF)),
+        ];
+        for (name, i) in [
+            ("string 0", 0),
+            ("string 1", 1),
+            ("string 2", 2),
+            ("string 3", 3),
+            ("string 4", 4),
+        ] {
+            reads.push((name, get_descriptor(3, i, 0xFFFF)));
+        }
+        reads.push(("qualifier", get_descriptor(6, 0, 0xFFFF)));
+        reads.push(("bos", get_descriptor(15, 0, 0xFFFF)));
+        reads.push(("ms-os-2.0", setup(0xC0, 0x20, 0, 7, 0xFFFF)));
+        for (name, read) in reads {
+            let bytes = control_read(&mut p, &ep, read);
+            let hex: std::string::String = bytes.iter().map(|b| std::format!("{b:02x}")).collect();
+            dump.push_str(&std::format!("{speed} {name}: {hex}\n"));
+        }
+    }
+    assert_eq!(dump, include_str!("testdata/descriptors.txt"));
+}
