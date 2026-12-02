@@ -13,15 +13,46 @@ use crate::testutil::{
     FakeBaud, FakeDeadline, FakeRing, FakeStore, FakeWire, TestProviders, WireOp, sealed_status,
 };
 
-struct Rig {
-    bus: HostBus<TestProviders>,
+/// Each named scenario, generic over the fake clock's ticks per us, runs at
+/// 1 and at the chip's 18.
+macro_rules! at_both_rates {
+    ($($name:ident),* $(,)?) => {$(
+        mod $name {
+            #[test]
+            fn at_1_tick_per_us() {
+                super::$name::<1>();
+            }
+
+            #[test]
+            fn at_18_ticks_per_us() {
+                super::$name::<18>();
+            }
+        }
+    )*};
+}
+
+/// The value worked out by hand for the fake clock's rate.
+fn by_rate<const T: u32>(at_1: u32, at_18: u32) -> u32 {
+    match T {
+        1 => at_1,
+        18 => at_18,
+        _ => panic!("no value worked out at {T} ticks per us"),
+    }
+}
+
+struct Rig<const T: u32 = 1> {
+    bus: HostBus<TestProviders<T>>,
     ring: FakeRing,
-    clock: FakeDeadline,
+    clock: FakeDeadline<T>,
     wire: FakeWire,
     baud: FakeBaud,
 }
 
 fn rig() -> Rig {
+    rig_at()
+}
+
+fn rig_at<const T: u32>() -> Rig<T> {
     let ring = FakeRing::new();
     let clock = FakeDeadline::new();
     let store = FakeStore::new();
@@ -49,21 +80,21 @@ fn ping(id: u8) -> (Id, Inst) {
 }
 
 /// Submit + drive the TX to completion (claim/break/send observed).
-fn exchange(r: &mut Rig, id: Id, inst: Inst, payload: &[u8]) {
+fn exchange<const T: u32>(r: &mut Rig<T>, id: Id, inst: Inst, payload: &[u8]) {
     r.bus
         .submit_cmd(Command::Exchange { id, inst, payload })
         .expect("valid exchange");
     r.bus.on_tx_complete();
 }
 
-fn expect_done(r: &mut Rig) -> Terminal {
+fn expect_done<const T: u32>(r: &mut Rig<T>) -> Terminal {
     match r.bus.poll() {
         Some(Event::Done(t)) => t,
         other => panic!("expected Done, got {other:?}"),
     }
 }
 
-fn expect_status(r: &mut Rig) -> (u8, Id) {
+fn expect_status<const T: u32>(r: &mut Rig<T>) -> (u8, Id) {
     match r.bus.poll() {
         Some(Event::Status { slot, id, .. }) => (slot, id),
         other => panic!("expected Status, got {other:?}"),
@@ -182,21 +213,21 @@ fn noreply_write_completes_at_wire_end() {
     assert_eq!(*r.wire.log().last().unwrap(), WireOp::Release);
 }
 
-#[test]
-fn timeout_when_the_bus_stays_silent() {
-    let mut r = rig();
+fn timeout_when_the_bus_stays_silent<const T: u32>() {
+    let mut r = rig_at::<T>();
     let (id, inst) = ping(5);
     exchange(&mut r, id, inst, &[]);
     assert!(r.bus.poll().is_none());
 
     // Window: RESPONSE_DEADLINE(1000) + (10 + 16 margin) bytes x 10 us = 1260.
-    r.clock.advance(1259);
+    r.clock.advance(1260 * T - 1);
     assert!(r.bus.poll().is_none());
-    r.clock.advance(2);
+    r.clock.advance(1);
     let t = expect_done(&mut r);
     assert_eq!(t.outcome, Outcome::Timeout { slot: 0 });
     assert_eq!(t.evidence.statuses, 0);
 }
+at_both_rates!(timeout_when_the_bus_stays_silent);
 
 #[test]
 fn gread_chain_streams_slots_in_order() {
@@ -222,9 +253,8 @@ fn gread_chain_streams_slots_in_order() {
     assert_eq!(t.evidence.statuses, 3);
 }
 
-#[test]
-fn chain_timeout_names_the_missing_slot() {
-    let mut r = rig();
+fn chain_timeout_names_the_missing_slot<const T: u32>() {
+    let mut r = rig_at::<T>();
     let mut p = [0u8; 16];
     let ids = [Id::new(1), Id::new(2), Id::new(3)];
     let n = build::gread_uniform(&mut p, 0x0084, 4, &ids).unwrap();
@@ -240,15 +270,15 @@ fn chain_timeout_names_the_missing_slot() {
     r.ring.frame(&sealed_status(2, ResultCode::Ok, &[0; 4]));
     let _ = expect_status(&mut r);
 
-    r.clock.advance(10_000);
+    r.clock.advance_us(10_000);
     let t = expect_done(&mut r);
     assert_eq!(t.outcome, Outcome::Timeout { slot: 2 });
     assert_eq!(t.evidence.statuses, 2);
 }
+at_both_rates!(chain_timeout_names_the_missing_slot);
 
-#[test]
-fn broadcast_enum_collects_until_quiet() {
-    let mut r = rig();
+fn broadcast_enum_collects_until_quiet<const T: u32>() {
+    let mut r = rig_at::<T>();
     let mut p = [0u8; 24];
     let prefix = [0u8; UID_LEN];
     let n = build::mgmt_enum(&mut p, 0, &prefix).unwrap();
@@ -269,15 +299,15 @@ fn broadcast_enum_collects_until_quiet() {
     assert_eq!(slot, 1);
 
     // Quiet horizon reached: collect completes rather than timing out.
-    r.clock.advance(10_000);
+    r.clock.advance_us(10_000);
     let t = expect_done(&mut r);
     assert_eq!(t.outcome, Outcome::Complete);
     assert_eq!(t.evidence.statuses, 2);
 }
+at_both_rates!(broadcast_enum_collects_until_quiet);
 
-#[test]
-fn garble_is_evidence_and_paces_the_next_exchange() {
-    let mut r = rig();
+fn garble_is_evidence_and_paces_the_next_exchange<const T: u32>() {
+    let mut r = rig_at::<T>();
     let (id, inst) = ping(5);
     exchange(&mut r, id, inst, &[]);
 
@@ -303,14 +333,14 @@ fn garble_is_evidence_and_paces_the_next_exchange() {
         .unwrap();
     assert!(r.bus.poll().is_none());
     assert!(r.wire.log().is_empty(), "paced: nothing on the wire yet");
-    r.clock.advance(641);
+    r.clock.advance_us(641);
     assert!(r.bus.poll().is_none());
     assert_eq!(r.wire.log()[0], WireOp::Claim, "pacing gap elapsed -> TX");
 }
+at_both_rates!(garble_is_evidence_and_paces_the_next_exchange);
 
-#[test]
-fn pacing_waits_for_ring_silence_and_drops_what_it_heard() {
-    let mut r = rig();
+fn pacing_waits_for_ring_silence_and_drops_what_it_heard<const T: u32>() {
+    let mut r = rig_at::<T>();
     let (id, inst) = ping(5);
     exchange(&mut r, id, inst, &[]);
     r.ring.feed(&[0xAA]);
@@ -327,13 +357,13 @@ fn pacing_waits_for_ring_silence_and_drops_what_it_heard() {
         })
         .unwrap();
     // A late reply lands mid-quiet: the quiet restarts from it.
-    r.clock.advance(500);
+    r.clock.advance_us(500);
     r.ring.frame(&sealed_status(5, ResultCode::Ok, &[9]));
     assert!(r.bus.poll().is_none());
-    r.clock.advance(400);
+    r.clock.advance_us(400);
     assert!(r.bus.poll().is_none());
     assert!(r.wire.log().is_empty(), "900 us in, 400 us of silence");
-    r.clock.advance(241);
+    r.clock.advance_us(241);
     assert!(r.bus.poll().is_none());
     assert_eq!(r.wire.log()[0], WireOp::Claim, "640 us of silence -> TX");
 
@@ -346,10 +376,10 @@ fn pacing_waits_for_ring_silence_and_drops_what_it_heard() {
     }
     assert_eq!(expect_done(&mut r).evidence.statuses, 1);
 }
+at_both_rates!(pacing_waits_for_ring_silence_and_drops_what_it_heard);
 
-#[test]
-fn cancel_mid_await_keeps_the_old_reply_window_quiet() {
-    let mut r = rig();
+fn cancel_mid_await_keeps_the_old_reply_window_quiet<const T: u32>() {
+    let mut r = rig_at::<T>();
     let (id, inst) = ping(5);
     exchange(&mut r, id, inst, &[]);
     let window = r.bus.window_for(&Shape::derive(id, inst, &[]).unwrap());
@@ -383,14 +413,14 @@ fn cancel_mid_await_keeps_the_old_reply_window_quiet() {
     assert!(r.bus.poll().is_none());
     assert_eq!(r.wire.log()[0], WireOp::Claim);
 }
+at_both_rates!(cancel_mid_await_keeps_the_old_reply_window_quiet);
 
-#[test]
-fn cancel_mid_stream_holds_the_bus_to_the_burst_window() {
-    let mut r = rig();
+fn cancel_mid_stream_holds_the_bus_to_the_burst_window<const T: u32>() {
+    let mut r = rig_at::<T>();
     arm_stream(&mut r, Id::new(5), 50_000);
     r.ring.frame(&sealed_status(5, ResultCode::Ok, &[]));
     let _ = expect_status(&mut r);
-    r.clock.advance(1_000);
+    r.clock.advance_us(1_000);
     r.bus.cancel();
 
     r.wire.clear();
@@ -404,19 +434,20 @@ fn cancel_mid_stream_holds_the_bus_to_the_burst_window() {
         .unwrap();
     // Burst frames ms apart: silence between them never opens the bus.
     for _ in 0..4 {
-        r.clock.advance(10_000);
+        r.clock.advance_us(10_000);
         r.ring
             .frame(&sealed_status(5, ResultCode::Stream, &[0, 0, 1, 0, 8, 8]));
         assert!(r.bus.poll().is_none());
         assert!(r.wire.log().is_empty(), "inside the burst window");
     }
-    r.clock.advance(8_999);
+    r.clock.advance(9_000 * T - 1);
     assert!(r.bus.poll().is_none());
-    assert!(r.wire.log().is_empty(), "the burst window has 1 us left");
+    assert!(r.wire.log().is_empty(), "the burst window has 1 tick left");
     r.clock.advance(1);
     assert!(r.bus.poll().is_none());
     assert_eq!(r.wire.log()[0], WireOp::Claim, "the burst window ended");
 }
+at_both_rates!(cancel_mid_stream_holds_the_bus_to_the_burst_window);
 
 #[test]
 fn cancel_mid_transmit_releases_the_wire() {
@@ -452,9 +483,8 @@ fn cancel_when_idle_costs_no_quiet() {
     assert_eq!(r.wire.log()[0], WireOp::Claim);
 }
 
-#[test]
-fn trailing_energy_is_flagged() {
-    let mut r = rig();
+fn trailing_energy_is_flagged<const T: u32>() {
+    let mut r = rig_at::<T>();
     let mut p = [0u8; 24];
     let prefix = [0u8; UID_LEN];
     let n = build::mgmt_enum(&mut p, 0, &prefix).unwrap();
@@ -472,19 +502,19 @@ fn trailing_energy_is_flagged() {
     r.ring.feed(&[0x48, 0x12]);
     assert!(r.bus.poll().is_none());
 
-    r.clock.advance(10_000);
+    r.clock.advance_us(10_000);
     let t = expect_done(&mut r);
     assert_eq!(t.outcome, Outcome::Complete);
     assert!(t.evidence.garble_after_last_frame);
 }
+at_both_rates!(trailing_energy_is_flagged);
 
-#[test]
-fn parked_collision_residue_is_still_evidence() {
+fn parked_collision_residue_is_still_evidence<const T: u32>() {
     // Superimposed ENUM replies can wire-AND into a plausible frame PREFIX
     // that parks the resolver (real-fleet finding): the quiet horizon then
     // completes the collect having killed nothing - indistinguishable from
     // an empty subtree unless unresolved ring bytes count as garble.
-    let mut r = rig();
+    let mut r = rig_at::<T>();
     let mut p = [0u8; 24];
     let prefix = [0u8; UID_LEN];
     let n = build::mgmt_enum(&mut p, 0, &prefix).unwrap();
@@ -499,13 +529,14 @@ fn parked_collision_residue_is_still_evidence() {
     r.ring.frame(&[0x00, 0x05, 30, 0x80]);
     assert!(r.bus.poll().is_none());
 
-    r.clock.advance(10_000);
+    r.clock.advance_us(10_000);
     let t = expect_done(&mut r);
     assert_eq!(t.outcome, Outcome::Complete);
     assert_eq!(t.evidence.statuses, 0);
     assert_eq!(t.evidence.garble, 4, "parked bytes are collision evidence");
     assert!(t.evidence.garble_after_last_frame);
 }
+at_both_rates!(parked_collision_residue_is_still_evidence);
 
 #[test]
 fn junk_behind_the_completing_status_is_trailing_evidence() {
@@ -524,9 +555,8 @@ fn junk_behind_the_completing_status_is_trailing_evidence() {
     assert!(t.evidence.garble_after_last_frame);
 }
 
-#[test]
-fn cal_train_rides_a_drift_free_grid() {
-    let mut r = rig();
+fn cal_train_rides_a_drift_free_grid<const T: u32>() {
+    let mut r = rig_at::<T>();
     let mut p = [0u8; 8];
     let n = build::mgmt_cal(&mut p, 400, 3).unwrap();
     exchange(
@@ -543,7 +573,7 @@ fn cal_train_rides_a_drift_free_grid() {
         grid.push(r.clock.armed().expect("train slot armed"));
         r.bus.on_deadline();
     }
-    assert_eq!(grid, vec![400, 800, 1200, 1600]);
+    assert_eq!(grid, vec![400 * T, 800 * T, 1200 * T, 1600 * T]);
 
     let breaks = r
         .wire
@@ -556,10 +586,10 @@ fn cal_train_rides_a_drift_free_grid() {
     let t = expect_done(&mut r);
     assert_eq!(t.outcome, Outcome::Sent);
 }
+at_both_rates!(cal_train_rides_a_drift_free_grid);
 
-#[test]
-fn a_reply_that_arrives_before_on_tx_complete_completes_the_exchange() {
-    let mut r = rig();
+fn a_reply_that_arrives_before_on_tx_complete_completes_the_exchange<const T: u32>() {
+    let mut r = rig_at::<T>();
     let (id, inst) = ping(5);
     r.bus
         .submit_cmd(Command::Exchange {
@@ -575,7 +605,7 @@ fn a_reply_that_arrives_before_on_tx_complete_completes_the_exchange() {
     r.wire.complete();
     assert!(r.wire.receiving());
     r.ring.frame(&sealed_status(5, ResultCode::Ok, &[0x2A]));
-    r.clock.advance(300);
+    r.clock.advance_us(300);
     r.bus.on_tx_complete();
 
     assert_eq!(expect_status(&mut r), (0, Id::new(5)));
@@ -583,10 +613,10 @@ fn a_reply_that_arrives_before_on_tx_complete_completes_the_exchange() {
     assert_eq!(t.outcome, Outcome::Complete);
     assert_eq!(t.evidence.garble, 0);
 }
+at_both_rates!(a_reply_that_arrives_before_on_tx_complete_completes_the_exchange);
 
-#[test]
-fn a_reply_begun_before_on_tx_complete_keeps_the_whole_window() {
-    let mut r = rig();
+fn a_reply_begun_before_on_tx_complete_keeps_the_whole_window<const T: u32>() {
+    let mut r = rig_at::<T>();
     let (id, inst) = ping(5);
     r.bus
         .submit_cmd(Command::Exchange {
@@ -598,22 +628,22 @@ fn a_reply_begun_before_on_tx_complete_keeps_the_whole_window() {
     let reply = sealed_status(5, ResultCode::Ok, &[0x2A]);
     r.wire.complete();
     r.ring.frame(&reply[..3]);
-    r.clock.advance(300);
+    r.clock.advance_us(300);
     r.bus.on_tx_complete();
     assert!(r.bus.poll().is_none());
 
     // Window: RESPONSE_DEADLINE(1000) + (10 + 16 margin) bytes x 10 us =
     // 1260, counted from `on_tx_complete`, not from the bytes before it.
-    r.clock.advance(1259);
+    r.clock.advance(1260 * T - 1);
     assert!(r.bus.poll().is_none(), "the window still runs");
     r.ring.feed(&reply[3..]);
     assert_eq!(expect_status(&mut r), (0, Id::new(5)));
     assert_eq!(expect_done(&mut r).outcome, Outcome::Complete);
 }
+at_both_rates!(a_reply_begun_before_on_tx_complete_keeps_the_whole_window);
 
-#[test]
-fn a_cal_train_leaves_the_receiver_off_between_its_breaks() {
-    let mut r = rig();
+fn a_cal_train_leaves_the_receiver_off_between_its_breaks<const T: u32>() {
+    let mut r = rig_at::<T>();
     let mut p = [0u8; 8];
     let n = build::mgmt_cal(&mut p, 400, 3).unwrap();
     r.bus
@@ -627,24 +657,24 @@ fn a_cal_train_leaves_the_receiver_off_between_its_breaks() {
     assert!(!r.wire.receiving(), "the announce's TC keeps the wire");
     r.bus.on_tx_complete();
     for _ in 0..3 {
-        r.clock.advance(400);
+        r.clock.advance_us(400);
         r.bus.on_deadline();
         assert!(!r.wire.receiving(), "off between the breaks");
     }
-    r.clock.advance(400);
+    r.clock.advance_us(400);
     r.bus.on_deadline();
     assert!(r.wire.receiving(), "on after the last break");
     assert_eq!(expect_done(&mut r).outcome, Outcome::Sent);
 }
+at_both_rates!(a_cal_train_leaves_the_receiver_off_between_its_breaks);
 
-#[test]
-fn rescue_pulses_then_drops_to_the_rescue_rate() {
-    let mut r = rig();
+fn rescue_pulses_then_drops_to_the_rescue_rate<const T: u32>() {
+    let mut r = rig_at::<T>();
     r.bus.submit_cmd(Command::Rescue).unwrap();
     assert_eq!(r.wire.log(), vec![WireOp::Claim, WireOp::HoldLow]);
     assert!(r.bus.poll().is_none(), "pulse still held");
 
-    r.clock.advance(1_001);
+    r.clock.advance_us(1_001);
     let t = expect_done(&mut r);
     assert_eq!(t.outcome, Outcome::Sent);
     assert_eq!(*r.wire.log().last().unwrap(), WireOp::Release);
@@ -662,6 +692,7 @@ fn rescue_pulses_then_drops_to_the_rescue_rate() {
         .unwrap();
     assert!(r.wire.log().is_empty(), "paced after rescue");
 }
+at_both_rates!(rescue_pulses_then_drops_to_the_rescue_rate);
 
 #[test]
 fn host_baud_applies_and_completes() {
@@ -676,25 +707,21 @@ fn host_baud_applies_and_completes() {
     assert_eq!(t.outcome, Outcome::Complete);
 }
 
-/// Ticks per 10-bit character at `bps` on the fake clock.
-fn byte_ticks_at(bps: u32) -> u32 {
-    (FakeDeadline::TICKS_PER_US * 10_000_000).div_ceil(bps)
-}
-
-fn host_baud(r: &mut Rig, bps: u32) {
+fn host_baud<const T: u32>(r: &mut Rig<T>, bps: u32) {
     r.bus.submit_cmd(Command::HostBaud { bps }).unwrap();
     assert_eq!(expect_done(r).outcome, Outcome::Complete);
 }
 
-#[test]
-fn host_baud_to_a_non_osc_rate_applies_raw_and_paces_at_it() {
-    let mut r = rig();
+fn host_baud_to_a_non_osc_rate_applies_raw_and_paces_at_it<const T: u32>() {
+    let mut r = rig_at::<T>();
     host_baud(&mut r, 115_200);
     assert_eq!(r.baud.applied_raw(), vec![115_200]);
     assert!(r.baud.applied().is_empty());
     assert_eq!(r.bus.bps(), 115_200);
 
-    let horizon = osc_protocol::wire::STARVE_HORIZON_BYTE_TIMES * byte_ticks_at(115_200);
+    // 64 byte-times of 87 ticks (86.8 us) at 1 tick per us, of 1563 ticks
+    // (1562.5 rounded up) at 18.
+    let horizon = by_rate::<T>(64 * 87, 64 * 1563);
     let (id, inst) = ping(5);
     r.bus
         .submit_cmd(Command::Exchange {
@@ -710,6 +737,7 @@ fn host_baud_to_a_non_osc_rate_applies_raw_and_paces_at_it() {
     assert!(r.bus.poll().is_none());
     assert_eq!(r.wire.log()[0], WireOp::Claim, "horizon elapsed -> TX");
 }
+at_both_rates!(host_baud_to_a_non_osc_rate_applies_raw_and_paces_at_it);
 
 #[test]
 fn host_baud_below_the_floor_is_refused() {
@@ -740,13 +768,14 @@ fn a_raw_rate_the_provider_refuses_is_invalid_and_keeps_the_rate() {
     assert_eq!(r.baud.applied(), vec![BaudRate::B3000000], "osc rates stay");
 }
 
-#[test]
-fn byte_ticks_round_up_off_the_osc_rates() {
-    let mut r = rig();
-    // 1e7 / 921600 = 10.85 ticks at 1 tick/us.
+fn byte_ticks_round_up_off_the_osc_rates<const T: u32>() {
+    let mut r = rig_at::<T>();
+    // 10 bits at 921600 take 10.85 us, which is 10.85 ticks at 1 tick per
+    // us and 195.31 at 18.
     host_baud(&mut r, 921_600);
-    assert_eq!(r.bus.byte_ticks(), 11);
+    assert_eq!(r.bus.byte_ticks(), by_rate::<T>(11, 196));
 }
+at_both_rates!(byte_ticks_round_up_off_the_osc_rates);
 
 #[test]
 fn cancel_returns_a_non_osc_rate_to_the_rescue_rate() {
@@ -757,26 +786,32 @@ fn cancel_returns_a_non_osc_rate_to_the_rescue_rate() {
     assert_eq!(r.bus.bps(), 500_000);
 }
 
-#[test]
-fn byte_time_follows_bps() {
-    let mut r = rig();
+fn byte_time_and_ping_window_by_hand<const T: u32>() {
+    let mut r = rig_at::<T>();
     let (id, inst) = ping(5);
     let plan = Shape::derive(id, inst, &[]).unwrap();
-    host_baud(&mut r, 500_000);
-    let at_500k = r.bus.window_for(&plan);
-    host_baud(&mut r, 115_200);
-    let at_115k = r.bus.window_for(&plan);
-
-    let bytes = plan.reply_footprint as u32 + WINDOW_MARGIN_BYTES;
+    // A PING window is RESPONSE_DEADLINE (1000 us) plus 10 reply and 16
+    // margin byte-times. At 3M a byte takes 3.33 us, which is 4 ticks at 1
+    // tick per us and 60 at 18.
+    host_baud(&mut r, BaudRate::B3000000.as_hz());
+    assert_eq!(r.bus.byte_ticks(), by_rate::<T>(4, 60));
     assert_eq!(
-        at_115k - at_500k,
-        bytes * (byte_ticks_at(115_200) - byte_ticks_at(500_000))
+        r.bus.window_for(&plan),
+        by_rate::<T>(1_000 + 26 * 4, 18_000 + 26 * 60)
+    );
+    // At 115200 a byte takes 86.81 us, which is 87 ticks at 1 tick per us
+    // and 1563 at 18.
+    host_baud(&mut r, 115_200);
+    assert_eq!(r.bus.byte_ticks(), by_rate::<T>(87, 1563));
+    assert_eq!(
+        r.bus.window_for(&plan),
+        by_rate::<T>(1_000 + 26 * 87, 18_000 + 26 * 1563)
     );
 }
+at_both_rates!(byte_time_and_ping_window_by_hand);
 
-#[test]
-fn response_deadline_setting_stretches_the_window() {
-    let mut r = rig();
+fn response_deadline_setting_stretches_the_window<const T: u32>() {
+    let mut r = rig_at::<T>();
     r.bus
         .submit_cmd(Command::SetResponseDeadline { us: 1_000 })
         .unwrap();
@@ -785,16 +820,17 @@ fn response_deadline_setting_stretches_the_window() {
     let (id, inst) = ping(5);
     exchange(&mut r, id, inst, &[]);
     // The old 310-tick window would have expired; the widened one holds.
-    r.clock.advance(700);
+    r.clock.advance_us(700);
     assert!(r.bus.poll().is_none());
     r.ring.frame(&sealed_status(5, ResultCode::Ok, &[1, 2, 3]));
     let _ = expect_status(&mut r);
     let t = expect_done(&mut r);
     assert_eq!(t.outcome, Outcome::Complete);
 }
+at_both_rates!(response_deadline_setting_stretches_the_window);
 
 /// Submit a stream-tagged tel_count WRITE and drive its TX out.
-fn arm_stream(r: &mut Rig, id: Id, window_us: u32) {
+fn arm_stream<const T: u32>(r: &mut Rig<T>, id: Id, window_us: u32) {
     let mut p = [0u8; 8];
     let n = build::write(&mut p, 0x0192, &[2, 0]).unwrap();
     r.bus
@@ -949,24 +985,24 @@ fn a_ring_lap_mid_stream_is_counted_not_silent() {
     assert_eq!(t.evidence.garble, 0);
 }
 
-#[test]
-fn stream_window_never_rearms_on_progress() {
-    let mut r = rig();
+fn stream_window_never_rearms_on_progress<const T: u32>() {
+    let mut r = rig_at::<T>();
     arm_stream(&mut r, Id::new(5), 1_000);
     r.ring.frame(&sealed_status(5, ResultCode::Ok, &[]));
     let _ = expect_status(&mut r);
 
     // Frames keep arriving but LAST never does: the one wide window
     // expires on schedule despite continuous wire progress.
-    r.clock.advance(600);
+    r.clock.advance_us(600);
     r.ring
         .frame(&sealed_status(5, ResultCode::Stream, &[0, 0, 1, 0, 8, 8]));
     let _ = expect_status(&mut r);
-    r.clock.advance(600);
+    r.clock.advance_us(600);
     let t = expect_done(&mut r);
     assert_eq!(t.outcome, Outcome::Timeout { slot: 2 });
     assert_eq!(t.evidence.statuses, 2);
 }
+at_both_rates!(stream_window_never_rearms_on_progress);
 
 #[test]
 fn stream_refuses_chain_and_collect_carriers() {
@@ -987,8 +1023,8 @@ fn stream_refuses_chain_and_collect_carriers() {
 }
 
 /// Submit a TbExchange with a fixed header around `data`.
-fn tb_submit(
-    r: &mut Rig,
+fn tb_submit<const T: u32>(
+    r: &mut Rig<T>,
     data: &[u8],
     expect: TbExpect,
     window_us: u32,
@@ -1004,7 +1040,7 @@ fn tb_submit(
 }
 
 /// Submit a TbExchange and drive its TX out.
-fn tb_exchange(r: &mut Rig, expect: TbExpect, window_us: u32) {
+fn tb_exchange<const T: u32>(r: &mut Rig<T>, expect: TbExpect, window_us: u32) {
     tb_submit(r, &[1, 2, 3], expect, window_us).expect("valid tb exchange");
     r.bus.on_tx_complete();
 }
@@ -1025,7 +1061,7 @@ fn tb_reply(cmd: u8, data: &[u8]) -> Vec<u8> {
 }
 
 /// `(slot, cmd, status, addr, flags, data)`.
-fn expect_tb_frame(r: &mut Rig) -> (u8, u8, u8, u32, u8, Vec<u8>) {
+fn expect_tb_frame<const T: u32>(r: &mut Rig<T>) -> (u8, u8, u8, u32, u8, Vec<u8>) {
     match r.bus.poll() {
         Some(Event::TbFrame {
             slot,
@@ -1098,51 +1134,50 @@ fn a_tinyboot_reply_that_arrives_before_on_tx_complete_completes_the_exchange() 
     assert_eq!(expect_done(&mut r).outcome, Outcome::Complete);
 }
 
-#[test]
-fn tb_expect_one_times_out_at_the_fixed_window() {
-    let mut r = rig();
+fn tb_expect_one_times_out_at_the_fixed_window<const T: u32>() {
+    let mut r = rig_at::<T>();
     tb_exchange(&mut r, TbExpect::One, 1_000);
 
     // Garble mid-window: evidence, never a re-arm.
-    r.clock.advance(600);
+    r.clock.advance_us(600);
     r.ring.feed(&[0x12, 0x34]);
     assert!(r.bus.poll().is_none());
-    r.clock.advance(399);
-    assert!(r.bus.poll().is_none(), "1 us of the window left");
+    r.clock.advance(400 * T - 1);
+    assert!(r.bus.poll().is_none(), "1 tick of the window left");
     r.clock.advance(1);
     let t = expect_done(&mut r);
     assert_eq!(t.outcome, Outcome::Timeout { slot: 0 });
     assert_eq!(t.evidence.statuses, 0);
     assert_eq!(t.evidence.garble, 2);
 }
+at_both_rates!(tb_expect_one_times_out_at_the_fixed_window);
 
-#[test]
-fn tb_collect_gathers_every_reply_until_the_window_ends() {
-    let mut r = rig();
+fn tb_collect_gathers_every_reply_until_the_window_ends<const T: u32>() {
+    let mut r = rig_at::<T>();
     tb_exchange(&mut r, TbExpect::Collect, 2_000);
 
-    r.clock.advance(300);
+    r.clock.advance_us(300);
     r.ring.feed(&tb_reply(4, &[0xA1; 12]));
     assert_eq!(expect_tb_frame(&mut r).0, 0);
     assert!(r.bus.poll().is_none(), "collect keeps the window running");
-    r.clock.advance(300);
+    r.clock.advance_us(300);
     r.ring.feed(&tb_reply(4, &[0xB2; 12]));
     let (slot, _, _, _, _, data) = expect_tb_frame(&mut r);
     assert_eq!((slot, data), (1, vec![0xB2; 12]));
     assert!(r.bus.poll().is_none());
 
-    r.clock.advance(1_399);
-    assert!(r.bus.poll().is_none(), "1 us of the window left");
+    r.clock.advance(1_400 * T - 1);
+    assert!(r.bus.poll().is_none(), "1 tick of the window left");
     r.clock.advance(1);
     let t = expect_done(&mut r);
     assert_eq!(t.outcome, Outcome::Complete);
     assert_eq!(t.evidence.statuses, 2);
     assert_eq!(t.evidence.garble, 0);
 }
+at_both_rates!(tb_collect_gathers_every_reply_until_the_window_ends);
 
-#[test]
-fn tb_collect_counts_a_collision_as_garble() {
-    let mut r = rig();
+fn tb_collect_counts_a_collision_as_garble<const T: u32>() {
+    let mut r = rig_at::<T>();
     tb_exchange(&mut r, TbExpect::Collect, 2_000);
 
     // Two 24-byte Select replies 3 byte-times apart, wire-ANDed.
@@ -1157,26 +1192,27 @@ fn tb_collect_counts_a_collision_as_garble() {
     r.ring.feed(&wire);
     assert!(r.bus.poll().is_none(), "no clean frame");
 
-    r.clock.advance(2_000);
+    r.clock.advance_us(2_000);
     let t = expect_done(&mut r);
     assert_eq!(t.outcome, Outcome::Complete);
     assert_eq!(t.evidence.statuses, 0);
     assert_eq!(usize::from(t.evidence.garble), wire.len());
 }
+at_both_rates!(tb_collect_counts_a_collision_as_garble);
 
-#[test]
-fn tb_partial_reply_at_the_window_end_folds_into_garble() {
-    let mut r = rig();
+fn tb_partial_reply_at_the_window_end_folds_into_garble<const T: u32>() {
+    let mut r = rig_at::<T>();
     tb_exchange(&mut r, TbExpect::One, 1_000);
     r.ring.feed(&tb_reply(4, &[1, 2, 3, 4])[..8]);
     assert!(r.bus.poll().is_none(), "a header still landing");
 
-    r.clock.advance(1_000);
+    r.clock.advance_us(1_000);
     let t = expect_done(&mut r);
     assert_eq!(t.outcome, Outcome::Timeout { slot: 0 });
     assert_eq!(t.evidence.garble, 8);
     assert!(t.evidence.garble_after_last_frame);
 }
+at_both_rates!(tb_partial_reply_at_the_window_end_folds_into_garble);
 
 #[test]
 fn tb_submit_rejects_bad_bodies() {
@@ -1221,11 +1257,10 @@ fn tb_submit_rejects_bad_bodies() {
     }
 }
 
-#[test]
-fn tb_cancel_mid_await_keeps_the_fixed_window_quiet() {
-    let mut r = rig();
+fn tb_cancel_mid_await_keeps_the_fixed_window_quiet<const T: u32>() {
+    let mut r = rig_at::<T>();
     tb_exchange(&mut r, TbExpect::One, 2_000);
-    r.clock.advance(500);
+    r.clock.advance_us(500);
     r.bus.cancel();
     assert!(!r.bus.busy());
 
@@ -1240,25 +1275,25 @@ fn tb_cancel_mid_await_keeps_the_fixed_window_quiet() {
         .unwrap();
     // The device may answer until the old window ends, though the horizon
     // alone is long past.
-    r.clock.advance(999);
+    r.clock.advance_us(999);
     assert!(r.bus.poll().is_none());
     assert!(r.wire.log().is_empty(), "the old window is still open");
     // Its late reply lands: nobody's, and it restarts only the starve
     // horizon (640 us at 1M), never the fixed window.
-    r.clock.advance(1);
+    r.clock.advance_us(1);
     r.ring.feed(&tb_reply(3, &[1]));
     assert!(r.bus.poll().is_none(), "the old reply is nobody's");
-    r.clock.advance(639);
+    r.clock.advance(640 * T - 1);
     assert!(r.bus.poll().is_none());
-    assert!(r.wire.log().is_empty(), "1 us of the horizon left");
+    assert!(r.wire.log().is_empty(), "1 tick of the horizon left");
     r.clock.advance(1);
     assert!(r.bus.poll().is_none());
     assert_eq!(r.wire.log()[0], WireOp::Claim);
 }
+at_both_rates!(tb_cancel_mid_await_keeps_the_fixed_window_quiet);
 
-#[test]
-fn tb_exchange_waits_out_pacing() {
-    let mut r = rig();
+fn tb_exchange_waits_out_pacing<const T: u32>() {
+    let mut r = rig_at::<T>();
     tb_exchange(&mut r, TbExpect::One, 5_000);
     r.ring.feed(&[0x01, 0x02]);
     r.ring.feed(&tb_reply(3, &[]));
@@ -1268,25 +1303,28 @@ fn tb_exchange_waits_out_pacing() {
     r.wire.clear();
     tb_submit(&mut r, &[1], TbExpect::One, 5_000).unwrap();
     assert!(r.bus.poll().is_none());
-    r.clock.advance(639);
+    r.clock.advance(640 * T - 1);
     assert!(r.bus.poll().is_none());
-    assert!(r.wire.log().is_empty(), "paced: 1 us of the horizon left");
+    assert!(r.wire.log().is_empty(), "paced: 1 tick of the horizon left");
     r.clock.advance(1);
     assert!(r.bus.poll().is_none());
     let log = r.wire.log();
     assert_eq!(log[0], WireOp::Claim, "horizon elapsed -> TX");
     assert!(matches!(log[1], WireOp::Send(_)), "no break");
 }
+at_both_rates!(tb_exchange_waits_out_pacing);
 
 /// The largest window whose ticks the deadline compare can still see.
-const MAX_WINDOW_US: u32 = u32::MAX / 2 / FakeDeadline::TICKS_PER_US;
+const fn max_window_us<const T: u32>() -> u32 {
+    u32::MAX / 2 / T
+}
 
-#[test]
-fn tb_window_past_the_tick_horizon_is_refused() {
-    let mut r = rig();
+fn tb_window_past_the_tick_horizon_is_refused<const T: u32>() {
+    let mut r = rig_at::<T>();
+    let max = max_window_us::<T>();
     for expect in [TbExpect::One, TbExpect::Collect] {
         assert_eq!(
-            tb_submit(&mut r, &[1], expect, MAX_WINDOW_US + 1),
+            tb_submit(&mut r, &[1], expect, max + 1),
             Err(SubmitError::Invalid(InvalidReason::BadPayload)),
             "{expect:?}"
         );
@@ -1297,19 +1335,20 @@ fn tb_window_past_the_tick_horizon_is_refused() {
     );
     assert!(r.wire.log().is_empty(), "refused before the wire");
 
-    tb_exchange(&mut r, TbExpect::One, MAX_WINDOW_US);
-    r.clock.advance(MAX_WINDOW_US - 1);
+    tb_exchange(&mut r, TbExpect::One, max);
+    r.clock.advance(max * T - 1);
     assert!(r.bus.poll().is_none(), "the window still runs");
     r.clock.advance(1);
     assert_eq!(expect_done(&mut r).outcome, Outcome::Timeout { slot: 0 });
 }
+at_both_rates!(tb_window_past_the_tick_horizon_is_refused);
 
-#[test]
-fn stream_window_past_the_tick_horizon_is_refused() {
-    let mut r = rig();
+fn stream_window_past_the_tick_horizon_is_refused<const T: u32>() {
+    let mut r = rig_at::<T>();
+    let max = max_window_us::<T>();
     let mut p = [0u8; 8];
     let n = build::write(&mut p, 0x0192, &[2, 0]).unwrap();
-    for window_us in [MAX_WINDOW_US + 1, u32::MAX] {
+    for window_us in [max + 1, u32::MAX] {
         assert_eq!(
             r.bus.submit_cmd(Command::ExchangeStream {
                 id: Id::new(5),
@@ -1323,12 +1362,13 @@ fn stream_window_past_the_tick_horizon_is_refused() {
     }
     assert!(r.wire.log().is_empty(), "refused before the wire");
 
-    arm_stream(&mut r, Id::new(5), MAX_WINDOW_US);
-    r.clock.advance(MAX_WINDOW_US - 1);
+    arm_stream(&mut r, Id::new(5), max);
+    r.clock.advance(max * T - 1);
     assert!(r.bus.poll().is_none(), "the window still runs");
     r.clock.advance(1);
     assert_eq!(expect_done(&mut r).outcome, Outcome::Timeout { slot: 0 });
 }
+at_both_rates!(stream_window_past_the_tick_horizon_is_refused);
 
 #[test]
 fn osc_and_tinyboot_exchanges_alternate_cleanly() {
@@ -1369,16 +1409,15 @@ fn osc_and_tinyboot_exchanges_alternate_cleanly() {
 mod wire {
     use super::*;
 
-    fn expect_wire_done(r: &mut Rig) -> u32 {
+    fn expect_wire_done<const T: u32>(r: &mut Rig<T>) -> u32 {
         match r.bus.poll() {
             Some(Event::WireDone { tick }) => tick,
             other => panic!("expected WireDone, got {other:?}"),
         }
     }
 
-    #[test]
-    fn wire_send_is_break_plus_raw_bytes_then_wire_done() {
-        let mut r = rig();
+    fn wire_send_is_break_plus_raw_bytes_then_wire_done<const T: u32>() {
+        let mut r = rig_at::<T>();
         // Deliberately not a legal frame - raw means raw.
         r.bus.wire_send_bytes(&[0xDE, 0xAD]).unwrap();
         let log = r.wire.log();
@@ -1387,12 +1426,17 @@ mod wire {
         assert_eq!(log[2], WireOp::Send(vec![0xDE, 0xAD]));
         assert!(r.bus.poll().is_none(), "in flight until TC");
 
-        r.clock.advance(70);
+        r.clock.advance_us(70);
         r.bus.on_tx_complete();
         assert_eq!(r.wire.log().last(), Some(&WireOp::Release));
-        assert_eq!(expect_wire_done(&mut r), 70, "tick = wire release moment");
+        assert_eq!(
+            expect_wire_done(&mut r),
+            70 * T,
+            "tick = wire release moment"
+        );
         assert!(r.bus.poll().is_none(), "consumed");
     }
+    at_both_rates!(wire_send_is_break_plus_raw_bytes_then_wire_done);
 
     #[test]
     fn wire_burst_chains_frames_on_tc() {
@@ -1414,20 +1458,20 @@ mod wire {
         let _ = expect_wire_done(&mut r);
     }
 
-    #[test]
-    fn wire_pulse_holds_low_until_its_deadline() {
-        let mut r = rig();
+    fn wire_pulse_holds_low_until_its_deadline<const T: u32>() {
+        let mut r = rig_at::<T>();
         r.bus.wire_pulse_low(300).unwrap();
         let log = r.wire.log();
         assert_eq!(log, vec![WireOp::Claim, WireOp::HoldLow]);
 
-        r.clock.advance(299);
+        r.clock.advance(300 * T - 1);
         assert!(r.bus.poll().is_none(), "still held");
         r.clock.advance(1);
         let tick = expect_wire_done(&mut r);
-        assert_eq!(tick, 300);
+        assert_eq!(tick, 300 * T);
         assert_eq!(r.wire.log().last(), Some(&WireOp::Release));
     }
+    at_both_rates!(wire_pulse_holds_low_until_its_deadline);
 
     #[test]
     fn wire_ops_and_commands_reject_each_other_as_busy() {
@@ -1491,9 +1535,8 @@ mod wire {
         assert!(r.wire.log().is_empty(), "nothing reached the wire");
     }
 
-    #[test]
-    fn wire_train_paces_breaks_on_the_grid_after_the_announce() {
-        let mut r = rig();
+    fn wire_train_paces_breaks_on_the_grid_after_the_announce<const T: u32>() {
+        let mut r = rig_at::<T>();
         // Announce says 392, the wire paces 400: the lying-train injector the
         // engine's own CAL path cannot express.
         let mut p = [0u8; 8];
@@ -1509,7 +1552,7 @@ mod wire {
             grid.push(r.clock.armed().expect("train slot armed"));
             r.bus.on_deadline();
         }
-        assert_eq!(grid, vec![400, 800, 1200, 1600]);
+        assert_eq!(grid, vec![400 * T, 800 * T, 1200 * T, 1600 * T]);
 
         let breaks = r
             .wire
@@ -1521,10 +1564,10 @@ mod wire {
         assert_eq!(*r.wire.log().last().unwrap(), WireOp::Release);
         let _ = expect_wire_done(&mut r);
     }
+    at_both_rates!(wire_train_paces_breaks_on_the_grid_after_the_announce);
 
-    #[test]
-    fn a_wire_train_leaves_the_receiver_off_between_its_breaks() {
-        let mut r = rig();
+    fn a_wire_train_leaves_the_receiver_off_between_its_breaks<const T: u32>() {
+        let mut r = rig_at::<T>();
         let mut p = [0u8; 8];
         let n = build::mgmt_cal(&mut p, 400, 3).unwrap();
         r.bus.wire_train_bytes(&p[..n], 400, 2).unwrap();
@@ -1537,6 +1580,7 @@ mod wire {
         assert!(r.wire.receiving(), "on after the last break");
         let _ = expect_wire_done(&mut r);
     }
+    at_both_rates!(a_wire_train_leaves_the_receiver_off_between_its_breaks);
 
     #[test]
     fn a_wire_burst_turns_the_receiver_on_at_its_last_frame_only() {
@@ -1604,16 +1648,16 @@ mod wire {
         assert_eq!(r.baud.applied().last(), Some(&BaudRate::B500000));
     }
 
-    #[test]
-    fn cancel_mid_pulse_ends_the_low_hold() {
-        let mut r = rig();
+    fn cancel_mid_pulse_ends_the_low_hold<const T: u32>() {
+        let mut r = rig_at::<T>();
         r.bus.wire_pulse_low(5_000).unwrap();
         r.bus.cancel();
         assert_eq!(r.wire.log().last(), Some(&WireOp::Release));
-        r.clock.advance(5_000);
+        r.clock.advance_us(5_000);
         assert!(r.bus.poll().is_none(), "no WireDone for a cancelled pulse");
         assert!(!r.bus.busy());
     }
+    at_both_rates!(cancel_mid_pulse_ends_the_low_hold);
 
     #[test]
     fn wire_baud_rejects_zero_and_busy() {

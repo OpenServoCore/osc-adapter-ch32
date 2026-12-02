@@ -112,11 +112,12 @@ struct ClockState {
     armed: Cell<Option<u32>>,
 }
 
-/// Settable clock + a record of the armed compare.
+/// Settable clock + a record of the armed compare, at `T` ticks per us
+/// (the chip's SysTick runs at 18).
 #[derive(Clone)]
-pub struct FakeDeadline(Rc<ClockState>);
+pub struct FakeDeadline<const T: u32 = 1>(Rc<ClockState>);
 
-impl FakeDeadline {
+impl<const T: u32> FakeDeadline<T> {
     pub fn new() -> Self {
         FakeDeadline(Rc::new(ClockState {
             now: Cell::new(0),
@@ -128,13 +129,17 @@ impl FakeDeadline {
         self.0.now.set(self.0.now.get().wrapping_add(ticks));
     }
 
+    pub fn advance_us(&self, us: u32) {
+        self.advance(us * T);
+    }
+
     pub fn armed(&self) -> Option<u32> {
         self.0.armed.get()
     }
 }
 
-impl traits::Deadline for FakeDeadline {
-    const TICKS_PER_US: u32 = 1;
+impl<const T: u32> traits::Deadline for FakeDeadline<T> {
+    const TICKS_PER_US: u32 = T;
 
     fn now(&self) -> u32 {
         self.0.now.get()
@@ -382,10 +387,11 @@ impl traits::UsartBaud for FakeBaud {
     }
 }
 
-pub struct TestProviders;
-impl traits::Providers for TestProviders {
+/// The fakes, the clock at `T` ticks per us.
+pub struct TestProviders<const T: u32 = 1>;
+impl<const T: u32> traits::Providers for TestProviders<T> {
     type Ring = FakeRing;
-    type Deadline = FakeDeadline;
+    type Deadline = FakeDeadline<T>;
     type Tx = FakeWire;
     type Baud = FakeBaud;
     type Store = FakeStore;
@@ -965,7 +971,7 @@ impl<const HS: bool> traits::Endpoints for FakeEndpoints<HS> {
 /// Where a test stages bytes in the store: clear of the frame the engine
 /// still sends from, so a submit the engine refuses as busy changes no byte
 /// on the wire.
-fn stage_at(bus: &HostBus<TestProviders>) -> usize {
+fn stage_at<const T: u32>(bus: &HostBus<TestProviders<T>>) -> usize {
     const AT: usize = 16;
     match bus.held() {
         Some(h) if h.at < REQUEST_BUFFER_LEN / 2 => REQUEST_BUFFER_LEN / 2 + AT,
@@ -973,7 +979,7 @@ fn stage_at(bus: &HostBus<TestProviders>) -> usize {
     }
 }
 
-impl HostBus<TestProviders> {
+impl<const T: u32> HostBus<TestProviders<T>> {
     /// Submits a client command, its payload staged in the store first.
     pub fn submit_cmd(&mut self, cmd: Command<'_>) -> Result<(), SubmitError> {
         let at = stage_at(self);
