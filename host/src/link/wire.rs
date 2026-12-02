@@ -1,5 +1,5 @@
-//! The link's instrument kinds (link sec 9): raw wire ops and edge-capture
-//! drains, served off the engine's side door. A same-shaped stub without
+//! The link's instrument kinds (link sec 9): raw wire ops, edge-capture
+//! drains and the panic request, served off the engine's side door. A same-shaped stub without
 //! `bench`, so the server carries no cfg.
 
 use osc_adapter_link::record;
@@ -22,6 +22,7 @@ enum Op {
     Baud(u32),
     Drain(u8),
     Reset,
+    Panic,
 }
 
 /// `body` is at `at` in the frame store, and the bytes an op sends are
@@ -46,6 +47,7 @@ fn parse(kind: u8, body: &[u8], at: usize) -> Option<Op> {
         (record::WIRE_BAUD, &[b0, b1, b2, b3]) => Op::Baud(u32::from_le_bytes([b0, b1, b2, b3])),
         (record::EDGE_DRAIN, &[max]) => Op::Drain(max),
         (record::CAPTURE_RESET, []) => Op::Reset,
+        (record::ADAPTER_PANIC, []) => Op::Panic,
         _ => return None,
     })
 }
@@ -85,6 +87,15 @@ pub(super) fn handle<P: Providers>(
         Op::Reset => {
             bus.edges().reset();
             return record::done(out, seq, kind, |_| 0).len();
+        }
+        Op::Panic => {
+            // The compiler cannot see the zero, so the division stays and
+            // panics through core's division-by-zero function. That function
+            // keeps a frame pointer for a panic handler to walk, where a
+            // `panic!` here would call the panic entry from this code, which
+            // keeps none.
+            let zero = core::hint::black_box(0);
+            return 1 / zero;
         }
         Op::Send(bytes) => bus.wire_send(bytes),
         Op::Burst(stream) => bus.wire_burst(stream),
@@ -172,6 +183,21 @@ mod tests {
             ],
             "an unparsable body answers MALFORMED ahead of BUSY"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "attempt to divide by zero")]
+    fn adapter_panic_panics_while_the_bus_is_busy() {
+        let mut r = rig();
+        r.send(&ping(1, 5));
+        r.send(&req(ADAPTER_PANIC, 2, &[]));
+    }
+
+    #[test]
+    fn adapter_panic_with_a_body_is_malformed() {
+        let mut r = rig();
+        r.send(&req(ADAPTER_PANIC, 2, &[0]));
+        assert_eq!(r.take(), [error(2, ADAPTER_PANIC, ERR_MALFORMED)]);
     }
 
     #[test]

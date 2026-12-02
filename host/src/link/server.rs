@@ -326,7 +326,7 @@ fn exchange_result(t: &Terminal) -> ExchangeResult {
 fn is_immediate(kind: u8) -> bool {
     matches!(
         kind,
-        rec::GET_INFO | rec::RAILS | rec::EDGE_DRAIN | rec::CAPTURE_RESET
+        rec::GET_INFO | rec::RAILS | rec::EDGE_DRAIN | rec::CAPTURE_RESET | rec::ADAPTER_PANIC
     )
 }
 
@@ -338,7 +338,7 @@ fn feature_of(kind: u8) -> Option<u16> {
         rec::RAILS => rec::FEATURE_RAILS,
         rec::ADAPTER_IAP => rec::FEATURE_ADAPTER_IAP,
         rec::TB_EXCHANGE => rec::FEATURE_TINYBOOT,
-        rec::WIRE_SEND..=rec::CAPTURE_RESET => rec::FEATURE_INSTRUMENT,
+        rec::WIRE_SEND..=rec::ADAPTER_PANIC => rec::FEATURE_INSTRUMENT,
         _ => return None,
     })
 }
@@ -1077,7 +1077,7 @@ mod tests {
     fn unknown_and_unsupported_kinds() {
         let mut r = rig();
         r.server = LinkServer::new(0, BOARD_RAILS);
-        for kind in [0x03, 0x11, 0x23, 0x31, 0x67, 0x7F, 0x80, 0xFF] {
+        for kind in [0x03, 0x11, 0x23, 0x31, 0x68, 0x7F, 0x80, 0xFF] {
             r.send(&req(kind, 1, &[]));
             assert_eq!(
                 r.take(),
@@ -1091,7 +1091,7 @@ mod tests {
         }
         let mut unsupported = vec![RAILS, ADAPTER_IAP, TB_EXCHANGE];
         if !cfg!(feature = "bench") {
-            unsupported.extend(WIRE_SEND..=CAPTURE_RESET);
+            unsupported.extend(WIRE_SEND..=ADAPTER_PANIC);
         }
         for kind in unsupported {
             // Precedence: UNSUPPORTED before the body is looked at.
@@ -1107,6 +1107,23 @@ mod tests {
             );
         }
         assert!(r.wire.log().is_empty());
+    }
+
+    #[cfg(not(feature = "bench"))]
+    #[test]
+    fn adapter_panic_is_unsupported_without_bench() {
+        let mut r = rig();
+        r.send(&req(ADAPTER_PANIC, 3, &[]));
+        assert_eq!(
+            r.take(),
+            [Resp::Error {
+                seq: 3,
+                kind: ADAPTER_PANIC,
+                code: ERR_UNSUPPORTED
+            }]
+        );
+        r.send(&req(GET_INFO, 4, &[]));
+        assert!(matches!(r.take()[..], [Resp::Done { seq: 4, .. }]));
     }
 
     #[test]
