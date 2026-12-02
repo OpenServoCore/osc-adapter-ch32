@@ -1,8 +1,6 @@
 #![no_std]
 #![no_main]
 
-use panic_halt as _;
-
 osc_host_ch32::install_isrs!();
 
 // The WCH IAP loader's APP-validity gate: word 0x12345678 at image offset

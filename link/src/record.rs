@@ -172,15 +172,25 @@ pub const PHASE_USB_TX: u8 = 6;
 /// INFO `phase`: the crystal failed to start.
 pub const PHASE_HSE_FAIL: u8 = 7;
 
+/// INFO `cause` of a panic (link sec 4.1). The adapter records a panic in
+/// the crash fields as it records a trapped exception. `pc` then holds the
+/// return address in the code that panicked, and `addr` the return address
+/// in the core panic function it called, which names the kind of panic.
+/// Either is 0 when the adapter could not read it. A RISC-V chip's code for
+/// an exception has bit 31 clear, so it never equals this value.
+pub const CAUSE_PANIC: u32 = 0xFFFF_FFFF;
+
 /// Adapter diagnostics, the INFO tail (link sec 4.1): `reset(1) phase(1)
 /// crash_seq(4) cause(4) pc(4) addr(4) hse_fail(4) resets(4)
 /// uptime_ms(4)`.
 ///
 /// The crash fields describe the last synchronous exception the adapter
-/// trapped. They persist across resets until the next exception
-/// overwrites them. A chip-less server, such as a simulation, reports all
-/// zeros. On a RISC-V chip `cause`, `pc` and `addr` are the trap's
-/// `mcause`, `mepc` and `mtval`.
+/// trapped, or its last panic. They persist across resets until the next
+/// exception or panic overwrites them. A chip-less server, such as a
+/// simulation, reports all zeros. For a trap on a RISC-V chip, `cause`,
+/// `pc` and `addr` are the trap's `mcause`, `mepc` and `mtval`. For a
+/// panic, `cause` is [`CAUSE_PANIC`] and `pc` and `addr` are two return
+/// addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Diag {
     /// The reset-cause flags read at the adapter's boot (`RESET_*`). Each
@@ -188,14 +198,17 @@ pub struct Diag {
     pub reset: u8,
     /// Where the adapter's main loop stood when that reset hit (`PHASE_*`).
     pub phase: u8,
-    /// The number of exceptions trapped. 0 means none on record.
+    /// The number of exceptions trapped and panics. 0 means none on record.
     pub crash_seq: u32,
-    /// The cause of the last trapped exception, as the chip codes it.
+    /// The cause of the last trapped exception, as the chip codes it, or
+    /// [`CAUSE_PANIC`].
     pub cause: u32,
-    /// The address of the instruction that trapped.
+    /// The address of the instruction that trapped. For a panic, the return
+    /// address in the code that panicked, 0 when unknown.
     pub pc: u32,
     /// The faulting address or other value the trap reports, 0 when it
-    /// reports none.
+    /// reports none. For a panic, the return address in the core panic
+    /// function, 0 when unknown.
     pub addr: u32,
     /// Crystal start failures.
     pub hse_fail: u32,

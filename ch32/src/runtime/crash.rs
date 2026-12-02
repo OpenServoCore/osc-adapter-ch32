@@ -1,7 +1,7 @@
-//! Crash record in reset-surviving RAM plus the boot snapshot. The two
+//! Crash record in reset-surviving RAM plus the boot snapshot. The three
 //! ways the adapter can leave the USB bus silently, a synchronous
-//! exception (trap -> reset) and a hang (IWDG reset), both leave their
-//! trace here, and INFO carries it to the client.
+//! exception (trap -> reset), a panic (panic -> reset) and a hang (IWDG
+//! reset), all leave their trace here, and INFO carries it to the client.
 //!
 //! Home: the board's CRASH region, mid-RAM (`osc-crash.x` resolves
 //! `_crash` against it; `-Tosc-crash.x` in the board link). Both ends of
@@ -9,12 +9,14 @@
 //! data at the bottom, its stack at the top), so a record at either end
 //! would not survive the loader.
 //!
-//! Persistence rule: the record lives until the next exception overwrites
-//! it; the host never clears it. `seq` counts exceptions since the record
+//! Persistence rule: the record lives until the next exception or panic
+//! overwrites it; the host never clears it. `seq` counts both since the record
 //! was born (0 = none), so a changed `seq` is the host's "new crash" signal.
 //! `resets` is the one field a power-on clears: it counts the resets since
 //! then, where the boot's reset flags name only the latest.
 
+#[cfg(any(target_arch = "riscv32", test))]
+use core::ops::Range;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use osc_adapter_link::record::{self, Diag};
@@ -81,7 +83,8 @@ fn record() -> *mut Record {
 /// Raw pointer to one field. SAFETY for every volatile access through it:
 /// `_crash` is the linker-reserved CRASH region (4-aligned, never aliased
 /// by any section), and the writers (pre-IRQ bringup, the main loop, a
-/// trap that never returns) never run concurrently.
+/// trap or a panic, both with interrupts off and never returning) never
+/// run concurrently.
 macro_rules! field {
     ($f:ident) => {
         &raw mut (*record()).$f
@@ -136,6 +139,59 @@ fn write_exception(mcause: u32, mepc: u32, mtval: u32) {
     }
 }
 
+/// A panic into the exception fields: `CAUSE_PANIC`, the return address in
+/// the code that panicked as `pc`, the one in the core panic function it
+/// called as `addr`.
+#[cfg(any(target_arch = "riscv32", test))]
+fn write_panic(fp: usize, stack: Range<usize>) {
+    let (site, entry) = panic_callers(fp, stack);
+    write_exception(record::CAUSE_PANIC, site, entry);
+}
+
+/// The panic's two return addresses `(site, entry)`, read off the frame
+/// chain from `fp`, the frame pointer of `core::panicking::panic_fmt` that
+/// the panic handler finds in `s0`. `entry` returns into the core panic
+/// function that called `panic_fmt` (bounds check, division by zero,
+/// assertion), `site` into the code that called that function. The core
+/// panic functions keep frame pointers and the image's own code does not,
+/// so a frame pointer is read only while it points into the stack. A
+/// panic that calls `panic_fmt` directly gives the code that panicked as
+/// `entry` and a `site` that may be 0 or stale.
+#[cfg(any(target_arch = "riscv32", test))]
+fn panic_callers(fp: usize, stack: Range<usize>) -> (u32, u32) {
+    let (entry, up) = frame(fp, &stack).unwrap_or((0, 0));
+    let site = frame(up, &stack).map_or(0, |(ra, _)| ra);
+    (site, entry)
+}
+
+/// The return address and the caller's frame pointer that a function with
+/// a frame pointer saves just under it (RISC-V psABI frame layout), or
+/// `None` when `fp` is not a word-aligned address within `stack`.
+#[cfg(any(target_arch = "riscv32", test))]
+fn frame(fp: usize, stack: &Range<usize>) -> Option<(u32, usize)> {
+    const W: usize = size_of::<usize>();
+    if !fp.is_multiple_of(W) || fp < stack.start + 2 * W || fp > stack.end {
+        return None;
+    }
+    // SAFETY: both words are aligned and lie within the stack.
+    unsafe {
+        let ra = ((fp - W) as *const usize).read();
+        let up = ((fp - 2 * W) as *const usize).read();
+        Some((ra as u32, up))
+    }
+}
+
+/// The stack's span: from the end of `.bss` to the stack top, both
+/// placed by qingke-rt's link script.
+#[cfg(target_arch = "riscv32")]
+fn stack() -> Range<usize> {
+    unsafe extern "C" {
+        static _ebss: u8;
+        static _stack_start: u8;
+    }
+    (&raw const _ebss) as usize..(&raw const _stack_start) as usize
+}
+
 /// First thing after the PFIC scrub: read and clear the reset-cause flags,
 /// adopt the record, snapshot both for INFO.
 pub fn boot() {
@@ -179,6 +235,14 @@ pub fn note_hse_fail() {
 #[cfg(target_arch = "riscv32")]
 pub fn exception(mcause: u32, mepc: u32, mtval: u32) -> ! {
     write_exception(mcause, mepc, mtval);
+    crate::hal::pfic::software_reset()
+}
+
+/// The panic handler's tail, entered by a jump with interrupts off and
+/// `fp` the frame pointer it found: record the panic, then reset.
+#[cfg(target_arch = "riscv32")]
+pub extern "C" fn panic(fp: usize) -> ! {
+    write_panic(fp, stack());
     crate::hal::pfic::software_reset()
 }
 
@@ -245,6 +309,51 @@ mod tests {
         let d = diag();
         assert_eq!(d.crash_seq, 2);
         assert_eq!((d.cause, d.pc, d.addr), (7, 0x3000, 0));
+    }
+
+    /// A fake stack word. The tests read the stack only through
+    /// addresses, which the unused-assignment lint does not follow.
+    fn put(s: &mut [usize], i: usize, v: usize) {
+        s[i] = v;
+    }
+
+    #[test]
+    fn panic_records_both_callers() {
+        let _g = fresh();
+        // Two frames, each `.. up ra | fp`: the core panic function's
+        // frame above the frame of `panic_fmt`.
+        let mut s = [0usize; 8];
+        let base = s.as_ptr() as usize;
+        let w = size_of::<usize>();
+        put(&mut s, 2, base + 8 * w);
+        put(&mut s, 3, 0x2d70);
+        put(&mut s, 7, 0x3e8a);
+        let stack = base..base + 8 * w;
+        write_panic(base + 4 * w, stack);
+        let d = diag();
+        assert_eq!(d.crash_seq, 1);
+        assert_eq!(
+            (d.cause, d.pc, d.addr),
+            (record::CAUSE_PANIC, 0x3e8a, 0x2d70)
+        );
+        adopt(false);
+        assert_eq!(diag().cause, record::CAUSE_PANIC, "kept across a reset");
+    }
+
+    #[test]
+    fn panic_callers_stop_at_a_frame_pointer_off_the_stack() {
+        let mut s = [0usize; 4];
+        let base = s.as_ptr() as usize;
+        let w = size_of::<usize>();
+        let stack = base..base + 4 * w;
+        put(&mut s, 3, 0x2d70);
+        for up in [0, base + 4 * w + w, base + w, base + 3 * w + 1] {
+            put(&mut s, 2, up);
+            assert_eq!(panic_callers(base + 4 * w, stack.clone()), (0, 0x2d70));
+        }
+        assert_eq!(panic_callers(base + 5 * w, stack.clone()), (0, 0));
+        assert_eq!(panic_callers(base + w, stack.clone()), (0, 0));
+        assert_eq!(panic_callers(base + 4 * w - 2, stack), (0, 0));
     }
 
     #[test]
