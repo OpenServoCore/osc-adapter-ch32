@@ -60,9 +60,9 @@ const BLANK: Record = Record {
 static BOOT_RESET: AtomicU8 = AtomicU8::new(0);
 static BOOT_PHASE: AtomicU8 = AtomicU8::new(record::PHASE_NONE);
 
-/// Same target-gate discipline as the servo's flash-slot symbols: an
-/// ungated extern links on the host only by CGU luck, and the host stub
-/// lets the record logic run under `cargo test`.
+/// Gated on the target, because an ungated extern links on the host only
+/// by codegen-unit luck. The host stub lets the record logic run under
+/// `cargo test`.
 #[cfg(target_arch = "riscv32")]
 fn record() -> *mut Record {
     unsafe extern "C" {

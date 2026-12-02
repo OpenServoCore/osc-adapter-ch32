@@ -1,8 +1,7 @@
 //! V4 SysTick (64-bit CNT/CMP at HCLK/8 = 18 MHz). The engine's `Deadline`
 //! runs on the low 32 bits; `set_cmp_low` composes the full 64-bit compare
 //! for "the next time the low word equals `at`", and the provider's
-//! post-arm recheck (servo discipline) converts a lost race into a PFIC
-//! software pend.
+//! post-arm recheck converts a lost race into a PFIC software pend.
 
 use ch32_metapac::SYSTICK;
 use ch32_metapac::systick::vals::{Mode, Stclk};

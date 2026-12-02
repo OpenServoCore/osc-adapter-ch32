@@ -15,9 +15,9 @@ use osc_host::traits;
 
 use crate::hal::{dma, tim2cap};
 
-/// Entries per ring (2 KB each). At the worst-case sustained edge rate
-/// (alternating bits at 3M = one edge per bit) a ring holds ~340 us of
-/// traffic - orders past the main loop's poll cadence.
+/// Entries per ring (2 KB each). Each ring takes one polarity, so at the
+/// worst-case sustained edge rate (alternating bits at 3M = one edge per
+/// bit, 1.5 per us per ring) a ring holds about 683 us of traffic.
 const CAP_LEN: usize = 1024;
 
 static FALLS: SyncUnsafeCell<[u16; CAP_LEN]> = SyncUnsafeCell::new([0; CAP_LEN]);
@@ -108,8 +108,8 @@ impl Edges {
     /// Fold ring progress into the running totals; the main loop calls this
     /// every iteration (no self, no CS: the capture state is main-loop-only
     /// by the module contract, never ISR-shared). Sound while under one
-    /// full lap lands between calls (~340 us at the worst-case edge rate
-    /// vs a us-scale loop).
+    /// full lap lands between calls (about 683 us at the worst-case edge
+    /// rate, see `CAP_LEN`).
     pub fn poll_accumulate() {
         // SAFETY: main-loop-only access (module contract).
         let s = unsafe { &mut *STATE.get() };

@@ -2,11 +2,11 @@
 //! 64-bit compare + STIE for the wake. The host is crystal-clocked (the
 //! bus's syntonization root), so there is no trim constant here.
 //!
-//! Arm discipline is the servo's soak-proven one: CNTIF cleared before
-//! every arm (no ghost wake from a stale latch), and a set that lands
-//! at-or-behind the running counter is caught by the post-arm recheck and
-//! converted into a PFIC software pend - the engine due-checks every wake
-//! against fresh `now`, so an extra wake is harmless.
+//! CNTIF is cleared before every arm, so a stale latch gives no ghost wake.
+//! A set that lands at-or-behind the running counter is caught by the
+//! post-arm recheck and converted into a PFIC software pend. The engine
+//! due-checks every wake against a fresh `now`, so an extra wake is
+//! harmless.
 
 use osc_host::traits::{self, tick_reached};
 
