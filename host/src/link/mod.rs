@@ -11,14 +11,8 @@ pub mod server;
 #[cfg_attr(not(feature = "bench"), path = "wire_stub.rs")]
 mod wire;
 
-pub use server::{AdapterRequest, LinkServer, Rails, RecordSink};
-
-/// Largest request the adapter accepts, `len` included: comfortably past
-/// an OSC_EXCHANGE with a 252-byte payload.
-pub const MAX_REQUEST: usize = 512;
-/// Largest response the adapter sends, `len` included: a FRAME carrying a
-/// full osc status, an edge drain at its cap.
-pub const MAX_RESPONSE: usize = 300;
+pub use crate::records::{MAX_REQUEST, MAX_RESPONSE, RecordSink};
+pub use server::{AdapterRequest, LinkServer, Rails};
 // A tinyboot FRAME at the largest data fits a response.
 const _: () = assert!(HEADER + 1 + 6 + MAX_TB_PAYLOAD <= MAX_RESPONSE);
 /// Largest WIRE_BURST frame train: a whole request less its header.

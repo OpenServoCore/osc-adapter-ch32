@@ -19,15 +19,15 @@ mod out_buffer;
 #[cfg(test)]
 mod tests;
 
+pub use crate::records::REQUEST_BUFFER_LEN;
 pub use control::{EP0_MPS, Identity, SERIAL_MAX};
 pub use in_queue::{IN_QUEUE_LEN, InSink};
-pub use out_buffer::REQUEST_BUFFER_LEN;
 
 use core::ops::Range;
 
 use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
 
-use crate::link::MAX_REQUEST;
+use crate::records::MAX_REQUEST;
 use crate::traits::{Endpoints, UsbEvent};
 
 use control::{BULK_MPS_FS, BULK_MPS_HS, Control, Ep0, MS_VENDOR_CODE};

@@ -27,7 +27,7 @@ use osc_servo_abi::table::config::DEFAULT_RESPONSE_DEADLINE_US;
 
 use core::ops::Range;
 
-use crate::pipe::REQUEST_BUFFER_LEN;
+use crate::records::REQUEST_BUFFER_LEN;
 use crate::traits::{
     AfterSend, Deadline, FrameStore, Providers, RxRing, TxWire, UsartBaud, tick_reached,
 };
