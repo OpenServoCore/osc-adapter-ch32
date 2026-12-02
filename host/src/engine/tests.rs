@@ -739,6 +739,37 @@ fn host_baud_to_a_non_osc_rate_applies_raw_and_paces_at_it<const T: u32>() {
 }
 at_both_rates!(host_baud_to_a_non_osc_rate_applies_raw_and_paces_at_it);
 
+fn garble_behind_a_completion_paces_one_horizon_from_its_poll<const T: u32>() {
+    let mut r = rig_at::<T>();
+    host_baud(&mut r, 115_200);
+    // 64 byte-times of 87 ticks at 1 tick per us, of 1563 ticks at 18.
+    let horizon = by_rate::<T>(64 * 87, 64 * 1563);
+    r.clock.advance(horizon);
+    let (id, inst) = ping(5);
+    exchange(&mut r, id, inst, &[]);
+    r.ring.feed(&[0xAA]);
+    r.ring.frame(&sealed_status(5, ResultCode::Ok, &[]));
+    r.clock.advance(100 * T);
+    let _ = expect_status(&mut r);
+    assert_eq!(expect_done(&mut r).evidence.garble, 1);
+
+    r.wire.clear();
+    r.bus
+        .submit_cmd(Command::Exchange {
+            id,
+            inst,
+            payload: &[],
+        })
+        .unwrap();
+    r.clock.advance(horizon - 1);
+    assert!(r.bus.poll().is_none());
+    assert!(r.wire.log().is_empty(), "1 tick of the horizon left");
+    r.clock.advance(1);
+    assert!(r.bus.poll().is_none());
+    assert_eq!(r.wire.log()[0], WireOp::Claim);
+}
+at_both_rates!(garble_behind_a_completion_paces_one_horizon_from_its_poll);
+
 #[test]
 fn host_baud_below_the_floor_is_refused() {
     let mut r = rig();
