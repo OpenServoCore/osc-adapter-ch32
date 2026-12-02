@@ -60,12 +60,13 @@ pub fn run() -> ! {
         Edges::poll_accumulate();
         RxRing::poll_accumulate();
 
-        // Inbound pipe bytes -> server -> engine. Held NAK-parked until
-        // the queue can absorb the worst-case reply burst.
+        // Inbound pipe bytes -> server -> engine. The OUT packet stays
+        // NAK-parked until the server has taken every request in it, each
+        // only once the queue has a slot for its answer.
         if pipe.receive(|bytes, sink| {
             crash::phase(PHASE_PIPE);
             server.set_uptime_ticks(systick::ticks64());
-            Drivers::with_bus(|bus| server.on_pipe(bytes, bus, sink));
+            Drivers::with_bus(|bus| server.on_pipe(bytes, bus, sink))
         }) {
             led.pulse(systick::ticks());
         }
@@ -83,11 +84,9 @@ pub fn run() -> ! {
             None => {}
         }
 
-        // Engine events -> records, same headroom gate.
-        if let Some(sink) = pipe.sink() {
-            crash::phase(PHASE_PUMP);
-            Drivers::with_bus(|bus| server.pump(bus, sink));
-        }
+        // Engine events -> records, while the queue has slots.
+        crash::phase(PHASE_PUMP);
+        Drivers::with_bus(|bus| server.pump(bus, &mut pipe.sink()));
 
         if pipe.can_send() {
             crash::phase(PHASE_USB_TX);

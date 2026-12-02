@@ -9,7 +9,6 @@ use crate::engine::{HostBus, SubmitError};
 use crate::traits::{EdgeCapture, Providers};
 
 use super::DRAIN_MAX;
-use super::server::RecordSink;
 
 enum Op<'a> {
     Send(&'a [u8]),
@@ -42,19 +41,18 @@ fn parse(kind: u8, body: &[u8]) -> Option<Op<'_>> {
     })
 }
 
-/// Serve one instrument request; `true` when it started a wire op, whose
-/// DONE the server owes at `WireDone`.
+/// Serve one instrument request: returns the length of the answer built in
+/// `out`, 0 when it started a wire op, whose DONE the server owes at
+/// `WireDone`.
 pub(super) fn handle<P: Providers>(
     kind: u8,
     seq: u16,
     body: &[u8],
     bus: &mut HostBus<P>,
     out: &mut [u8],
-    sink: &mut impl RecordSink,
-) -> bool {
+) -> usize {
     let Some(op) = parse(kind, body) else {
-        sink.record(record::error(out, seq, kind, record::ERR_MALFORMED));
-        return false;
+        return record::error(out, seq, kind, record::ERR_MALFORMED).len();
     };
     let res = match op {
         Op::Drain(max) => {
@@ -70,15 +68,14 @@ pub(super) fn handle<P: Providers>(
             let fn_ = bus.edges().drain_falls(&mut falls[..max]);
             let overflow = bus.edges().overflow();
             let now = bus.now();
-            sink.record(record::done(out, seq, kind, |r| {
+            return record::done(out, seq, kind, |r| {
                 record::write_edges(r, overflow, now, &falls[..fn_], &rises[..rn])
-            }));
-            return false;
+            })
+            .len();
         }
         Op::Reset => {
             bus.edges().reset();
-            sink.record(record::done(out, seq, kind, |_| 0));
-            return false;
+            return record::done(out, seq, kind, |_| 0).len();
         }
         Op::Send(bytes) => bus.wire_send(bytes),
         Op::Burst(stream) => bus.wire_burst(stream),
@@ -91,13 +88,12 @@ pub(super) fn handle<P: Providers>(
         Op::Baud(bps) => bus.wire_baud(bps),
     };
     let code = match res {
-        Ok(()) => return true,
+        Ok(()) => return 0,
         Err(SubmitError::Busy) => record::ERR_BUSY,
         Err(SubmitError::Invalid(InvalidReason::TooLong)) => record::ERR_TOO_LONG,
         Err(SubmitError::Invalid(_)) => record::ERR_MALFORMED,
     };
-    sink.record(record::error(out, seq, kind, code));
-    false
+    record::error(out, seq, kind, code).len()
 }
 
 #[cfg(test)]

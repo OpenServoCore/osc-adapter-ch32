@@ -160,16 +160,18 @@ pub trait Endpoints {
     fn open_bulk(&mut self, mps: usize);
     /// Disables the bulk pair and parks both directions on NAK.
     fn close_bulk(&mut self);
-    /// Returns the IN packet storage. Written only while no IN packet is
-    /// armed.
-    fn in_buf(&mut self) -> &mut [u8];
-    /// Arms the first `len` bytes of the IN storage on the given toggle.
-    fn in_send(&mut self, len: usize, data1: bool);
+    /// Returns the OUT packet storage and the IN storage of
+    /// [`IN_QUEUE_LEN`](crate::pipe::IN_QUEUE_LEN) bytes, word-aligned. The
+    /// OUT storage is read only while the OUT endpoint is parked. The bytes
+    /// of an armed IN packet are not written until its IN completes or the
+    /// endpoint is parked.
+    fn storage(&mut self) -> (&[u8], &mut [u8]);
+    /// Arms the `len` bytes of the IN storage at `offset` on the given
+    /// toggle: the endpoint's DMA address, then the length, then ACK.
+    /// `offset` is a multiple of 4 (RM sec 22.2.2.5).
+    fn in_send(&mut self, offset: usize, len: usize, data1: bool);
     /// Parks the bulk IN endpoint on NAK.
     fn in_nak(&mut self);
-    /// Returns the OUT packet storage. Read only while the OUT endpoint is
-    /// parked.
-    fn out_buf(&self) -> &[u8];
     /// Lets the bulk OUT endpoint accept the next packet.
     fn out_accept(&mut self);
     /// Parks the bulk OUT endpoint on NAK and sets the toggle the next

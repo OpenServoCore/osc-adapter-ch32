@@ -369,6 +369,10 @@ one, a zero-length packet follows it. Without that a burst of exactly one
 packet's worth of records sits in the host's read until the next response
 arrives, which a client sees as a reply that never came.
 
+A burst may also end in a short packet where the adapter's queue wraps,
+with more records following in the next transfer, so a client splits the
+stream it reads by record length and never by packet or transfer.
+
 The osc adapter is 1209:0001 (pid.codes' test PID, before release). Its BOS
 descriptor carries MS OS 2.0 descriptors, so Windows binds WinUSB with no
 driver install.

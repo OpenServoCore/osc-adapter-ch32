@@ -2,8 +2,8 @@
 //! transfers and one bulk pair (EP1 OUT carries requests in, EP1 IN carries
 //! records out), link sec 8. It answers enumeration and the vendor
 //! OPEN_SESSION request, keeps the data toggles and the sessions, and stages
-//! the outbound records in its IN queue. The link layer owns the framing of
-//! the bytes it carries.
+//! the outbound records in its IN queue, whose storage the controller sends
+//! from. The link layer owns the framing of the bytes it carries.
 //!
 //! The pipe is polled. [`Pipe::poll`] takes one controller event from the
 //! [`Endpoints`] provider and routes it to the matching `on_*` handler. The
@@ -16,14 +16,14 @@ mod in_queue;
 mod tests;
 
 pub use control::Identity;
-pub use in_queue::InQueue;
+pub use in_queue::{IN_QUEUE_LEN, InSink};
 
 use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
 
 use crate::traits::{Endpoints, UsbEvent};
 
 use control::{BULK_MPS_FS, BULK_MPS_HS, Control, EP0_MPS, Ep0, MS_VENDOR_CODE};
-use in_queue::{HEADROOM, owes_zlp};
+use in_queue::{InQueue, owes_zlp};
 
 /// Bound of the flush ahead of the loader reset (`Pipe::flush`). A host
 /// that stops reading after it asked for the bootloader forfeits its DONE.
@@ -41,6 +41,8 @@ pub struct Pipe<E: Endpoints> {
     rx_tog: bool,
     /// Bytes of the last accepted OUT packet, until it is received.
     rx_pending: Option<usize>,
+    /// Bytes of that packet the link server has taken.
+    rx_taken: usize,
     /// A bus reset, SET_CONFIGURATION or OPEN_SESSION since the last take.
     new_session: bool,
     queue: InQueue,
@@ -59,6 +61,7 @@ impl<E: Endpoints> Pipe<E> {
             tx_tog: false,
             rx_tog: false,
             rx_pending: None,
+            rx_taken: 0,
             new_session: false,
             queue: InQueue::new(),
             zlp_owed: false,
@@ -80,55 +83,58 @@ impl<E: Endpoints> Pipe<E> {
         self.ep.finish(event);
     }
 
-    /// Returns true once per session opened since the last call. The records
-    /// still queued belong to a host that is gone, and a partly sent record
-    /// would lead the new session's stream with a hole, so the queue is
-    /// dropped here.
+    /// Returns true once per session opened since the last call. The pipe
+    /// has already dropped the old session's records and OUT packet.
     pub fn take_new_session(&mut self) -> bool {
-        if !core::mem::take(&mut self.new_session) {
-            return false;
-        }
-        self.queue.clear();
-        self.zlp_owed = false;
-        true
+        core::mem::take(&mut self.new_session)
     }
 
-    /// Hands the last OUT packet and the IN queue to `f`, then lets the
-    /// endpoint accept the next packet. Returns false, without calling `f`,
-    /// when no packet waits or when the queue lacks the room for the
-    /// worst-case answer, in which case the endpoint stays parked.
-    pub fn receive(&mut self, f: impl FnOnce(&[u8], &mut InQueue)) -> bool {
-        if self.queue.free() < HEADROOM {
-            return false;
-        }
+    /// Hands the rest of the last OUT packet and the IN queue to `f`, which
+    /// returns how many of the bytes it took. Once every byte is taken the
+    /// endpoint accepts the next packet; until then it stays parked and the
+    /// rest is offered again. Returns true when `f` took bytes or the packet
+    /// was released, false when no packet waits or `f` took nothing.
+    pub fn receive(&mut self, f: impl FnOnce(&[u8], &mut InSink<'_>) -> usize) -> bool {
         let Some(n) = self.rx_pending else {
             return false;
         };
-        f(&self.ep.out_buf()[..n], &mut self.queue);
+        let (out, storage) = self.ep.storage();
+        let mut sink = InSink {
+            queue: &mut self.queue,
+            storage,
+        };
+        let taken = f(&out[self.rx_taken..n], &mut sink);
+        self.rx_taken += taken;
+        if self.rx_taken < n {
+            return taken > 0;
+        }
         self.rx_consume();
         true
     }
 
-    /// Returns the IN queue while it has the room for the worst-case output
-    /// of one engine pump.
-    pub fn sink(&mut self) -> Option<&mut InQueue> {
-        (self.queue.free() >= HEADROOM).then_some(&mut self.queue)
+    /// Returns the IN queue as the sink for engine records.
+    pub fn sink(&mut self) -> InSink<'_> {
+        InSink {
+            queue: &mut self.queue,
+            storage: self.ep.storage().1,
+        }
     }
 
     /// Returns true when the IN endpoint is free and a packet is due:
     /// queued bytes, or the zero-length packet that closes a burst.
     pub fn can_send(&self) -> bool {
-        self.tx_ready() && (!self.queue.is_empty() || self.zlp_owed)
+        self.tx_ready() && (self.queue.has_unsent() || self.zlp_owed)
     }
 
     /// Arms one IN packet off the queue. Called only when
     /// [`can_send`](Self::can_send) holds.
     pub fn send_packet(&mut self) {
-        let mut pkt = [0u8; BULK_MPS_HS];
-        let mps = self.mps().min(pkt.len());
-        let n = self.queue.pop_into(&mut pkt[..mps]);
-        self.tx(&pkt[..n]);
-        self.zlp_owed = owes_zlp(n, mps, self.queue.is_empty());
+        debug_assert!(self.tx_ready());
+        let mps = self.mps();
+        let (at, n) = self.queue.take_packet(mps);
+        self.ep.in_send(at, n, self.tx_tog);
+        self.tx_busy = true;
+        self.zlp_owed = owes_zlp(n, mps, !self.queue.has_unsent());
     }
 
     /// Sends what the queue holds (the DONE of the loader request among it)
@@ -140,7 +146,7 @@ impl<E: Endpoints> Pipe<E> {
         while now().wrapping_sub(start) < bound {
             self.poll();
             if self.tx_ready() {
-                if self.queue.is_empty() && !self.zlp_owed {
+                if !self.queue.has_unsent() && !self.zlp_owed {
                     return;
                 }
                 self.send_packet();
@@ -162,17 +168,20 @@ impl<E: Endpoints> Pipe<E> {
     }
 
     fn rx_consume(&mut self) {
+        self.rx_taken = 0;
         if self.rx_pending.take().is_some() {
             self.ep.out_accept();
         }
     }
 
-    /// Queues one IN packet (at most the bulk packet size).
-    fn tx(&mut self, bytes: &[u8]) {
-        debug_assert!(self.tx_ready() && bytes.len() <= self.mps());
-        self.ep.in_buf()[..bytes.len()].copy_from_slice(bytes);
-        self.ep.in_send(bytes.len(), self.tx_tog);
-        self.tx_busy = true;
+    /// Opens a session with the bulk IN endpoint already parked on NAK: the
+    /// old session's records go, so no byte of them reaches the new one,
+    /// not even inside the loader flush.
+    fn start_session(&mut self) {
+        self.tx_busy = false;
+        self.queue.clear();
+        self.zlp_owed = false;
+        self.new_session = true;
     }
 
     fn on_bus_reset(&mut self) {
@@ -183,9 +192,9 @@ impl<E: Endpoints> Pipe<E> {
         self.ctl.state = Ep0::Idle;
         self.ctl.address_pending = None;
         self.configured = false;
-        self.tx_busy = false;
         self.rx_pending = None;
-        self.new_session = true;
+        self.rx_taken = 0;
+        self.start_session();
     }
 
     // --- control pipe -------------------------------------------------------
@@ -317,6 +326,7 @@ impl<E: Endpoints> Pipe<E> {
                 self.tx_tog = !self.tx_tog;
                 self.ep.in_nak();
                 self.tx_busy = false;
+                self.queue.on_sent();
             }
             _ => {}
         }
@@ -349,9 +359,9 @@ impl<E: Endpoints> Pipe<E> {
         self.ep.open_bulk(mps);
         self.rx_tog = false;
         self.tx_tog = false;
-        self.tx_busy = false;
         self.rx_pending = None;
-        self.new_session = true;
+        self.rx_taken = 0;
+        self.start_session();
         self.configured = true;
     }
 
@@ -360,10 +370,7 @@ impl<E: Endpoints> Pipe<E> {
     /// advanced ours.
     fn open_session(&mut self) {
         self.ep.in_nak();
-        self.tx_busy = false;
-        if self.rx_pending.take().is_some() {
-            self.ep.out_accept();
-        }
-        self.new_session = true;
+        self.rx_consume();
+        self.start_session();
     }
 }
