@@ -66,20 +66,15 @@ struct AdapterState {
     uptime_ticks: u64,
 }
 
-/// Everything but the breach flag.
-struct Core {
+pub struct LinkServer {
+    /// A framing breach (link sec 3.3) left the stream without a resync
+    /// point: every pipe byte is ignored until the next session.
+    breached: bool,
     features: u16,
     /// The bus mode (link sec 5), `MODE_OSC` until a SET_BUS moves it.
     mode: u8,
     active: Option<Active>,
     adapter: AdapterState,
-}
-
-pub struct LinkServer {
-    /// A framing breach (link sec 3.3) left the stream without a resync
-    /// point: every pipe byte is ignored until the next session.
-    breached: bool,
-    core: Core,
 }
 
 impl LinkServer {
@@ -97,41 +92,39 @@ impl LinkServer {
         };
         Self {
             breached: false,
-            core: Core {
-                features: features
-                    & (rec::FEATURE_RAILS | rec::FEATURE_ADAPTER_IAP | rec::FEATURE_TINYBOOT)
-                    | instrument,
-                mode: rec::MODE_OSC,
-                active: None,
-                adapter: AdapterState {
-                    rails_dirty: false,
-                    enter_loader: false,
-                    rails: rails.boot & rails.present,
-                    rails_present: rails.present,
-                    diag: rec::Diag::default(),
-                    uptime_ticks: 0,
-                },
+            features: features
+                & (rec::FEATURE_RAILS | rec::FEATURE_ADAPTER_IAP | rec::FEATURE_TINYBOOT)
+                | instrument,
+            mode: rec::MODE_OSC,
+            active: None,
+            adapter: AdapterState {
+                rails_dirty: false,
+                enter_loader: false,
+                rails: rails.boot & rails.present,
+                rails_present: rails.present,
+                diag: rec::Diag::default(),
+                uptime_ticks: 0,
             },
         }
     }
 
     /// Install the chip's boot diagnostics; every INFO carries them.
     pub fn set_diag(&mut self, diag: rec::Diag) {
-        self.core.adapter.diag = diag;
+        self.adapter.diag = diag;
     }
 
     /// The chip's time since boot on the full-width `Deadline` tick count
     /// (the engine's u32 domain wraps in minutes). Refreshed ahead of
     /// `on_pipe`; INFO reports it as `uptime_ms`.
     pub fn set_uptime_ticks(&mut self, ticks: u64) {
-        self.core.adapter.uptime_ticks = ticks;
+        self.adapter.uptime_ticks = ticks;
     }
 
     /// Drain a pending adapter-level request, if any. The chip polls this
     /// after `on_pipe`; the matching response is already in the sink. The
     /// rails come before the loader, which does not return.
     pub fn take_adapter_request(&mut self) -> Option<AdapterRequest> {
-        let a = &mut self.core.adapter;
+        let a = &mut self.adapter;
         if core::mem::take(&mut a.rails_dirty) {
             Some(AdapterRequest::SetRails {
                 v3v3: a.rails & 1 != 0,
@@ -152,8 +145,8 @@ impl LinkServer {
     /// state are the bus's, not the session's, and persist.
     pub fn reset_session<P: Providers>(&mut self, bus: &mut HostBus<P>) {
         self.breached = false;
-        self.core.active = None;
-        self.core.mode = rec::MODE_OSC;
+        self.active = None;
+        self.mode = rec::MODE_OSC;
         bus.cancel();
     }
 
@@ -200,7 +193,6 @@ impl LinkServer {
     /// Drain engine events into records while `sink` has slots. Call freely
     /// (idle loop, after ISR wakes, after `on_pipe`).
     pub fn pump<P: Providers>(&mut self, bus: &mut HostBus<P>, sink: &mut impl RecordSink) {
-        let c = &mut self.core;
         while let Some(out) = sink.slot() {
             let record = match bus.poll() {
                 Some(Event::Status {
@@ -209,7 +201,7 @@ impl LinkServer {
                     inst,
                     payload,
                 }) => {
-                    let seq = c.active.map_or(SEQ_NONE, |a| a.seq);
+                    let seq = self.active.map_or(SEQ_NONE, |a| a.seq);
                     rec::osc_frame(
                         out,
                         seq,
@@ -227,12 +219,12 @@ impl LinkServer {
                     flags,
                     data,
                 }) => {
-                    let seq = c.active.map_or(SEQ_NONE, |a| a.seq);
+                    let seq = self.active.map_or(SEQ_NONE, |a| a.seq);
                     rec::tb_frame(out, seq, slot, cmd, status, addr, flags, data.segments())
                 }
                 Some(Event::Done(t)) => {
-                    let a = c.take_active();
-                    let (mode, bps) = (c.mode, bus.bps());
+                    let a = self.take_active();
+                    let (mode, bps) = (self.mode, bus.bps());
                     rec::done(out, a.seq, a.kind, |r| match a.kind {
                         rec::SET_BUS => {
                             r[0] = mode;
@@ -244,7 +236,7 @@ impl LinkServer {
                     })
                 }
                 Some(Event::WireDone { tick }) => {
-                    let a = c.take_active();
+                    let a = self.take_active();
                     rec::done(out, a.seq, a.kind, |r| {
                         if a.kind == rec::WIRE_BAUD {
                             return 0;
@@ -290,7 +282,7 @@ impl LinkServer {
         // With nothing behind the request the CRC goes behind it, so the
         // store needs the room.
         let followed = len < avail || bytes.start + len + 2 > REQUEST_BUFFER_LEN;
-        let record = self.core.request(kind, seq, body, followed, bus, out);
+        let record = self.request(kind, seq, body, followed, bus, out);
         (len, record)
     }
 }
@@ -333,10 +325,12 @@ fn feature_of(kind: u8) -> Option<u16> {
 /// wire ops, which all start with a break, only in osc mode; TB_EXCHANGE
 /// only in tinyboot mode.
 fn mode_admits(mode: u8, kind: u8) -> bool {
-    match kind {
-        0x20..=0x2F | rec::WIRE_SEND..=rec::WIRE_BAUD => mode == rec::MODE_OSC,
-        rec::TB_EXCHANGE => mode == rec::MODE_TINYBOOT,
-        _ => true,
+    if rec::OSC_KINDS.contains(&kind) || rec::WIRE_OPS.contains(&kind) {
+        mode == rec::MODE_OSC
+    } else if kind == rec::TB_EXCHANGE {
+        mode == rec::MODE_TINYBOOT
+    } else {
+        true
     }
 }
 
@@ -473,7 +467,7 @@ fn make_room<P: Providers>(req: Request, bus: &mut HostBus<P>) -> Request {
     }
 }
 
-impl Core {
+impl LinkServer {
     fn take_active(&mut self) -> Active {
         self.active.take().unwrap_or(Active {
             seq: SEQ_NONE,
