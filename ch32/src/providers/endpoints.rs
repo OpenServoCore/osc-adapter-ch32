@@ -89,9 +89,20 @@ fn tog(data1: bool) -> EpTog {
 }
 
 /// Production binding to the USBHS device controller.
-pub struct Endpoints;
+#[derive(Default)]
+pub struct Endpoints {
+    /// The address of a SET_ADDRESS whose status stage is still to come.
+    /// The controller takes a new address at once, so it is written after
+    /// the status stage.
+    address: Option<u8>,
+}
 
 impl Endpoints {
+    /// The binding, with no address held.
+    pub const fn new() -> Self {
+        Self { address: None }
+    }
+
     /// Brings the controller up in device mode, polled, with auto-NAK. The
     /// USBHS PHY clock (`Clocks::init`) must be running.
     pub fn init() {
@@ -151,6 +162,7 @@ impl traits::Endpoints for Endpoints {
             return None;
         }
         if flag.setup_act() {
+            self.address = None;
             let mut setup = [0u8; 8];
             setup.copy_from_slice(&Self::ep0_buf()[..8]);
             return Some(UsbEvent::Setup(setup));
@@ -165,11 +177,22 @@ impl traits::Endpoints for Endpoints {
         let r = regs();
         // Each flag alone: another set beside it is served on a later poll.
         match event {
-            UsbEvent::BusReset => r.int_fg().write(|w| w.set_bus_rst(true)),
+            UsbEvent::BusReset => {
+                self.address = None;
+                r.dev_ad().write(|w| w.set_addr(0));
+                r.int_fg().write(|w| w.set_bus_rst(true))
+            }
             UsbEvent::Setup(_) => r.int_fg().write(|w| w.set_setup_act(true)),
-            UsbEvent::InComplete { .. } | UsbEvent::OutComplete { .. } => {
+            UsbEvent::InComplete { ep } => {
+                // With an address held, this is the status stage's IN.
+                if ep == 0
+                    && let Some(addr) = self.address.take()
+                {
+                    r.dev_ad().write(|w| w.set_addr(addr));
+                }
                 r.int_fg().write(|w| w.set_transfer(true))
             }
+            UsbEvent::OutComplete { .. } => r.int_fg().write(|w| w.set_transfer(true)),
         }
     }
 
@@ -178,7 +201,7 @@ impl traits::Endpoints for Endpoints {
     }
 
     fn set_address(&mut self, addr: u8) {
-        regs().dev_ad().write(|w| w.set_addr(addr));
+        self.address = Some(addr);
     }
 
     fn ep0_reset(&mut self) {

@@ -513,6 +513,10 @@ struct EpState {
     latch_next: Cell<bool>,
     /// The bulk pair is enabled: between `open_bulk` and `close_bulk`.
     bulk_open: Cell<bool>,
+    /// The device address the controller answers on.
+    address: Cell<u8>,
+    /// The address of a SET_ADDRESS whose status stage is still to come.
+    address_held: Cell<Option<u8>>,
 }
 
 /// USB controller the test plays the host on: it queues the events, the
@@ -539,6 +543,8 @@ impl<const HS: bool> FakeEndpoints<HS> {
             latched: Cell::new(None),
             latch_next: Cell::new(false),
             bulk_open: Cell::new(false),
+            address: Cell::new(0),
+            address_held: Cell::new(None),
         }))
     }
 
@@ -664,6 +670,11 @@ impl<const HS: bool> FakeEndpoints<HS> {
         self.0.park_over_partial.get()
     }
 
+    /// The device address the controller answers on.
+    pub fn address(&self) -> u8 {
+        self.0.address.get()
+    }
+
     /// Returns true while the bulk pair is enabled.
     pub fn bulk_open(&self) -> bool {
         self.0.bulk_open.get()
@@ -778,8 +789,10 @@ impl<const HS: bool> traits::Endpoints for FakeEndpoints<HS> {
             self.0.latched.set(None);
         }
         let event = self.0.events.borrow_mut().pop_front();
-        if event == Some(UsbEvent::InComplete { ep: 1 }) {
-            self.host_takes_armed();
+        match event {
+            Some(UsbEvent::InComplete { ep: 1 }) => self.host_takes_armed(),
+            Some(UsbEvent::Setup(_)) => self.0.address_held.set(None),
+            _ => {}
         }
         event
     }
@@ -787,12 +800,27 @@ impl<const HS: bool> traits::Endpoints for FakeEndpoints<HS> {
         if self.0.latched.get() == Some(event) {
             self.0.latched.set(None);
         }
+        // A controller that takes a new address at once, whose provider
+        // holds it until the status stage.
+        match event {
+            UsbEvent::BusReset => {
+                self.0.address_held.set(None);
+                self.0.address.set(0);
+            }
+            UsbEvent::InComplete { ep: 0 } => {
+                if let Some(addr) = self.0.address_held.take() {
+                    self.0.address.set(addr);
+                }
+            }
+            _ => {}
+        }
         self.push(EpOp::Finish(event));
     }
     fn high_speed(&self) -> bool {
         self.0.high_speed.get()
     }
     fn set_address(&mut self, addr: u8) {
+        self.0.address_held.set(Some(addr));
         self.push(EpOp::SetAddress(addr));
     }
     fn ep0_reset(&mut self) {

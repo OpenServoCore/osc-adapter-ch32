@@ -234,10 +234,8 @@ impl<E: Endpoints> Pipe<E> {
     }
 
     fn on_bus_reset(&mut self) {
-        self.ep.set_address(0);
         self.ep.ep0_reset();
         self.ctl.state = Ep0::Idle;
-        self.ctl.address_pending = None;
         self.close_bulk_pair();
     }
 
@@ -288,9 +286,9 @@ impl<E: Endpoints> Pipe<E> {
                 self.ctl.stage[..2].copy_from_slice(&[0, 0]);
                 Some(2)
             }
-            // Applied after the status stage (controller law).
+            // The provider holds the address until the status stage.
             SET_ADDRESS => {
-                self.ctl.address_pending = Some((value & 0x7F) as u8);
+                self.ep.set_address((value & 0x7F) as u8);
                 Some(0)
             }
             SET_CONFIGURATION => match value {
@@ -386,9 +384,6 @@ impl<E: Endpoints> Pipe<E> {
                 }
                 Ep0::StatusIn => {
                     self.ep.ep0_in_nak();
-                    if let Some(addr) = self.ctl.address_pending.take() {
-                        self.ep.set_address(addr);
-                    }
                     self.ctl.state = Ep0::Idle;
                 }
                 _ => {}
