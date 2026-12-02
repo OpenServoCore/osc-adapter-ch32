@@ -46,14 +46,17 @@ static BUS: BusCell = BusCell(SyncUnsafeCell::new(None));
 
 pub struct Drivers;
 
-// `SAFETY:` prose in each fn's doc comment is the project convention.
-#[allow(clippy::missing_safety_doc)]
 impl Drivers {
-    /// SAFETY: bringup-only, pre-IRQ; sole writer. Called exactly once,
-    /// after USART3 and the CH3 ring are live - the engine assumes a
-    /// receiving wire from its first poll.
+    /// Installs the bus engine.
+    ///
+    /// # Safety
+    ///
+    /// The caller is bringup, before any IRQ unmasks, and calls this
+    /// exactly once, after USART3 and the CH3 ring are live. The engine
+    /// assumes a receiving wire from its first poll.
     pub unsafe fn install(boot_rate: BaudRate) {
-        // SAFETY: see fn doc.
+        // SAFETY: bringup runs before any IRQ unmasks, so nothing else
+        // holds the cell.
         let bus = unsafe { &mut *BUS.0.get() };
         debug_assert!(bus.is_none(), "Drivers: bus already installed");
         *bus = Some(HostBus::new(
@@ -61,12 +64,17 @@ impl Drivers {
         ));
     }
 
-    /// SAFETY: bringup installs the bus before any IRQ unmasks; runtime
-    /// `&mut` access is from the engine-level vectors or `with_bus` (see
-    /// `BusCell`).
+    /// Returns the installed bus engine.
+    ///
+    /// # Safety
+    ///
+    /// The bus is installed (bringup does it before any IRQ unmasks). The
+    /// caller is an engine-level vector or `with_bus`, so no other `&mut`
+    /// to the bus is live (see `BusCell`).
     #[inline(always)]
     pub unsafe fn bus() -> &'static mut Bus {
-        // SAFETY: see fn doc.
+        // SAFETY: the caller is an engine-level vector or `with_bus` (see
+        // `BusCell`), so this is the only live `&mut`.
         let cell = unsafe { &mut *BUS.0.get() };
         debug_assert!(cell.is_some(), "Drivers::bus() before install");
         // SAFETY: bringup ensures Some before any IRQ fires.

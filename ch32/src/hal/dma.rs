@@ -47,8 +47,9 @@ pub fn configure(ch: Channel, cfg: &Config, paddr: u32, maddr: u32, count: u16) 
     });
 }
 
-// SAFETY: CH2 is touched from MAIN (engine send) and the release path; CS
-// keeps the EN RMW atomic. CH1/CH3/CH7 are armed once at bringup.
+// CH2 is switched from MAIN (engine send) and from the release path. The
+// critical section keeps the EN read-modify-write atomic. CH1, CH3 and CH7
+// are armed once at bringup.
 #[inline(always)]
 pub fn enable(ch: Channel) {
     let n = (ch as u8 - 1) as usize;

@@ -625,8 +625,8 @@ impl<P: Providers> HostBus<P> {
             return;
         }
         let Some(plan) = self.plan else {
-            // SAFETY-net: a plan always exists while Transmitting; releasing
-            // the wire beats wedging it if the invariant ever breaks.
+            // A plan always exists while Transmitting. Should that ever
+            // break, the wire is released so the bus is not left claimed.
             self.tx.release();
             self.finish(Outcome::Sent);
             return;

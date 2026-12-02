@@ -18,11 +18,11 @@ use crate::runtime::Drivers;
 /// Break marking preempts everything else.
 const BREAK_LEVEL: u8 = 0x00;
 /// The engine's level: the IPRIOR preemption bit set.
-pub const ENGINE_LEVEL: u8 = 0x80;
+pub(crate) const ENGINE_LEVEL: u8 = 0x80;
 
 /// Unmask the transport IRQs. Called once during bringup, after
 /// `Drivers::install`.
-pub fn install_irqs() {
+pub(crate) fn install_irqs() {
     pfic::enable_preemption();
     pfic::set_priority(pfic::Interrupt::USART3 as usize, BREAK_LEVEL);
     pfic::set_priority(pfic::SYSTICK_IRQ, ENGINE_LEVEL);
@@ -50,12 +50,10 @@ pub fn on_usart3() {
 }
 
 /// Core software interrupt - the TX arm drained (pended by `on_usart3`).
-///
-/// SAFETY: the bus is installed before this vector unmasks; it shares the
-/// engine level with SysTick, so no concurrent `&mut` exists.
 pub fn on_software() {
     // The engine re-arms (TCIE back on) or releases inside.
-    // SAFETY: see fn doc.
+    // SAFETY: the bus is installed before this vector unmasks. The vector
+    // shares the engine level with SysTick, so no concurrent `&mut` exists.
     unsafe { Drivers::bus() }.on_tx_complete();
 }
 
@@ -63,12 +61,11 @@ pub fn on_software() {
 /// hold, pacing gap) or a `pend_systick` late-arm wake. CNTIF is cleared
 /// first: a body that returns without re-arming must not re-fire on the
 /// stale latch.
-///
-/// SAFETY: shares the engine level with the software interrupt; see
-/// `on_software`.
 pub fn on_systick() {
     systick::clear_match();
-    // SAFETY: see fn doc.
+    // SAFETY: the bus is installed before this vector unmasks. The vector
+    // shares the engine level with the software interrupt, so no concurrent
+    // `&mut` exists.
     unsafe { Drivers::bus() }.on_deadline();
 }
 

@@ -680,24 +680,29 @@ static CELLS: Cells = Cells {
 pub struct Drivers;
 
 impl Drivers {
-    /// SAFETY: bringup-only, pre-IRQ; sole writer. Must be called exactly once.
+    /// # Safety
+    ///
+    /// Bringup-only, before any IRQ unmasks, and called exactly once.
     pub unsafe fn install(/* construction args */) {
-        // SAFETY: see fn doc.
+        // SAFETY: no IRQ runs yet, so nothing else holds the cell.
         let top = unsafe { &mut *CELLS.top.get() };
         debug_assert!(top.is_none(), "Drivers: top already installed");
         *top = Some(Top::new(/* args */));
 
-        // SAFETY: see fn doc.
+        // SAFETY: as above.
         let aux = unsafe { &mut *CELLS.aux.get() };
         debug_assert!(aux.is_none(), "Drivers: aux already installed");
         *aux = Some(Aux::new(/* args */));
     }
 
-    /// SAFETY: bringup installs `top` before any ISR runs; access follows
-    /// the driver's IRQ-priority contract documented at the call site.
+    /// # Safety
+    ///
+    /// Bringup installs `top` before any ISR runs. Access follows the
+    /// driver's IRQ-priority contract documented at the call site.
     #[inline(always)]
     pub unsafe fn top() -> &'static mut Top {
-        // SAFETY: see fn doc.
+        // SAFETY: the caller follows the IRQ-priority contract, so this is
+        // the only live `&mut`.
         let cell = unsafe { &mut *CELLS.top.get() };
         debug_assert!(cell.is_some(), "Drivers::top() before install");
         // SAFETY: bringup ensures Some before any ISR fires.
@@ -725,7 +730,7 @@ The discipline beyond install depends on the runtime model. For a no-RTOS firmwa
 
 Every `unsafe { Drivers::foo() }` site is making a contract claim. The discipline is:
 
-1. State the contract once, in the accessor's `SAFETY:` doc comment.
+1. State the contract once, in the accessor's `# Safety` doc section.
 2. Site-level comments only when the call site deviates from the default discipline.
 3. Restrict all mutation to driver methods (no raw field access from outside).
 
@@ -748,8 +753,11 @@ The provider facade mirrors the driver registry, but for *hardware setup* rather
 pub struct Provider;
 
 impl Provider {
-    /// SAFETY: bringup-only, called exactly once before Drivers::install.
-    /// Sets up hardware; does NOT enable IRQs.
+    /// Sets up hardware. Does NOT enable IRQs.
+    ///
+    /// # Safety
+    ///
+    /// Bringup-only, called exactly once before `Drivers::install`.
     pub unsafe fn init(/* wiring, defaults */) {
         // System providers - chip-wide preconditions
         clocks::Clocks::init();
@@ -765,8 +773,10 @@ impl Provider {
         // inside Drivers::install, not here.
     }
 
-    /// SAFETY: call AFTER Drivers::install. Cells must be populated before
-    /// any vector unmasks.
+    /// # Safety
+    ///
+    /// Called AFTER `Drivers::install`. Cells must be populated before any
+    /// vector unmasks.
     pub unsafe fn enable_irqs() {
         dma_ring::DmaRing::enable_irq();
         usart_baud::UsartBaud::enable_irq();

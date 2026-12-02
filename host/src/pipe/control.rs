@@ -9,7 +9,9 @@
 
 use osc_adapter_link::usb::{PID, VID};
 
-pub(super) const EP0_MPS: usize = 64;
+/// Endpoint 0 packet size, and the size of the provider's endpoint 0
+/// buffer.
+pub const EP0_MPS: usize = 64;
 pub(super) const BULK_MPS_HS: usize = 512;
 pub(super) const BULK_MPS_FS: usize = 64;
 
