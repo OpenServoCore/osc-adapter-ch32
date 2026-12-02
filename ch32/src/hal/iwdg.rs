@@ -23,7 +23,9 @@ const UPDATE_SPINS: u32 = 100_000;
 /// Nominal LSI rate (RM sec 3.3.3).
 pub const LSI_HZ: u32 = 40_000;
 
-/// PR field encodings (RM sec 7.3.2): divisor = 4 << PR.
+/// PR field encodings (RM sec 7.3.2): divisor = 4 << PR. The whole table,
+/// though the watchdog period uses one row.
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 #[repr(u16)]
 pub enum Prescaler {

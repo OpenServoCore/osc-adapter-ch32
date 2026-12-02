@@ -16,6 +16,6 @@
 #[cfg(feature = "tinymem")]
 use tinymem as _;
 
-pub mod hal;
+pub(crate) mod hal;
 pub(crate) mod providers;
 pub mod runtime;

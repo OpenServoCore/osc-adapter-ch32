@@ -9,14 +9,23 @@
 //! needed (with RE off nothing latches, and the receiver resyncs cleanly on
 //! an idle wire at re-enable).
 
-use ch32_metapac::USART3;
+use ch32_metapac::{GPIOB, USART3};
 use osc_host::traits;
 
+use crate::hal::gpio::{self, PinMode};
 use crate::hal::{dma, usart};
-use crate::providers::pins;
+use crate::providers::pins::BUS_PIN;
 
 /// Production binding to PB10 drive + USART3 break/TCIE + DMA1_CH2.
 pub struct TxWire;
+
+impl TxWire {
+    /// Attaches the bus pin. Call only after the USART is enabled
+    /// (`UsartBaud::init`).
+    pub fn init() {
+        bus_attach();
+    }
+}
 
 impl traits::TxWire for TxWire {
     fn claim(&mut self) {
@@ -55,13 +64,31 @@ impl traits::TxWire for TxWire {
     }
 
     fn hold_low(&mut self) {
-        pins::bus_hold_low();
+        bus_hold_low();
     }
 
     fn release(&mut self) {
-        pins::bus_attach();
+        bus_attach();
         usart::set_tc_irq(USART3, false);
         dma::disable(dma::Channel::CH2);
         usart::set_re(USART3, true);
     }
+}
+
+/// The bus pin joins the USART for good: AF open-drain (RM sec 18.5), the
+/// pull-up at the bus root sets every rising edge. Call only after the
+/// USART is enabled: an AF pin follows the USART's TX output, which idles
+/// at mark only once UE and TE are set.
+#[inline]
+fn bus_attach() {
+    gpio::set_level(GPIOB, BUS_PIN, true);
+    gpio::configure(GPIOB, BUS_PIN, PinMode::AF_OPEN_DRAIN_50MHZ);
+}
+
+/// Rescue pulse: the pin leaves the USART and sinks the line directly;
+/// [`bus_attach`] ends it.
+#[inline]
+fn bus_hold_low() {
+    gpio::set_level(GPIOB, BUS_PIN, false);
+    gpio::configure(GPIOB, BUS_PIN, PinMode::OUTPUT_OD_50MHZ);
 }

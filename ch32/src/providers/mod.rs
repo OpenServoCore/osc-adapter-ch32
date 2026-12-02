@@ -1,11 +1,13 @@
-//! Provider layer - implements the engine-owned `osc_host::traits`
-//! interfaces over HAL primitives, plus the two system providers (clocks,
-//! pins) called once from bringup.
+//! Provider layer - implements the `osc_host::traits` interfaces over HAL
+//! primitives, plus the system providers: clocks and pins, called once from
+//! bringup, and the loader, called once to leave for it.
 
 pub mod clocks;
 pub mod deadline;
+pub mod digital_out;
 #[cfg_attr(not(feature = "bench"), path = "edges_stub.rs")]
 pub mod edges;
+pub mod loader;
 pub mod pins;
 pub mod ring;
 pub mod tx_wire;

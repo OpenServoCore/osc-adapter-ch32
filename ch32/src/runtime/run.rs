@@ -7,13 +7,15 @@ use osc_adapter_link::record::{
     PHASE_PUMP, PHASE_USB_POLL, PHASE_USB_TX,
 };
 use osc_host::link::{AdapterRequest, LinkServer, RecordSink};
-use osc_host::traits::tick_reached;
+use osc_host::traits::{DigitalOut as _, Level, tick_reached};
 
 use crate::hal::{iwdg, pfic, systick};
+use crate::providers::digital_out::DigitalOut;
 use crate::providers::edges::Edges;
-use crate::providers::pins;
+use crate::providers::loader::Loader;
+use crate::providers::pins::{self, LED_ON, RAIL_ON};
 use crate::providers::ring::RxRing;
-use crate::runtime::{Drivers, crash, iap, init, usb::UsbDevice};
+use crate::runtime::{Drivers, crash, init, usb::UsbDevice};
 
 /// Outbound record staging between the sans-io server and USB IN packets.
 /// Sized so a whole RX ring of statuses fits; the pump gate below keeps
@@ -103,9 +105,13 @@ impl RecordSink for TxQueue {
 
 /// Bring the adapter up and serve forever.
 pub fn run() -> ! {
+    let mut led = pins::led();
+    let mut rail_3v3 = pins::rail_3v3();
+    let mut rail_5v = pins::rail_5v();
+
     if !init::bringup() {
         crash::note_hse_fail();
-        fail_blink();
+        fail_blink(&mut led);
     }
 
     let mut usb = UsbDevice::new();
@@ -150,11 +156,11 @@ pub fn run() -> ! {
             Some(AdapterRequest::EnterBootloader) => {
                 crash::phase(PHASE_ADAPTER_REQ);
                 flush_pipe(&mut usb, &mut txq, zlp_owed);
-                iap::enter_bootloader();
+                Loader::enter();
             }
             Some(AdapterRequest::SetRails { v3v3, v5 }) => {
-                pins::rail_3v3(v3v3);
-                pins::rail_5v(v5);
+                rail_3v3.set(level(v3v3, RAIL_ON));
+                rail_5v.set(level(v5, RAIL_ON));
             }
             None => {}
         }
@@ -176,8 +182,13 @@ pub fn run() -> ! {
         {
             led_until = None;
         }
-        pins::led(led_until.is_some());
+        led.set(level(led_until.is_some(), LED_ON));
     }
+}
+
+/// Returns the level that drives an output active at `active` to `on`.
+fn level(on: bool, active: Level) -> Level {
+    if on { active } else { active.inverted() }
 }
 
 /// One IN packet off the queue; returns whether the burst still owes a
@@ -218,12 +229,12 @@ fn flush_pipe(usb: &mut UsbDevice, txq: &mut TxQueue, mut zlp_owed: bool) {
 /// resets if it never does (the record counts the attempts). Timing runs
 /// off whatever clock the loader left (visibly wrong scale is fine, the
 /// pattern is the signal); the watchdog, already running, backstops it.
-fn fail_blink() -> ! {
+fn fail_blink(led: &mut DigitalOut) -> ! {
     for _ in 0..3 {
         blink_delay(120_000);
-        pins::led(true);
+        led.set(LED_ON);
         blink_delay(120_000);
-        pins::led(false);
+        led.set(LED_ON.inverted());
     }
     blink_delay(800_000);
     pfic::software_reset()

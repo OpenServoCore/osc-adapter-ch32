@@ -8,10 +8,11 @@
 use core::cell::SyncUnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use ch32_metapac::USART3;
 use osc_host::traits;
 use osc_protocol::wire;
 
-use crate::hal::dma;
+use crate::hal::{dma, usart};
 
 /// Power of two exceeding the 258 B max frame with polling margin
 /// (trait contract) - and past a full ENUM collect burst.
@@ -38,10 +39,27 @@ static PROGRESS: SyncUnsafeCell<Progress> = SyncUnsafeCell::new(Progress { pos: 
 pub struct RxRing;
 
 impl RxRing {
-    pub const LEN: usize = RING_LEN;
+    /// Arms CH3 once, circular over the ring. Call after `UsartBaud::init`.
+    pub fn init() {
+        dma::configure(
+            dma::Channel::CH3,
+            &dma::Config {
+                dir: dma::Dir::FROMPERIPHERAL,
+                circ: true,
+                minc: true,
+                // RX outranks the TX arm so an inbound byte's drain is never
+                // deferred behind a TX burst (the arbiter preempts per-beat).
+                pl: dma::Pl::VERYHIGH,
+                size: dma::Size::BITS8,
+            },
+            usart::data_addr(USART3),
+            Self::base_addr(),
+            RING_LEN as u16,
+        );
+        dma::enable(dma::Channel::CH3);
+    }
 
-    /// Ring base for the CH3 arm in `runtime::init`.
-    pub fn base_addr() -> u32 {
+    fn base_addr() -> u32 {
         // SAFETY: address-of a `'static` cell; stable for the whole program
         // and only handed to the DMA controller.
         unsafe { (*RING.get()).as_ptr() as u32 }

@@ -12,6 +12,14 @@ use crate::hal::usart;
 /// Production binding to USART3's BRR register.
 pub struct UsartBaud;
 
+impl UsartBaud {
+    /// Brings USART3 up at `boot`: break detection, both directions, both
+    /// DMA requests. The TX wire and the RX ring arm on top of it.
+    pub fn init(boot: BaudRate) {
+        usart::init_host(USART3, brr_for(boot));
+    }
+}
+
 impl osc_host::traits::UsartBaud for UsartBaud {
     #[inline]
     fn apply(&mut self, baud: BaudRate) {

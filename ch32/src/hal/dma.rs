@@ -11,12 +11,14 @@ pub use ch32_metapac::dma::vals::{Dir, Pl, Size};
 #[repr(u8)]
 pub enum Channel {
     /// TIM2_CH3 capture ring (wire falling edges).
+    #[cfg(feature = "bench")]
     CH1 = 1,
     /// USART3_TX arm.
     CH2 = 2,
     /// USART3_RX ring.
     CH3 = 3,
     /// TIM2_CH4 capture ring (wire rising edges).
+    #[cfg(feature = "bench")]
     CH7 = 7,
 }
 

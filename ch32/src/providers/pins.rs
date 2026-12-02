@@ -30,7 +30,10 @@
 
 use ch32_metapac::{GPIOA, GPIOB, GPIOC};
 
+use osc_host::traits::Level;
+
 use crate::hal::gpio::{self, PinMode};
+use crate::providers::digital_out::DigitalOut;
 
 pub const BUS_PIN: usize = 10; // PB10
 
@@ -56,36 +59,23 @@ impl Pins {
     }
 }
 
-#[inline]
-pub fn led(on: bool) {
-    gpio::set_level(GPIOC, 9, !on);
+/// PC9, the blue LED, lit at [`LED_ON`].
+pub const fn led() -> DigitalOut {
+    DigitalOut::new(GPIOC, 9)
 }
 
-/// DUT 3V3 rail (CH217K U4 EN, ACTIVE LOW - bench-measured).
-pub fn rail_3v3(on: bool) {
-    gpio::set_level(GPIOA, 5, !on);
+pub const LED_ON: Level = Level::Low;
+
+/// PA5, the DUT 3V3 rail (CH217K U4 EN, bench-measured), on at [`RAIL_ON`].
+pub const fn rail_3v3() -> DigitalOut {
+    DigitalOut::new(GPIOA, 5)
 }
 
-/// 5V header rail (CH217K U3 EN = PB12, ACTIVE LOW - bench-verified by
-/// fleet power-cycle: off = ping timeout, on = ping complete).
-pub fn rail_5v(on: bool) {
-    gpio::set_level(GPIOB, 12, !on);
+/// PB12, the 5V header rail (CH217K U3 EN), on at [`RAIL_ON`]. Bench-verified
+/// by fleet power-cycle: off = ping timeout, on = ping complete.
+pub const fn rail_5v() -> DigitalOut {
+    DigitalOut::new(GPIOB, 12)
 }
 
-/// The bus pin joins the USART for good: AF open-drain (RM sec 18.5), the
-/// pull-up at the bus root sets every rising edge. Call only after the
-/// USART is enabled: an AF pin follows the USART's TX output, which idles
-/// at mark only once UE and TE are set.
-#[inline]
-pub fn bus_attach() {
-    gpio::set_level(GPIOB, BUS_PIN, true);
-    gpio::configure(GPIOB, BUS_PIN, PinMode::AF_OPEN_DRAIN_50MHZ);
-}
-
-/// Rescue pulse: the pin leaves the USART and sinks the line directly;
-/// [`bus_attach`] ends it.
-#[inline]
-pub fn bus_hold_low() {
-    gpio::set_level(GPIOB, BUS_PIN, false);
-    gpio::configure(GPIOB, BUS_PIN, PinMode::OUTPUT_OD_50MHZ);
-}
+/// Both rail enables are active low.
+pub const RAIL_ON: Level = Level::Low;
