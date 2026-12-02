@@ -27,6 +27,7 @@ use core::ops::Range;
 
 use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
 
+use crate::link::MAX_REQUEST;
 use crate::traits::{Endpoints, UsbEvent};
 
 use control::{BULK_MPS_FS, BULK_MPS_HS, Control, Ep0, MS_VENDOR_CODE};
@@ -82,6 +83,12 @@ impl<E: Endpoints> Pipe<E> {
     /// Panics if `identity` asks for more than 500 mA, or its serial number
     /// is longer than [`SERIAL_MAX`] bytes.
     pub fn new(ep: E, identity: &Identity) -> Self {
+        const {
+            assert!(E::PACKET_ALIGN.is_power_of_two() && E::PACKET_ALIGN <= IN_QUEUE_LEN);
+            // The start of a request (shorter than a whole one), the pad
+            // ahead of it and one high-speed packet fit from the base.
+            assert!(MAX_REQUEST - 1 + (E::PACKET_ALIGN - 1) + BULK_MPS_HS <= REQUEST_BUFFER_LEN);
+        }
         Self {
             ep,
             ctl: Control::new(identity),
@@ -148,7 +155,7 @@ impl<E: Endpoints> Pipe<E> {
     /// Lets the OUT endpoint accept once there is room clear of the frame
     /// the bus sends from.
     fn try_accept(&mut self) -> bool {
-        let Some((at, moved)) = self.out.settle(self.mps()) else {
+        let Some((at, moved)) = self.out.settle(self.mps(), E::PACKET_ALIGN) else {
             return false;
         };
         if let Some(m) = moved {
@@ -177,7 +184,7 @@ impl<E: Endpoints> Pipe<E> {
     pub fn send_packet(&mut self) {
         debug_assert!(self.tx_ready());
         let mps = self.mps();
-        let (at, n) = self.queue.take_packet(mps);
+        let (at, n) = self.queue.take_packet(mps, E::PACKET_ALIGN);
         self.ep.in_send(at, n, self.tx_tog);
         self.tx_busy = true;
         self.zlp_owed = owes_zlp(n, mps, !self.queue.has_unsent());
@@ -410,7 +417,7 @@ impl<E: Endpoints> Pipe<E> {
                 }
                 self.rx_tog = !self.rx_tog;
                 let mps = self.mps();
-                let at = self.out.on_packet(len, mps);
+                let at = self.out.on_packet(len, mps, E::PACKET_ALIGN);
                 self.ep.out_park(at, self.rx_tog);
             }
             _ => {}
@@ -437,7 +444,7 @@ impl<E: Endpoints> Pipe<E> {
         self.start_session();
         // The OUT endpoint may be accepting: it parks before its address
         // moves.
-        let at = self.out.park_room(self.mps());
+        let at = self.out.park_room(self.mps(), E::PACKET_ALIGN);
         self.ep.out_park(at, self.rx_tog);
         self.try_accept();
     }
@@ -451,7 +458,7 @@ impl<E: Endpoints> Pipe<E> {
     /// request.
     fn accept_or_park(&mut self) {
         if !self.try_accept() {
-            let at = self.out.park_room(self.mps());
+            let at = self.out.park_room(self.mps(), E::PACKET_ALIGN);
             self.ep.out_park(at, self.rx_tog);
         }
     }

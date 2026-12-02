@@ -118,6 +118,9 @@ impl Endpoints {
 
 impl traits::Endpoints for Endpoints {
     const HIGH_SPEED_CAPABLE: bool = true;
+    /// The endpoint DMA addresses are word-aligned (RM sec 22.2.2.5 for IN,
+    /// sec 22.2.2.6 for OUT).
+    const PACKET_ALIGN: usize = 4;
 
     fn next_event(&mut self) -> Option<UsbEvent> {
         let r = regs();

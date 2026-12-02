@@ -94,17 +94,17 @@ impl InQueue {
     }
 
     /// Arms the next packet of at most `mps` bytes: returns its storage
-    /// offset and length. A packet stops at the mark, so it may be short
-    /// with records still queued behind it.
-    pub(super) fn take_packet(&mut self, mps: usize) -> (usize, usize) {
+    /// offset, a multiple of `align`, and its length. A packet stops at the
+    /// mark, so it may be short with records still queued behind it.
+    pub(super) fn take_packet(&mut self, mps: usize, align: usize) -> (usize, usize) {
         let end = self.mark.unwrap_or(self.tail);
         let n = end.wrapping_sub(self.sent).min(mps);
         let at = self.sent % CAP;
         self.sent = self.sent.wrapping_add(n);
         if n < mps && self.sent == self.tail {
-            // The next packet starts on a word (RM sec 22.2.2.5). Full
-            // packets keep that, and a short one drained the queue.
-            self.tail = self.tail.next_multiple_of(4);
+            // The next packet starts aligned. Full packets keep that, and a
+            // short one drained the queue.
+            self.tail = self.tail.next_multiple_of(align);
             self.sent = self.tail;
         }
         self.pass_mark();
@@ -158,6 +158,8 @@ mod tests {
 
     use super::*;
 
+    const ALIGN: usize = 4;
+
     struct Q {
         q: InQueue,
         storage: Vec<u8>,
@@ -182,7 +184,7 @@ mod tests {
 
         /// Arms one packet, the host takes it at once.
         fn packet(&mut self, mps: usize) -> Vec<u8> {
-            let (at, n) = self.q.take_packet(mps);
+            let (at, n) = self.q.take_packet(mps, ALIGN);
             let bytes = self.storage[at..at + n].to_vec();
             self.q.on_sent();
             bytes
@@ -203,7 +205,7 @@ mod tests {
     fn a_cleared_queue_starts_at_the_base() {
         let mut q = Q::new();
         assert!(q.record(&[0xAA; 100]));
-        q.q.take_packet(64);
+        q.q.take_packet(64, ALIGN);
         q.q.clear();
         assert!(!q.q.has_unsent());
         assert!(q.record(&[1, 2, 3]));
@@ -214,10 +216,10 @@ mod tests {
     fn a_short_packet_moves_the_write_position_to_a_word() {
         let mut q = Q::new();
         q.record(&[1; 7]);
-        let (at, n) = q.q.take_packet(64);
+        let (at, n) = q.q.take_packet(64, ALIGN);
         assert_eq!((at, n), (0, 7));
         q.record(&[2; 5]);
-        assert_eq!(q.q.take_packet(64), (8, 5), "one byte skipped");
+        assert_eq!(q.q.take_packet(64, ALIGN), (8, 5), "one byte skipped");
     }
 
     #[test]
@@ -226,6 +228,10 @@ mod tests {
         q.record(&[1; 70]);
         q.packet(64);
         q.packet(64);
-        assert_eq!(q.q.take_packet(64), (0, 0), "nothing queued, at the base");
+        assert_eq!(
+            q.q.take_packet(64, ALIGN),
+            (0, 0),
+            "nothing queued, at the base"
+        );
     }
 }

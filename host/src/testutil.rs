@@ -674,11 +674,12 @@ impl<const HS: bool> FakeEndpoints<HS> {
         self.0.out.borrow().accepting
     }
 
-    /// An OUT address is a word (RM sec 22.2.2.6) with a packet of room
+    /// An OUT address is aligned with a packet of room
     /// behind it inside the buffer, clear of the frame on the wire and of
     /// the bytes last reported held.
     fn check_out_offset(&self, offset: usize) {
-        assert_eq!(offset % 4, 0, "an OUT address off a word: {offset}");
+        let align = <Self as traits::Endpoints>::PACKET_ALIGN;
+        assert_eq!(offset % align, 0, "an OUT address off alignment: {offset}");
         let room = offset..offset + self.mps();
         assert!(
             room.end <= REQUEST_BUFFER_LEN,
@@ -756,6 +757,7 @@ impl<const HS: bool> FakeEndpoints<HS> {
 
 impl<const HS: bool> traits::Endpoints for FakeEndpoints<HS> {
     const HIGH_SPEED_CAPABLE: bool = HS;
+    const PACKET_ALIGN: usize = 4;
 
     fn next_event(&mut self) -> Option<UsbEvent> {
         // A transfer flag set beside another is served first, unless the
@@ -851,7 +853,7 @@ impl<const HS: bool> traits::Endpoints for FakeEndpoints<HS> {
         let mps = if self.0.high_speed.get() { 512 } else { 64 };
         assert!(self.0.bulk_open.get(), "an IN packet on a closed bulk pair");
         assert!(len <= mps, "a packet of {len} bytes at {mps}");
-        assert_eq!(offset % 4, 0, "a packet starts on a word (RM sec 22.2.2.5)");
+        assert_eq!(offset % Self::PACKET_ALIGN, 0, "an IN packet off alignment");
         assert!(
             self.0.armed.borrow().is_none(),
             "a packet already in flight"
