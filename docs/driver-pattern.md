@@ -89,18 +89,18 @@ The four-layer split is a module convention inside a single firmware crate, and 
                             depends on <project>-core, <project>-drivers, <chip-family>-metapac
                             chip-variant feature flags forward to <chip-family>-metapac
 boards/<board>            ← binary entry point
-                            holds board.toml + main()
+                            holds main() and the memory layout
                             depends on <chip-family>, pins one chip-variant feature flag
 ```
 
 Two crate-level properties fall out:
 
 - **The driver crate is a pure library.** `<project>-drivers` defines driver types and their trait surfaces - nothing else. No registry, no concrete instances, no bringup. Drivers stay generic over their trait bounds; the crate has no HAL dependency to import. Chip-agnosticity becomes a `cargo build` invariant.
-- **The chip-family crate is the orchestration crate.** It holds *everything* that composes the system: HAL primitives, trait impls (providers), trait impls for core (services), the driver registry (`Drivers` struct holding concrete instances like `ServoBus<V006Providers>`), the bringup sequence, and the ISR vector binding. sec 2.5 covers its internal layout.
+- **The chip-family crate is the orchestration crate.** It holds *everything* that composes the system: HAL primitives, trait impls (providers), trait impls for core (services), the driver registry (`Drivers` struct holding concrete instances like `HostBus<LinkEProviders>`), the bringup sequence, and the ISR vector binding. sec 2.5 covers its internal layout.
 
 The consumer-owned-interface rule (sec 5.1) carries across crate boundaries: **driver traits live in `<project>-drivers`, not in `<chip-family>`.** Providers in `<chip-family>` import the trait from `<project>-drivers` and implement it over local HAL primitives. This is cross-crate dependency-inversion - the lower-level crate depends on the higher-level crate's interface.
 
-The driver registry stays chip-side rather than in `<project>-drivers`. Its fields are concrete chip-side instantiations (`bus: ServoBus<V006Providers>`, `stat_led: Led<DigitalOut, Monotonic>`); putting the registry in the driver crate would either force a circular dependency (driver crate names chip-side types) or force generic-parameter explosion (every accessor signature carries the full provider set). Letting the orchestration crate own its registry is honest: each chip family has its own bag of concrete driver instances, and that bag belongs with the chip.
+The driver registry stays chip-side rather than in `<project>-drivers`. Its cells hold concrete chip-side instantiations (in `osc-host-ch32`, the one cell holds `HostBus<LinkEProviders>`, and `Pipe<Endpoints>` and `Led<DigitalOut>` are locals of the main loop, because no ISR reaches them); putting the registry in the driver crate would either force a circular dependency (driver crate names chip-side types) or force generic-parameter explosion (every accessor signature carries the full provider set). Letting the orchestration crate own its registry is honest: each chip family has its own bag of concrete driver instances, and that bag belongs with the chip.
 
 A second chip family is a new sibling orchestration crate with the same shape - its own HAL, its own providers, its own registry, its own bringup. `<project>-drivers` and `<project>-core` are unchanged. Board binaries select chip family by depending on the corresponding orchestration crate.
 
@@ -113,42 +113,29 @@ The split is mechanical once the role-shaped provider convention is in place. Th
 
 ### 2.5 Internal layout of the orchestration crate
 
-Within the chip-family orchestration crate, files organize into five top-level modules. The split mirrors the conceptual layer model but adds explicit homes for things the layer model leaves implicit (declarative config, orchestration glue):
+Within the chip-family orchestration crate, files organize into top-level modules by shape. The split mirrors the conceptual layer model but adds an explicit home for the orchestration glue the layer model leaves implicit. `osc-host-ch32` has three. It has no service module (sec 7), because the link server of `osc-host` takes the engine as `&mut HostBus<P>` and no protocol-side trait sits between them:
 
 | Module | Shape | Contents | Reads from |
 | --- | --- | --- | --- |
-| `hal/` | Foundation | Peripheral IP primitives (register dance); chip-family type enums (`Pin`, `UsartMapping`, `Tim1Mapping`, `Tim2Mapping`) - values may be chip-variant-routed | - |
-| `cfg/` | Declarative | Board-wiring schema struct (`BoardWiring { drv_en: DrvEn, ... }`) - types only, no concrete values | `hal/` types |
-| `providers/` | Impl (driver-facing) | Role-shaped impls of `<project>-drivers` traits | `hal/`, `cfg/` |
-| `services/` | Impl (core-facing) | Impls of `<project>-core` traits | `runtime::registry` |
-| `runtime/` | Orchestration | `registry.rs` (Drivers struct + facade), `init.rs` (bringup sequence), `isr.rs` (handler bodies + `install_isrs!` macro) | All of the above |
+| `hal/` | Foundation | Peripheral IP primitives (register access) of the CH32V305: `dma`, `gpio`, `pfic`, `systick`, `usart`, `usbhs` and the rest | - |
+| `providers/` | Impl (driver-facing) | Role-shaped impls of the `osc_host::traits` interfaces (`ring`, `deadline`, `tx_wire`, `usart_baud`, `frame_store`, `endpoints`, `digital_out`, `edges`) and the system providers (`clocks`, `pins`, `loader`) | `hal/` |
+| `runtime/` | Orchestration | `registry.rs` (`Drivers` and the provider bundle `LinkEProviders`), `init.rs` (bringup sequence), `isr.rs` (handler bodies + `install_isrs!` macro), `run.rs` (main loop), `trap.rs` and `crash.rs` (vector-table backstops and the crash record) | All of the above |
 
 Dependency flow (within the crate):
 
 ```
-hal ──┐
-cfg ──┴── providers ──┐
-                       ├── runtime::registry ── runtime::init
-                       │                         runtime::isr
-                       │
-                       └── services
+hal ── providers ── runtime::registry ── runtime::init
+                                          runtime::isr
+                                          runtime::run
 ```
 
 The split rests on three observations:
 
-- **Two shapes, cleanly separated.** Providers and services are *impls* - consumer-owned-interface fulfillment, just for different consumer crates (drivers and core respectively). Registry / init / isr are *orchestrators* - they hold, sequence, or dispatch concrete instances. The shapes don't mix in one file: a provider file impls a trait for any consumer; an ISR file names a specific driver to dispatch to.
-- **Wiring schema is chip-family-shaped; wiring values are board-shaped.** The `BoardWiring` struct definition lives in `cfg/` because its fields are typed with chip-family enums (`Pin`, `UsartMapping`, …) - the schema varies by chip variant. The concrete values (which physical pin? which ADC channel?) live in the board's `board.toml`, which the board binary hands to `run!` as a `BoardConfig` literal. The pins the chip and the board's schematic fix together (the bus USART's remap, the motor timer's channels, the STAT pin) are constants in `cfg/chip.rs`.
-- **ISRs are peripheral-driver bindings, not role-shaped.** A handler names a specific peripheral *and* a specific dispatch target - that pairing is a one-off binding, not a reusable role. So ISRs live in `runtime/isr.rs` (alongside `install_isrs!`) rather than in provider files. A provider file impls `RxRing` for any consumer; the ISR file names "USART1 dispatches to `ServoBus` specifically." The target can also be a provider module when no driver logic is involved - "TIM2's update asks `break_wake::BreakWake::service` whether the low was a break" is pure chip-side timer bookkeeping the driver only hears as `on_break`.
+- **Two shapes, cleanly separated.** Providers are *impls* - consumer-owned-interface fulfillment for the driver crate (`osc-host`). Registry / init / isr / run are *orchestrators* - they hold, sequence, or dispatch concrete instances. The shapes don't mix in one file: a provider file impls a trait for any consumer; an ISR file names a specific driver to dispatch to.
+- **One chip, one board, so the pin map is constants.** `providers/pins.rs` holds the pins as constants next to their rules. A crate that serves several boards would move the pin choices into a wiring schema typed with the HAL's pin types, with the values supplied by each board.
+- **ISRs are peripheral-driver bindings, not role-shaped.** A handler names a specific peripheral *and* a specific dispatch target - that pairing is a one-off binding, not a reusable role. So ISRs live in `runtime/isr.rs` (alongside `install_isrs!`) rather than in provider files. A provider file impls `Deadline` for any consumer; the ISR file names "SysTick dispatches to `HostBus::on_deadline` specifically." The target can also be a provider module when no driver logic is involved. The USART3 vector's break detection calls `RxRing::mark_break`, which records where the break lies in the receive ring. That is chip-side bookkeeping, and the engine only sees it as break positions in the ring.
 
-**Chip-variant routing** uses the same cfg-routing pattern at three layers:
-
-```
-hal/types.rs              - cfg-routed enum bodies per package (V006P8U6, V006E8U6, V307VCT6 …)
-cfg/board_wiring.rs       - cfg-routed schema (different chips support different fields)
-providers/<role>.rs       - cfg-routed impl (different chips need different register writes)
-```
-
-A single-variant project uses flat files (`hal/types.rs`, `cfg/board_wiring.rs`, `providers/monotonic.rs`). When a second variant lands, each splits into a sub-directory (`hal/types/{mod,v006p8u6,v307vct6}.rs`, etc.) with cfg-routed re-exports. The pattern is the same at all three layers - one mental model handles every chip-variant axis.
+**Chip-variant routing.** `osc-host-ch32` supports one chip variant, so its files stay flat (`hal/systick.rs`, `providers/deadline.rs`). A second variant splits each file that differs into a sub-directory with cfg-routed re-exports, at the HAL layer (`hal/<peripheral>/v<ip>.rs`) and at the provider layer (`providers/<role>/v<variant>.rs`, sec 5.6). The pattern is the same at both layers - one mental model handles every chip-variant axis.
 
 ### 2.6 The role × abstraction grid (this repository)
 
@@ -468,7 +455,7 @@ Two chips with the same IP for a peripheral can share a HAL file (`hal/timer/v3.
 
 System providers follow the same sub-module pattern when their setup is chip-specific (`provider/clocks/v00x.rs`, `provider/clocks/v30x.rs`). Clock tree, pin alternates, and interrupt-controller base config typically vary more across chips than driver-trait providers do, so multi-chip projects often see system providers sub-moduled first.
 
-The variant-routing pattern extends beyond providers: `hal/types.rs` (chip-family enum bodies) and `cfg/board_wiring.rs` (board-wiring schema fields) follow the same cfg-routing convention. sec 2.5 covers the pattern across all three layers.
+The variant-routing pattern extends beyond providers to the HAL files. sec 2.5 covers it at both layers.
 
 When variant counts grow large enough that the per-chip-family cfg gates become unwieldy - or when chips diverge enough that providers don't usefully share a file - the next step is to split chip families into separate crates. sec 2.4 describes that packaging.
 
@@ -818,7 +805,7 @@ The multi-crate form is preferred where chip-agnosticity actually matters becaus
 Three downstream properties hold under either form:
 
 - **Drivers stay generic** over their trait bounds, so unit tests substitute `Fake` providers without touching driver code.
-- **Chip variants land in providers** (sec 5.6), in `cfg/` (board-wiring schema), and in `hal/types.rs` (chip-family enums) - not in driver bodies. sec 2.5 covers the variant-routing pattern across all three layers.
+- **Chip variants land in providers** (sec 5.6) and in HAL files - not in driver bodies. sec 2.5 covers the variant-routing pattern at both layers.
 - **Bringup carries no chip knowledge of its own.** Its body names which providers exist and the order they init in - not which registers they touch.
 
 **ISR vector bodies** (sec 8) dispatch through `Drivers::*` to driver methods. In the multi-crate form, ISR bodies live in `runtime/isr.rs` inside the orchestration crate and import HAL directly to ack hardware flags (read NDTR, clear HT/TC, sample EXTI pin) - unrestricted within the orchestration crate. In the single-crate form, ISR HAL access is typically routed through a provider method to keep the within-crate rule local. The ISR's job - dispatch to a driver - is the same either way; only the ack code's home differs.

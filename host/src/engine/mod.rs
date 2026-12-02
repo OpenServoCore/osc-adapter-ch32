@@ -237,10 +237,8 @@ const WINDOW_MARGIN_BYTES: u32 = 16;
 /// servo, a SAVE acks 25.7 to 25.9 ms after its request ends and a FACTORY
 /// 30.4 ms, and 50 ms covers both.
 const SLOW_OP_EXTRA_US: u32 = 50_000;
-/// How late after a GREAD's end its slots can be ready: every servo on the
-/// chain works through the same bus backlog, stretched by its control
-/// kernel (protocol sec 5). Sized from the servo's budget
-/// table.
+/// How late after a GREAD's end its slots can be ready: the readiness lag
+/// of protocol sec 6, which a host allows for (protocol sec 7).
 pub const CHAIN_READY_LAG_US: u32 = 5_000;
 /// The slowest rate the engine times, the tinyboot catalog's floor; below
 /// it the byte-time arithmetic leaves u32.
@@ -922,7 +920,8 @@ impl<P: Providers> HostBus<P> {
 
     fn start_tx(&mut self) {
         // Quiet-bus bootstrap: drop anything unconsumed before the TX
-        // window opens (host-side analog of the servo's rule).
+        // window opens. The host schedules the bus, so nothing received
+        // before its own frame can belong to the reply.
         if self.tb.is_some() {
             // tinyboot frames carry no break (link sec 7).
             self.tb_framer.resync(self.ring.written());

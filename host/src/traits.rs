@@ -20,6 +20,10 @@ use osc_servo_abi::baud::BaudRate;
 /// loads `marked` before `written` never sees a mark past `written`. Both
 /// lengths are powers of two; the byte ring exceeds the largest legal
 /// frame (258) with polling margin.
+///
+/// A port places every received break in the byte stream exactly, to the
+/// byte (protocol sec 3.4, sec 7). A receiver that reports a break only as
+/// an event, with no position in the stream, cannot provide this trait.
 pub trait RxRing {
     fn bytes(&self) -> &[u8];
     /// Bytes ever received, wrapping; the low bits index where the next
@@ -35,6 +39,16 @@ pub trait RxRing {
 /// it is the bus's syntonization root (protocol sec 8.3) - so there is no
 /// trim-step constant here. `set` arms the compare; the chip ISR it fires
 /// calls back into the engine's `on_deadline`.
+///
+/// A port supplies two things:
+///
+/// - A whole number of ticks per microsecond, `TICKS_PER_US`. The engine
+///   turns every time it keeps in microseconds into ticks by multiplying
+///   by it.
+/// - A free-running `u32` count over the full range, wrapping from
+///   `u32::MAX` to 0. Ticks are compared by wrapping difference
+///   ([`tick_reached`]), so a narrower hardware counter is extended to 32
+///   bits in software.
 pub trait Deadline {
     const TICKS_PER_US: u32;
     fn now(&self) -> u32;
@@ -101,6 +115,12 @@ pub trait UsartBaud {
 /// re-armed - re-arming mangles captures). Drains
 /// are consumer-paced like the rest of the instrument surface; a ring lap
 /// between drains sets the sticky overflow flag rather than lying.
+///
+/// A port stamps each edge in the [`Deadline`] tick domain. The capture
+/// counter runs at `Deadline::TICKS_PER_US` and is aligned to
+/// [`Deadline::now`], so a stamp is the low 16 bits of `now` at the edge,
+/// give or take a constant offset. A client unwraps the stamps against a
+/// 32-bit `now`.
 ///
 /// Capture-fidelity contract the PC decoder must honor (measured on silicon):
 /// data-region edges are exact; break edges are not captured faithfully

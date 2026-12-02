@@ -9,10 +9,10 @@
 //! device that carries those records, and the LED shows the pipe's
 //! activity.
 //!
-//! The provider traits deliberately mirror the servo shapes without sharing
-//! code: consumer-owned interfaces (driver-pattern sec 5.1) plus the
-//! never-across-columns law outrank DRY - the servo-proven RX design ports
-//! as design, not as a shared crate.
+//! The provider traits in [`traits`] belong to this crate, their consumer
+//! (driver-pattern sec 5.1). No crate is shared with the bus devices,
+//! because the two ends of the bus meet only on the wire (driver-pattern
+//! sec 2.6, grid law 2).
 #![no_std]
 
 #[cfg(test)]

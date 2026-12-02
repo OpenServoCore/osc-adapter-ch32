@@ -1,9 +1,9 @@
-//! Exchange validation + await-shape derivation: the host-direction mirror
-//! of the servo's decode. Every submitted Exchange runs through [`derive`]
-//! before anything touches the wire - this is where "clients cannot emit a
-//! malformed frame" lives. The gate is parse-level validity (exactly what
-//! the servo-side parsers accept); semantic verdicts (id ranges, table
-//! addressing, `limit`) stay the servo's nack, reachable by construction.
+//! Exchange validation + await-shape derivation. Every submitted Exchange
+//! runs through [`derive`] before anything touches the wire - this is where
+//! "clients cannot emit a malformed frame" lives. The gate is parse-level
+//! validity (exactly what the `osc_protocol` request parsers accept).
+//! Semantic verdicts (id ranges, table addressing, `limit`) stay the
+//! servo's nack, reachable by construction.
 
 use osc_protocol::FrameBytes;
 use osc_protocol::frame::{AssignReq, CalReq, EnumReq, MgmtReq, ProfileReq, ReadReq, WriteReq};

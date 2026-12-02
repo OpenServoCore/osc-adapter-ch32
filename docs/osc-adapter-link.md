@@ -291,7 +291,8 @@ the next frame (protocol sec 3.4).
 
 Holds the wire low for at least 1 ms, the rescue pulse (protocol sec
 8.1), then moves the bus to 500000 in the same request: every servo that
-saw the pulse is at that rate now. The rate change carries the same 64
+saw the pulse is at that rate now. The adapter ends the pulse from its
+main loop, so the low lasts 1 ms plus up to one pass of that loop. The rate change carries the same 64
 byte-time quiet as `SET_BUS` (sec 5). The result is an exchange result
 with outcome `SENT`.
 
@@ -409,10 +410,12 @@ are bus requests; edge capture requests are immediate.
 
 - **`WIRE_SEND`**: one break, then the bytes as given. No shape check.
 - **`WIRE_BURST`**: frames back to back, each after its own break.
-- **`WIRE_PULSE`**: the wire held low for `us`, any width. No servo
-  switches to the rescue rate on a pulse shorter than 250 µs, and every
-  servo that sees an unbroken low of 800 µs or more switches (protocol
-  sec 8.1). The adapter's own rate does not change.
+- **`WIRE_PULSE`**: the wire held low for at least `us`, any width. The
+  adapter ends the low from its main loop, so it lasts `us` plus up to one
+  pass of that loop. No servo switches to the rescue rate on a pulse
+  shorter than 250 µs, and every servo that sees an unbroken low of 800 µs
+  or more switches (protocol sec 8.1). The adapter's own rate does not
+  change.
 - **`WIRE_TRAIN`**: an announce frame, then `breaks` bare breaks every
   `gap_us`. The gap need not match the announce: that is how a lying train
   is injected.

@@ -61,8 +61,7 @@ impl Framer {
     }
 
     /// Jump to `written`/`marked`, discarding anything unconsumed. Called
-    /// only when the bus is provably quiet (before a TX window opens) -
-    /// the host-side analog of the servo's bootstrap-only cursor read.
+    /// only when the bus is provably quiet (before a TX window opens).
     pub fn resync(&mut self, written: u32, marked: u32) {
         self.anchor = written;
         self.mark = marked;
