@@ -1,7 +1,7 @@
 //! USBHS controller primitives: block views (the device/host register
-//! files overlay one base) and the SIE bring-up sequence. Endpoint
-//! choreography and the control FSM live in `runtime::usb` - this file is
-//! registers only.
+//! files overlay one base) and the SIE bring-up sequence. The endpoint
+//! register writes are the `Endpoints` provider's, and the control FSM is
+//! the `osc_host::pipe` driver's - this file is registers only.
 
 use ch32_metapac::usbhs::vals::SpeedType;
 use ch32_metapac::usbhs::{Usb, Usbd, Usbh};

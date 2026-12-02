@@ -13,8 +13,8 @@ The adapter runs on a stock WCH-LinkE debug probe (CH32V305FBP6, board revision 
 | Crate | Folder | What it is |
 |-------|--------|------------|
 | `osc-adapter-link` | [`link`](link) | The records of the link: request and response kinds, codes, the builders and parsers of every record, the bus commands and the USB identity. It is `no_std` and does no I/O. A client program depends on this crate only. |
-| `osc-host` | [`host`](host) | The bus engine and the link server, built on `osc-adapter-link`. It is chip-agnostic, `no_std` and sans-io, and its tests run on a desktop computer. It also states the adapter's own size limits, which INFO reports. |
-| `osc-host-ch32` | [`ch32`](ch32) | The CH32V305 runtime. It holds the HAL, the providers that implement `osc-host`'s interfaces, the USB device, the crash record and the hand-off to the IAP loader. |
+| `osc-host` | [`host`](host) | The bus engine, the link server, the USB pipe and the activity LED, built on `osc-adapter-link`. It is chip-agnostic, `no_std` and sans-io, and its tests run on a desktop computer. It also states the adapter's own size limits, which INFO reports. |
+| `osc-host-ch32` | [`ch32`](ch32) | The CH32V305 runtime. It holds the HAL, the providers that implement `osc-host`'s interfaces (the USB endpoints among them), the crash record and the hand-off to the IAP loader. |
 | `osc-adapter-wchlinke` | [`boards/osc-adapter-wchlinke`](boards/osc-adapter-wchlinke) | The image for the WCH-LinkE, with its memory layout and its [README](boards/osc-adapter-wchlinke/README.md). |
 
 `osc-host` has one feature, `bench`. It turns on the instrument requests of the link (raw wire operations and edge capture). Without it the crate is the basic adapter. `osc-host-ch32` turns `bench` on by default, together with `tinymem`, which links the [tinymem](https://github.com/OpenServoCore/tinymem) mem routines into the image.

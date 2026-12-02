@@ -2,16 +2,18 @@
 //! (driver-pattern sec 9.4 contract). The adapter boots its wire at the
 //! fleet's 1M default; the client moves both ends when it wants more.
 
+use osc_host::pipe::FLUSH_BOUND_US;
 use osc_servo_abi::baud::BaudRate;
 
 use crate::hal::{iwdg, pfic, systick, usbhs};
 use crate::providers::clocks::Clocks;
 use crate::providers::edges::Edges;
+use crate::providers::endpoints::Endpoints;
 use crate::providers::pins::Pins;
 use crate::providers::ring::RxRing;
 use crate::providers::tx_wire::TxWire;
 use crate::providers::usart_baud::UsartBaud;
-use crate::runtime::{Drivers, crash, isr, run};
+use crate::runtime::{Drivers, crash, isr};
 
 pub const BOOT_RATE: BaudRate = BaudRate::B1000000;
 
@@ -21,7 +23,7 @@ pub const BOOT_RATE: BaudRate = BaudRate::B1000000;
 /// in seconds. Started before the crystal wait so bringup itself is
 /// covered; the IWDG is off after any reset (RM sec 7.2.1), so the loader's
 /// IAP mode is never watchdogged.
-const WATCHDOG_PERIOD_US: u32 = 20 * run::FLUSH_BOUND_US;
+const WATCHDOG_PERIOD_US: u32 = 20 * FLUSH_BOUND_US;
 const WATCHDOG_PRESCALER: iwdg::Prescaler = iwdg::Prescaler::Div64;
 const WATCHDOG_RELOAD: u16 = (WATCHDOG_PERIOD_US as u64 * iwdg::LSI_HZ as u64
     / WATCHDOG_PRESCALER.divisor() as u64
@@ -51,7 +53,7 @@ pub fn bringup() -> bool {
     RxRing::init();
     Edges::arm();
 
-    usbhs::init_device();
+    Endpoints::init();
 
     // SAFETY: bringup-only, pre-IRQ; sole writer.
     unsafe { Drivers::install(BOOT_RATE) };

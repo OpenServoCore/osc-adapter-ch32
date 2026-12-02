@@ -6,7 +6,7 @@ name        = "osc-host-ch32"
 version     = "0.1.0"
 edition     = "2024"
 license     = "MIT OR Apache-2.0"
-description = "The CH32V305 runtime of the osc-native USB adapter. It holds the HAL, the providers for osc-host and the USB device."
+description = "The CH32V305 runtime of the osc-native USB adapter. It holds the HAL, the providers for osc-host and the runtime."
 repository  = "https://github.com/OpenServoCore/osc-host-ch32"
 publish     = false
 

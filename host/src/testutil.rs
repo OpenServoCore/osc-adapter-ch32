@@ -1,8 +1,9 @@
-//! Recording fake providers shared by the engine and link test suites
+//! Recording fake providers shared by the engine, link and pipe test suites
 //! (the drivers-crate mock spirit: cloneable `Rc` state companions, one
 //! clone moved into the engine).
 
 use std::cell::{Cell, RefCell, UnsafeCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::vec::Vec;
 
@@ -10,7 +11,7 @@ use osc_protocol::buf::FrameBuf;
 use osc_protocol::wire::{Id, Inst, ResultCode};
 use osc_servo_abi::baud::BaudRate;
 
-use crate::traits;
+use crate::traits::{self, UsbEvent};
 
 pub const RING_LEN: usize = 512;
 pub const MARKS_LEN: usize = 64;
@@ -201,6 +202,174 @@ impl traits::Providers for TestProviders {
     type Baud = FakeBaud;
     #[cfg(feature = "bench")]
     type Edges = bench::FakeEdges;
+}
+
+/// One call the pipe made on its endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EpOp {
+    Finish(UsbEvent),
+    SetAddress(u8),
+    Ep0Reset,
+    Ep0Send { bytes: Vec<u8>, data1: bool },
+    Ep0InNak,
+    Ep0OutNak,
+    Ep0ExpectStatus,
+    Ep0Stall,
+    OpenBulk(usize),
+    CloseBulk,
+    InSend { bytes: Vec<u8>, data1: bool },
+    InNak,
+    OutAccept,
+    OutPark { data1: bool },
+}
+
+pub const EP_BUF: usize = 512;
+
+struct EpState {
+    events: RefCell<VecDeque<UsbEvent>>,
+    log: RefCell<Vec<EpOp>>,
+    high_speed: Cell<bool>,
+    /// A host that takes every IN packet: each `in_send` queues its
+    /// `InComplete`.
+    host_reads: Cell<bool>,
+    in_buf: UnsafeCell<[u8; EP_BUF]>,
+    out_buf: UnsafeCell<[u8; EP_BUF]>,
+}
+
+/// USB controller the test plays the host on: it queues the events, the
+/// pipe's calls land in a log.
+#[derive(Clone)]
+pub struct FakeEndpoints(Rc<EpState>);
+
+impl FakeEndpoints {
+    pub fn new(high_speed: bool) -> Self {
+        FakeEndpoints(Rc::new(EpState {
+            events: RefCell::new(VecDeque::new()),
+            log: RefCell::new(Vec::new()),
+            high_speed: Cell::new(high_speed),
+            host_reads: Cell::new(false),
+            in_buf: UnsafeCell::new([0; EP_BUF]),
+            out_buf: UnsafeCell::new([0; EP_BUF]),
+        }))
+    }
+
+    pub fn event(&self, event: UsbEvent) {
+        self.0.events.borrow_mut().push_back(event);
+    }
+
+    /// The host sends `bytes` on the bulk OUT endpoint.
+    pub fn host_out(&self, bytes: &[u8], toggle_ok: bool) {
+        // SAFETY: test-only, single-threaded; never called while an
+        // `out_buf()` slice is live.
+        let buf = unsafe { &mut *self.0.out_buf.get() };
+        buf[..bytes.len()].copy_from_slice(bytes);
+        self.event(UsbEvent::OutComplete {
+            ep: 1,
+            len: bytes.len(),
+            toggle_ok,
+        });
+    }
+
+    pub fn set_host_reads(&self, on: bool) {
+        self.0.host_reads.set(on);
+    }
+
+    pub fn log(&self) -> Vec<EpOp> {
+        self.0.log.borrow().clone()
+    }
+
+    pub fn clear(&self) {
+        self.0.log.borrow_mut().clear();
+    }
+
+    /// The bulk IN packets armed since the last clear.
+    pub fn in_packets(&self) -> Vec<(Vec<u8>, bool)> {
+        self.log()
+            .into_iter()
+            .filter_map(|op| match op {
+                EpOp::InSend { bytes, data1 } => Some((bytes, data1)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn push(&self, op: EpOp) {
+        self.0.log.borrow_mut().push(op);
+    }
+}
+
+impl traits::Endpoints for FakeEndpoints {
+    fn next_event(&mut self) -> Option<UsbEvent> {
+        self.0.events.borrow_mut().pop_front()
+    }
+    fn finish(&mut self, event: UsbEvent) {
+        self.push(EpOp::Finish(event));
+    }
+    fn high_speed(&self) -> bool {
+        self.0.high_speed.get()
+    }
+    fn set_address(&mut self, addr: u8) {
+        self.push(EpOp::SetAddress(addr));
+    }
+    fn ep0_reset(&mut self) {
+        self.push(EpOp::Ep0Reset);
+    }
+    fn ep0_send(&mut self, bytes: &[u8], data1: bool) {
+        assert!(bytes.len() <= 64, "one endpoint 0 packet");
+        self.push(EpOp::Ep0Send {
+            bytes: bytes.to_vec(),
+            data1,
+        });
+    }
+    fn ep0_in_nak(&mut self) {
+        self.push(EpOp::Ep0InNak);
+    }
+    fn ep0_out_nak(&mut self) {
+        self.push(EpOp::Ep0OutNak);
+    }
+    fn ep0_expect_status(&mut self) {
+        self.push(EpOp::Ep0ExpectStatus);
+    }
+    fn ep0_stall(&mut self) {
+        self.push(EpOp::Ep0Stall);
+    }
+    fn open_bulk(&mut self, mps: usize) {
+        self.push(EpOp::OpenBulk(mps));
+    }
+    fn close_bulk(&mut self) {
+        self.push(EpOp::CloseBulk);
+    }
+    fn in_buf(&mut self) -> &mut [u8] {
+        // SAFETY: test-only aliasing; `in_send` reads the buffer only after
+        // the returned slice is dead.
+        let arr: &mut [u8; EP_BUF] = unsafe { &mut *self.0.in_buf.get() };
+        &mut arr[..]
+    }
+    fn in_send(&mut self, len: usize, data1: bool) {
+        // SAFETY: as `in_buf`.
+        let arr: &[u8; EP_BUF] = unsafe { &*self.0.in_buf.get() };
+        self.push(EpOp::InSend {
+            bytes: arr[..len].to_vec(),
+            data1,
+        });
+        if self.0.host_reads.get() {
+            self.event(UsbEvent::InComplete { ep: 1 });
+        }
+    }
+    fn in_nak(&mut self) {
+        self.push(EpOp::InNak);
+    }
+    fn out_buf(&self) -> &[u8] {
+        // SAFETY: as `host_out`.
+        let arr: &[u8; EP_BUF] = unsafe { &*self.0.out_buf.get() };
+        &arr[..]
+    }
+    fn out_accept(&mut self) {
+        self.push(EpOp::OutAccept);
+    }
+    fn out_park(&mut self, data1: bool) {
+        self.push(EpOp::OutPark { data1 });
+    }
 }
 
 pub fn sealed_status(id: u8, result: ResultCode, payload: &[u8]) -> Vec<u8> {

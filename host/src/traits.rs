@@ -1,11 +1,12 @@
 //! Host transport interfaces, engine-owned (driver-pattern sec 5.1), plus
-//! the digital output the board's LED and rails are driven through; chip
-//! providers implement them over real peripherals, tests over recording
-//! fakes. Deliberately absent (see the crate doc for the grid rationale):
-//! a break wake (all host RX is solicited; breaks reach the framer as ring
-//! marks, never as an event), a CRC engine (software CRC from osc-protocol:
-//! the host has cycles to spare), and a separate monotonic
-//! (`Deadline::now` covers it).
+//! the USB endpoints the pipe runs on and the digital output the board's
+//! LED and rails are driven through; chip providers implement them over
+//! real peripherals, tests over recording fakes. Deliberately absent (see
+//! the crate doc for the grid rationale): a break wake (all host RX is
+//! solicited; breaks reach the framer as ring marks, never as an event), a
+//! CRC engine (software CRC from osc-protocol: the host has cycles to
+//! spare), and a separate monotonic (`Deadline::now` covers it, and the
+//! main-loop drivers take the tick count as an argument).
 
 use osc_servo_abi::baud::BaudRate;
 
@@ -104,6 +105,76 @@ pub trait Providers {
     /// so the engine constructs it rather than threading it through `new`.
     #[cfg(feature = "bench")]
     type Edges: EdgeCapture + Default;
+}
+
+/// One event of the USB device controller, as the [`Endpoints`] provider
+/// reads it off the controller's flags. Each serviced flag gives one event.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum UsbEvent {
+    /// The host reset the bus.
+    BusReset,
+    /// A SETUP packet arrived on endpoint 0. It carries the packet's 8 bytes.
+    Setup([u8; 8]),
+    /// The IN packet armed on endpoint `ep` went out.
+    InComplete { ep: u8 },
+    /// An OUT packet of `len` bytes arrived on endpoint `ep`. `toggle_ok` is
+    /// false for a packet on the wrong data toggle, which is a host retry of
+    /// a packet already taken.
+    OutComplete { ep: u8, len: usize, toggle_ok: bool },
+}
+
+/// The USB device controller as the pipe driver uses it: endpoint 0 for
+/// control transfers and one bulk pair on endpoint 1. The provider owns
+/// every buffer the controller reads or writes. While an event is taken
+/// and not yet finished, the controller answers the host with NAK, so the
+/// driver arms its answer before the host can see the endpoint again.
+pub trait Endpoints {
+    /// Takes the next controller event. A flag that needs no driver action
+    /// (a suspend, a token the device does not use) is cleared here and
+    /// gives `None`.
+    fn next_event(&mut self) -> Option<UsbEvent>;
+    /// Clears the flag behind `event`. Called once the driver has armed its
+    /// answer to it.
+    fn finish(&mut self, event: UsbEvent);
+    /// Returns true when the link runs at high speed.
+    fn high_speed(&self) -> bool;
+    /// Sets the device address.
+    fn set_address(&mut self, addr: u8);
+
+    /// Points endpoint 0 at its buffer and parks both directions on NAK.
+    fn ep0_reset(&mut self);
+    /// Sends `bytes` (at most one endpoint 0 packet) on the given toggle.
+    fn ep0_send(&mut self, bytes: &[u8], data1: bool);
+    /// Parks endpoint 0 IN on NAK.
+    fn ep0_in_nak(&mut self);
+    /// Parks endpoint 0 OUT on NAK.
+    fn ep0_out_nak(&mut self);
+    /// Parks endpoint 0 IN on NAK and accepts the zero-length status OUT on
+    /// DATA1.
+    fn ep0_expect_status(&mut self);
+    /// Stalls both directions of endpoint 0 until the next SETUP.
+    fn ep0_stall(&mut self);
+
+    /// Enables the bulk pair with `mps`-byte packets: OUT accepts on DATA0,
+    /// IN waits on NAK with DATA0.
+    fn open_bulk(&mut self, mps: usize);
+    /// Disables the bulk pair and parks both directions on NAK.
+    fn close_bulk(&mut self);
+    /// Returns the IN packet storage. Written only while no IN packet is
+    /// armed.
+    fn in_buf(&mut self) -> &mut [u8];
+    /// Arms the first `len` bytes of the IN storage on the given toggle.
+    fn in_send(&mut self, len: usize, data1: bool);
+    /// Parks the bulk IN endpoint on NAK.
+    fn in_nak(&mut self);
+    /// Returns the OUT packet storage. Read only while the OUT endpoint is
+    /// parked.
+    fn out_buf(&self) -> &[u8];
+    /// Lets the bulk OUT endpoint accept the next packet.
+    fn out_accept(&mut self);
+    /// Parks the bulk OUT endpoint on NAK and sets the toggle the next
+    /// packet must carry.
+    fn out_park(&mut self, data1: bool);
 }
 
 /// Two-state level of a digital line.
