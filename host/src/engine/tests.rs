@@ -25,7 +25,7 @@ fn rig() -> Rig {
     let ring = FakeRing::new();
     let clock = FakeDeadline::new();
     let store = FakeStore::new();
-    let wire = FakeWire::new(&store);
+    let wire = FakeWire::new(&store, &ring);
     let baud = FakeBaud::default();
     let bus = HostBus::new(
         ring.clone(),
@@ -558,6 +558,86 @@ fn cal_train_rides_a_drift_free_grid() {
 }
 
 #[test]
+fn a_reply_that_arrives_before_on_tx_complete_completes_the_exchange() {
+    let mut r = rig();
+    let (id, inst) = ping(5);
+    r.bus
+        .submit_cmd(Command::Exchange {
+            id,
+            inst,
+            payload: &[],
+        })
+        .unwrap();
+    assert!(!r.wire.receiving(), "off while the frame is sent");
+
+    // TC: the receiver is back before the engine level runs, and the
+    // whole reply, break and all, arrives while `on_tx_complete` waits.
+    r.wire.complete();
+    assert!(r.wire.receiving());
+    r.ring.frame(&sealed_status(5, ResultCode::Ok, &[0x2A]));
+    r.clock.advance(300);
+    r.bus.on_tx_complete();
+
+    assert_eq!(expect_status(&mut r), (0, Id::new(5)));
+    let t = expect_done(&mut r);
+    assert_eq!(t.outcome, Outcome::Complete);
+    assert_eq!(t.evidence.garble, 0);
+}
+
+#[test]
+fn a_reply_begun_before_on_tx_complete_keeps_the_whole_window() {
+    let mut r = rig();
+    let (id, inst) = ping(5);
+    r.bus
+        .submit_cmd(Command::Exchange {
+            id,
+            inst,
+            payload: &[],
+        })
+        .unwrap();
+    let reply = sealed_status(5, ResultCode::Ok, &[0x2A]);
+    r.wire.complete();
+    r.ring.frame(&reply[..3]);
+    r.clock.advance(300);
+    r.bus.on_tx_complete();
+    assert!(r.bus.poll().is_none());
+
+    // Window: RESPONSE_DEADLINE(1000) + (10 + 16 margin) bytes x 10 us =
+    // 1260, counted from `on_tx_complete`, not from the bytes before it.
+    r.clock.advance(1259);
+    assert!(r.bus.poll().is_none(), "the window still runs");
+    r.ring.feed(&reply[3..]);
+    assert_eq!(expect_status(&mut r), (0, Id::new(5)));
+    assert_eq!(expect_done(&mut r).outcome, Outcome::Complete);
+}
+
+#[test]
+fn a_cal_train_leaves_the_receiver_off_between_its_breaks() {
+    let mut r = rig();
+    let mut p = [0u8; 8];
+    let n = build::mgmt_cal(&mut p, 400, 3).unwrap();
+    r.bus
+        .submit_cmd(Command::Exchange {
+            id: Id::BROADCAST,
+            inst: Inst::instruction(Opcode::Mgmt, 0),
+            payload: &p[..n],
+        })
+        .unwrap();
+    r.wire.complete();
+    assert!(!r.wire.receiving(), "the announce's TC keeps the wire");
+    r.bus.on_tx_complete();
+    for _ in 0..3 {
+        r.clock.advance(400);
+        r.bus.on_deadline();
+        assert!(!r.wire.receiving(), "off between the breaks");
+    }
+    r.clock.advance(400);
+    r.bus.on_deadline();
+    assert!(r.wire.receiving(), "on after the last break");
+    assert_eq!(expect_done(&mut r).outcome, Outcome::Sent);
+}
+
+#[test]
 fn rescue_pulses_then_drops_to_the_rescue_rate() {
     let mut r = rig();
     r.bus.submit_cmd(Command::Rescue).unwrap();
@@ -992,6 +1072,18 @@ fn tb_expect_one_completes_on_the_first_clean_reply() {
 }
 
 #[test]
+fn a_tinyboot_reply_that_arrives_before_on_tx_complete_completes_the_exchange() {
+    let mut r = rig();
+    tb_submit(&mut r, &[1], TbExpect::One, 5_000).unwrap();
+    r.wire.complete();
+    r.ring.feed(&tb_reply(3, &[9, 8]));
+    r.bus.on_tx_complete();
+    let (slot, cmd, ..) = expect_tb_frame(&mut r);
+    assert_eq!((slot, cmd), (0, 3));
+    assert_eq!(expect_done(&mut r).outcome, Outcome::Complete);
+}
+
+#[test]
 fn tb_expect_one_times_out_at_the_fixed_window() {
     let mut r = rig();
     tb_exchange(&mut r, TbExpect::One, 1_000);
@@ -1412,6 +1504,35 @@ mod wire {
             .count();
         assert_eq!(breaks, 5, "announce break + 4 train breaks");
         assert_eq!(*r.wire.log().last().unwrap(), WireOp::Release);
+        let _ = expect_wire_done(&mut r);
+    }
+
+    #[test]
+    fn a_wire_train_leaves_the_receiver_off_between_its_breaks() {
+        let mut r = rig();
+        let mut p = [0u8; 8];
+        let n = build::mgmt_cal(&mut p, 400, 3).unwrap();
+        r.bus.wire_train_bytes(&p[..n], 400, 2).unwrap();
+        r.wire.complete();
+        assert!(!r.wire.receiving(), "the announce's TC keeps the wire");
+        r.bus.on_tx_complete();
+        r.bus.on_deadline();
+        assert!(!r.wire.receiving(), "off between the breaks");
+        r.bus.on_deadline();
+        assert!(r.wire.receiving(), "on after the last break");
+        let _ = expect_wire_done(&mut r);
+    }
+
+    #[test]
+    fn a_wire_burst_turns_the_receiver_on_at_its_last_frame_only() {
+        let mut r = rig();
+        r.bus.wire_burst_bytes(&[2, 0xAA, 0xBB, 1, 0xCC]).unwrap();
+        r.wire.complete();
+        assert!(!r.wire.receiving(), "a frame follows");
+        r.bus.on_tx_complete();
+        r.wire.complete();
+        assert!(r.wire.receiving(), "the last frame's TC");
+        r.bus.on_tx_complete();
         let _ = expect_wire_done(&mut r);
     }
 

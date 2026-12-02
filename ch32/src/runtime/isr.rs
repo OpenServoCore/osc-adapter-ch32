@@ -1,18 +1,21 @@
 //! Vector bodies + IRQ bring-up. Two priority levels: the USART3 vector
 //! alone at the top, where it marks breaks within a byte-time of their end
-//! (the mark is the DMA count at entry, so lateness would misplace it) and
-//! hands TX completion down; SysTick and the core software interrupt share
-//! the engine level, never preempt each other, and are the only vectors
-//! that touch the engine. The main loop holds the engine level off by PFIC
-//! threshold (`Drivers::with_bus`), never by masking USART3. TC latency
-//! bounds when the receiver is re-enabled for the reply (the 12 us reply
-//! gap at 3M is the budget), SysTick entry latency bounds CAL ruler-mark
-//! jitter. The USB stack stays polled - it has no timing coupling.
+//! (the mark is the DMA count at entry, so lateness would misplace it),
+//! turns the receiver back on at the end of a span sent with
+//! `AfterSend::Release` and hands TX completion down. SysTick and the core
+//! software interrupt share the engine level, never preempt each other,
+//! and are the only vectors that touch the engine. The main loop holds the
+//! engine level off by PFIC threshold (`Drivers::with_bus`), never by
+//! masking USART3, so the receiver is on one vector entry after TC
+//! whatever the main loop is doing (the 12 us reply gap, protocol sec 6,
+//! is the budget). SysTick entry latency bounds CAL ruler-mark jitter. The
+//! USB stack stays polled - it has no timing coupling.
 
 use ch32_metapac::USART3;
 
 use crate::hal::{pfic, systick, usart};
 use crate::providers::ring::RxRing;
+use crate::providers::tx_wire::TxWire;
 use crate::runtime::Drivers;
 
 /// Break marking preempts everything else.
@@ -42,9 +45,10 @@ pub fn on_usart3() {
     }
     // TCIE gates arbitration: TC idles latched, so a break entry (or a
     // spurious one) must not complete an arm that does not exist. TCIE
-    // drops here so the latched TC cannot re-enter before the engine runs.
+    // drops here so the latched TC cannot re-enter before the engine runs,
+    // and the receiver comes on here, before the engine level can run.
     if s.tc() && usart::is_tcie(USART3) {
-        usart::set_tc_irq(USART3, false);
+        TxWire::on_tc();
         pfic::pend_software();
     }
 }

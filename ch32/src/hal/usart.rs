@@ -62,10 +62,10 @@ pub fn set_baud(r: Regs, brr: u32) {
     r.brr().write_value(ch32_metapac::usart::regs::Brr(brr));
 }
 
-/// Receiver gate: RE off from wire claim to release, so the RX pin's echo
-/// of our own TX never reaches RDR or the break detector - the RxRing
-/// "never contains own TX" contract is enforced here, not filtered
-/// downstream.
+/// Receiver gate: RE off from wire claim to release (or to [`end_tx`]),
+/// so the RX pin's echo of our own TX never reaches RDR or the break
+/// detector - the RxRing "never contains own TX" contract is enforced
+/// here, not filtered downstream.
 #[inline]
 pub fn set_re(r: Regs, enable: bool) {
     critical_section::with(|_| {
@@ -112,6 +112,21 @@ pub fn clear_lbd(r: Regs) {
 #[inline(always)]
 pub fn statr(r: Regs) -> ch32_metapac::usart::regs::Statr {
     r.statr().read()
+}
+
+/// The TX arm drained, from the USART3 vector: TC interrupt off and, with
+/// `rx_on`, the receiver back on, in one read-modify-write. It takes no
+/// critical section. Nothing preempts the vector, and the other CTLR1
+/// writers either hold one (`set_re`, `set_tc_irq`) or run only while
+/// TCIE is off, when the vector does not get here (`init_host` before the
+/// vector is enabled, `send_break` between a claim and the next arm, or
+/// after the vector dropped TCIE).
+#[inline(always)]
+pub fn end_tx(r: Regs, rx_on: bool) {
+    r.ctlr1().modify(|w| {
+        w.set_tcie(false);
+        w.set_re(w.re() | rx_on);
+    });
 }
 
 #[inline]

@@ -28,7 +28,9 @@ use osc_servo_abi::table::config::DEFAULT_RESPONSE_DEADLINE_US;
 use core::ops::Range;
 
 use crate::pipe::REQUEST_BUFFER_LEN;
-use crate::traits::{Deadline, FrameStore, Providers, RxRing, TxWire, UsartBaud, tick_reached};
+use crate::traits::{
+    AfterSend, Deadline, FrameStore, Providers, RxRing, TxWire, UsartBaud, tick_reached,
+};
 
 /// The instrument side door; a same-shaped no-op without `bench`.
 #[cfg_attr(not(feature = "bench"), path = "wireop_stub.rs")]
@@ -931,8 +933,14 @@ impl<P: Providers> HostBus<P> {
             self.tx.claim();
             self.tx.send_break();
         }
+        // A CAL train keeps the wire for its breaks. Every other frame gets
+        // the receiver back at TC, before `on_tx_complete` can run.
+        let after = match self.plan {
+            Some(plan) if plan.train.is_some() => AfterSend::Keep,
+            _ => AfterSend::Release,
+        };
         let f = self.frame;
-        self.tx.send(self.store.bytes(f.at..f.end()));
+        self.tx.send(self.store.bytes(f.at..f.end()), after);
         self.state = State::Transmitting;
     }
 

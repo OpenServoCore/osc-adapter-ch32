@@ -4,13 +4,16 @@
 //! flag, so release can never garble in-flight bits.
 //!
 //! Echo discipline: the RX pin hears own TX (full duplex), so `claim`
-//! gates RE off and `release` restores it - the ring and the break marks
-//! never see our bytes, our breaks or a rescue pulse, no retire dance
-//! needed (with RE off nothing latches, and the receiver resyncs cleanly on
-//! an idle wire at re-enable).
+//! gates RE off, and the USART3 vector at TC (for a send that asks for it)
+//! or `release` restores it - the ring and the break marks never see our
+//! bytes, our breaks or a rescue pulse, no retire dance needed (with RE off
+//! nothing latches, and the receiver resyncs cleanly on an idle wire at
+//! re-enable).
+
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use ch32_metapac::{GPIOB, USART3};
-use osc_host::traits;
+use osc_host::traits::{self, AfterSend};
 
 use crate::hal::gpio::{self, PinMode};
 use crate::hal::{dma, usart};
@@ -19,11 +22,23 @@ use crate::providers::pins::BUS_PIN;
 /// Production binding to PB10 drive + USART3 break/TCIE + DMA1_CH2.
 pub struct TxWire;
 
+/// The span in flight asked for the receiver at its end
+/// ([`AfterSend::Release`]). Written by `send` before TCIE is set, read by
+/// the USART3 vector at TC.
+static RX_ON_AT_TC: AtomicBool = AtomicBool::new(false);
+
 impl TxWire {
     /// Attaches the bus pin. Call only after the USART is enabled
     /// (`UsartBaud::init`).
     pub fn init() {
         bus_attach();
+    }
+
+    /// The arm drained (TC with TCIE set), from the USART3 vector: TCIE
+    /// drops, and the receiver comes back on if the send asked for it.
+    #[inline(always)]
+    pub fn on_tc() {
+        usart::end_tx(USART3, RX_ON_AT_TC.load(Ordering::Relaxed));
     }
 }
 
@@ -39,7 +54,11 @@ impl traits::TxWire for TxWire {
         usart::send_break(USART3);
     }
 
-    fn send(&mut self, span: &[u8]) {
+    fn send(&mut self, span: &[u8], after: AfterSend) {
+        // TCIE is off here, so the vector cannot read the flag before the
+        // critical section of `set_tc_irq` below, which the compiler does
+        // not move this store past.
+        RX_ON_AT_TC.store(after == AfterSend::Release, Ordering::Relaxed);
         dma::disable(dma::Channel::CH2);
         dma::configure(
             dma::Channel::CH2,
