@@ -61,10 +61,6 @@ cargo build --release
 
 The board README describes how to turn the ELF into a binary and flash it with `wlink-iap`, and how to go back to the stock probe firmware.
 
-## Status
-
-The project is not released yet. The crates are not on crates.io, and their API can still change. The adapter enumerates as `1209:0001`, the testing product ID of [pid.codes](https://pid.codes), which is meant for development only. A release needs a product ID of its own. [CHANGELOG.md](CHANGELOG.md) lists what each release has.
-
 ## Contributing
 
 Bug reports and pull requests are welcome on [GitHub](https://github.com/OpenServoCore/osc-host-ch32). CI runs these on every pull request, and they can be run locally first:
