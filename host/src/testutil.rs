@@ -516,11 +516,12 @@ struct EpState {
 }
 
 /// USB controller the test plays the host on: it queues the events, the
-/// pipe's calls land in a log.
+/// pipe's calls land in a log. `HS` is its
+/// [`HIGH_SPEED_CAPABLE`](traits::Endpoints::HIGH_SPEED_CAPABLE).
 #[derive(Clone)]
-pub struct FakeEndpoints(Rc<EpState>);
+pub struct FakeEndpoints<const HS: bool = true>(Rc<EpState>);
 
-impl FakeEndpoints {
+impl<const HS: bool> FakeEndpoints<HS> {
     pub fn new(high_speed: bool) -> Self {
         FakeEndpoints(Rc::new(EpState {
             events: RefCell::new(VecDeque::new()),
@@ -753,7 +754,9 @@ impl FakeEndpoints {
     }
 }
 
-impl traits::Endpoints for FakeEndpoints {
+impl<const HS: bool> traits::Endpoints for FakeEndpoints<HS> {
+    const HIGH_SPEED_CAPABLE: bool = HS;
+
     fn next_event(&mut self) -> Option<UsbEvent> {
         // A transfer flag set beside another is served first, unless the
         // other is a bus reset, and stays set until its own finish.

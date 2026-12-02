@@ -201,6 +201,11 @@ pub enum UsbEvent {
 /// CH32V305, 200 streamed bursts all arrived whole with control requests
 /// sent in a loop beside them.
 pub trait Endpoints {
+    /// True for a controller that can run at high speed, also when the link
+    /// runs at full speed. A controller that cannot has DEVICE_QUALIFIER
+    /// stalled (USB 2.0 sec 9.6.2).
+    const HIGH_SPEED_CAPABLE: bool;
+
     /// Takes the next controller event. A flag that needs no driver action
     /// (a suspend, a token the device does not use) is cleared here and
     /// gives `None`. A transfer flag set beside a SETUP's flag is given

@@ -117,6 +117,8 @@ impl Endpoints {
 }
 
 impl traits::Endpoints for Endpoints {
+    const HIGH_SPEED_CAPABLE: bool = true;
+
     fn next_event(&mut self) -> Option<UsbEvent> {
         let r = regs();
         let flag = r.int_fg().read();
