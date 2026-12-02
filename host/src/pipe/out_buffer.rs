@@ -6,9 +6,6 @@
 
 use core::ops::Range;
 
-use super::control::BULK_MPS_HS;
-use crate::link::MAX_REQUEST;
-
 /// Bytes of request buffer the [`Endpoints`](crate::traits::Endpoints)
 /// provider owns.
 pub const REQUEST_BUFFER_LEN: usize = 2048;
@@ -19,10 +16,6 @@ const CAP: usize = REQUEST_BUFFER_LEN;
 /// nothing follows the request.
 const CRC_SLACK: usize = 2;
 
-// The start of a request (shorter than a whole one), the word pad ahead of
-// it and one high-speed packet fit from the base.
-const _: () = assert!(MAX_REQUEST - 1 + 3 + BULK_MPS_HS <= CAP);
-
 /// Where the requests stand in the request buffer. The bytes in use are
 /// `parsed..tail` and the frame the bus still sends from. The endpoint
 /// accepts a packet only once the server has taken every whole request, so
@@ -31,7 +24,7 @@ pub(super) struct OutBuffer {
     /// First byte the server has not taken.
     parsed: usize,
     /// End of the bytes received. The next packet is written here, and it is
-    /// a multiple of 4 whenever the endpoint may accept (RM sec 22.2.2.6).
+    /// aligned whenever the endpoint may accept.
     tail: usize,
     /// The bytes the bus sends from, as the server last reported them. A
     /// frame is held only by a request the server took, so this only ever
@@ -111,12 +104,12 @@ impl OutBuffer {
     }
 
     /// The start of room for one packet of `mps` bytes that holds no byte in
-    /// use, if any.
-    fn room(&self, used: Range<usize>, mps: usize) -> Option<usize> {
+    /// use, if any, a multiple of `align`.
+    fn room(&self, used: Range<usize>, mps: usize, align: usize) -> Option<usize> {
         let held = self.held.clone().unwrap_or(0..0);
         [used.end, held.end, 0]
             .into_iter()
-            .map(|c| c.next_multiple_of(4))
+            .map(|c| c.next_multiple_of(align))
             .find(|&c| {
                 let room = c..c + mps;
                 room.end <= CAP && !overlaps(&room, &used) && !overlaps(&room, &held)
@@ -127,29 +120,29 @@ impl OutBuffer {
     /// parked endpoint points meanwhile: room for one packet of `mps` bytes
     /// that holds no byte in use, so a packet the endpoint refuses changes
     /// nothing even if the controller writes it.
-    pub(super) fn on_packet(&mut self, len: usize, mps: usize) -> usize {
+    pub(super) fn on_packet(&mut self, len: usize, mps: usize, align: usize) -> usize {
         self.tail += len;
         self.state = State::Pending;
-        let room = self.room(self.parsed..self.tail + CRC_SLACK, mps);
+        let room = self.room(self.parsed..self.tail + CRC_SLACK, mps, align);
         // `settle` accepted the packet only with such room behind it.
         debug_assert!(room.is_some(), "no room to park in");
         room.unwrap_or(0)
     }
 
     /// Where the endpoint points while parked with nothing pending.
-    pub(super) fn park_room(&self, mps: usize) -> usize {
-        self.room(self.parsed..self.tail + CRC_SLACK, mps)
+    pub(super) fn park_room(&self, mps: usize, align: usize) -> usize {
+        self.room(self.parsed..self.tail + CRC_SLACK, mps, align)
             .unwrap_or(0)
     }
 
     /// Readies the buffer for the next packet once the server has taken
     /// every whole request, and returns where that packet is written, with
     /// the move the caller makes before the endpoint accepts. The start of a
-    /// request left in the buffer ends on a word so the packet continues it,
+    /// request left in the buffer ends aligned so the packet continues it,
     /// and moves to the base when less than a packet of room is left behind
     /// it. `None` while no room clear of the bus's frame takes a packet and
     /// then leaves room to park in behind it.
-    pub(super) fn settle(&mut self, mps: usize) -> Option<(usize, Option<Move>)> {
+    pub(super) fn settle(&mut self, mps: usize, align: usize) -> Option<(usize, Option<Move>)> {
         let len = self.tail - self.parsed;
         if len == 0 && self.held.is_none() {
             self.parsed = 0;
@@ -168,14 +161,16 @@ impl OutBuffer {
         {
             end = h.end;
         }
-        let in_place = end.next_multiple_of(4);
-        let at_base = len.next_multiple_of(4);
+        let in_place = end.next_multiple_of(align);
+        let at_base = len.next_multiple_of(align);
         let fits = |at: usize| {
             let start = at - len;
             let packet = start..at + mps;
             packet.end <= CAP
                 && !self.held.as_ref().is_some_and(|h| overlaps(h, &packet))
-                && self.room(start..packet.end + CRC_SLACK, mps).is_some()
+                && self
+                    .room(start..packet.end + CRC_SLACK, mps, align)
+                    .is_some()
         };
         let at = [in_place, at_base].into_iter().find(|&at| fits(at));
         let Some(at) = at else {
@@ -200,9 +195,11 @@ mod tests {
 
     use super::*;
 
+    const ALIGN: usize = 4;
+
     /// [`OutBuffer::settle`] with its move made in `buf`.
     fn settle(b: &mut OutBuffer, buf: &mut [u8], mps: usize) -> Option<usize> {
-        let (at, moved) = b.settle(mps)?;
+        let (at, moved) = b.settle(mps, ALIGN)?;
         if let Some(m) = moved {
             buf.copy_within(m.from, m.to);
         }
@@ -213,7 +210,7 @@ mod tests {
     fn a_packet_that_ends_on_a_request_returns_to_the_base() {
         let mut b = OutBuffer::new();
         let mut buf = vec![0; CAP];
-        assert_eq!(b.on_packet(37, 512), 40);
+        assert_eq!(b.on_packet(37, 512, ALIGN), 40);
         b.take(37, None);
         assert_eq!(settle(&mut b, &mut buf, 512), Some(0));
     }
@@ -222,7 +219,7 @@ mod tests {
     fn a_full_packet_continues_a_request_in_place() {
         let mut b = OutBuffer::new();
         let mut buf = vec![0; CAP];
-        b.on_packet(64, 64);
+        b.on_packet(64, 64, ALIGN);
         b.take(50, None);
         assert_eq!(settle(&mut b, &mut buf, 64), Some(64), "no byte moved");
         assert_eq!(b.unparsed(), 50..64);
@@ -233,7 +230,7 @@ mod tests {
         let mut b = OutBuffer::new();
         let mut buf = vec![0; CAP];
         buf[..7].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7]);
-        b.on_packet(7, 512);
+        b.on_packet(7, 512, ALIGN);
         b.take(2, None);
         assert_eq!(settle(&mut b, &mut buf, 512), Some(8));
         assert_eq!(b.unparsed(), 3..8);
@@ -244,7 +241,7 @@ mod tests {
     /// the last packet of room.
     fn near_the_end(b: &mut OutBuffer, buf: &mut [u8], mps: usize) {
         for _ in 0..CAP / mps - 1 {
-            b.on_packet(mps, mps);
+            b.on_packet(mps, mps, ALIGN);
             b.take(mps - 1, None);
             settle(b, buf, mps);
             b.take(1, None);
@@ -258,7 +255,7 @@ mod tests {
             let mut buf = vec![0; CAP];
             near_the_end(&mut b, &mut buf, mps);
             assert_eq!(b.tail, CAP - mps);
-            assert_eq!(b.on_packet(mps, mps), 0, "parked at the base");
+            assert_eq!(b.on_packet(mps, mps, ALIGN), 0, "parked at the base");
             b.take(mps - 5, None);
             buf[CAP - 5..].copy_from_slice(&[9, 8, 7, 6, 5]);
             assert_eq!(settle(&mut b, &mut buf, mps), Some(8));
@@ -270,7 +267,7 @@ mod tests {
     fn the_crc_of_the_last_request_stays_clear_of_the_next_packet() {
         let mut b = OutBuffer::new();
         let mut buf = vec![0; CAP];
-        b.on_packet(20, 512);
+        b.on_packet(20, 512, ALIGN);
         b.take(20, Some(5..22));
         assert_eq!(settle(&mut b, &mut buf, 512), Some(24));
     }
@@ -280,7 +277,7 @@ mod tests {
         let mut b = OutBuffer::new();
         let mut buf = vec![0; CAP];
         near_the_end(&mut b, &mut buf, 512);
-        b.on_packet(512, 512);
+        b.on_packet(512, 512, ALIGN);
         // A frame of the base's requests still on the wire.
         b.take(512 - 5, Some(0..300));
         assert_eq!(settle(&mut b, &mut buf, 512), None);

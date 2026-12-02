@@ -205,6 +205,11 @@ pub trait Endpoints {
     /// runs at full speed. A controller that cannot has DEVICE_QUALIFIER
     /// stalled (USB 2.0 sec 9.6.2).
     const HIGH_SPEED_CAPABLE: bool;
+    /// The alignment, a power of two, of every bulk packet's offset the
+    /// driver passes ([`in_send`](Self::in_send),
+    /// [`out_accept`](Self::out_accept), [`out_park`](Self::out_park)) and
+    /// of the storage the offsets index.
+    const PACKET_ALIGN: usize;
 
     /// Takes the next controller event. A flag that needs no driver action
     /// (a suspend, a token the device does not use) is cleared here and
@@ -242,13 +247,15 @@ pub trait Endpoints {
     /// Disables the bulk pair and parks both directions on NAK.
     fn close_bulk(&mut self);
     /// Returns the IN storage of [`IN_QUEUE_LEN`](crate::pipe::IN_QUEUE_LEN)
-    /// bytes, word-aligned. The bytes of an armed IN packet are not written
+    /// bytes, aligned to [`PACKET_ALIGN`](Self::PACKET_ALIGN). The bytes of
+    /// an armed IN packet are not written
     /// until its IN completes or the endpoint is parked.
     fn in_storage(&mut self) -> &mut [u8];
     /// Copies the bytes at `from` of the request buffer to `to`, as
     /// `slice::copy_within` does, and makes no reference to the buffer. The
     /// buffer is [`REQUEST_BUFFER_LEN`](crate::pipe::REQUEST_BUFFER_LEN)
-    /// bytes, word-aligned, the same memory the bus's [`FrameStore`] sends
+    /// bytes, aligned to [`PACKET_ALIGN`](Self::PACKET_ALIGN), the same
+    /// memory the bus's [`FrameStore`] sends
     /// frames from. The driver moves only bytes it owns, while the OUT
     /// endpoint is parked, and never over a frame the bus sends from.
     ///
@@ -258,7 +265,7 @@ pub trait Endpoints {
     fn move_request(&mut self, from: Range<usize>, to: usize);
     /// Arms the `len` bytes of the IN storage at `offset` on the given
     /// toggle: the endpoint's DMA address, then the length, then ACK.
-    /// `offset` is a multiple of 4 (RM sec 22.2.2.5).
+    /// `offset` is a multiple of [`PACKET_ALIGN`](Self::PACKET_ALIGN).
     fn in_send(&mut self, offset: usize, len: usize, data1: bool);
     /// Parks the bulk IN endpoint on NAK.
     fn in_nak(&mut self);
@@ -266,8 +273,9 @@ pub trait Endpoints {
     /// as it is, so an armed packet goes out on DATA0.
     fn in_reset_toggle(&mut self);
     /// Points the bulk OUT endpoint at `offset` of the request buffer, then
-    /// lets it accept the next packet there. `offset` is a multiple of 4
-    /// (RM sec 22.2.2.6) with room for one packet behind it. The endpoint
+    /// lets it accept the next packet there. `offset` is a multiple of
+    /// [`PACKET_ALIGN`](Self::PACKET_ALIGN) with room for one packet behind
+    /// it. The endpoint
     /// is parked when this is called. The address is written from the main
     /// loop with no flag pending, so a packet the endpoint refuses may be on
     /// its way meanwhile (see [`out_park`](Self::out_park)).
