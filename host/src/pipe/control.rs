@@ -154,8 +154,6 @@ pub(super) struct Control {
     pub(super) state: Ep0,
     /// The toggle of the next data-stage packet.
     pub(super) tog: bool,
-    /// SET_ADDRESS is applied after its status stage (controller law).
-    pub(super) address_pending: Option<u8>,
     /// The data stage of the request in progress.
     pub(super) stage: [u8; 256],
     serial: [u8; SERIAL_MAX],
@@ -180,7 +178,6 @@ impl Control {
         Self {
             state: Ep0::Idle,
             tog: true,
-            address_pending: None,
             stage: [0; 256],
             serial,
             serial_len: identity.serial.len(),

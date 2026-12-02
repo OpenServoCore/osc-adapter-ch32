@@ -45,7 +45,7 @@ pub fn run() -> ! {
         // The adapter feeds its target's 3V3 rail from the bus.
         max_power_ma: 500,
     };
-    let mut pipe = Pipe::new(Endpoints, &identity);
+    let mut pipe = Pipe::new(Endpoints::new(), &identity);
     let mut server = LinkServer::new(
         FEATURE_RAILS | FEATURE_ADAPTER_IAP | FEATURE_TINYBOOT,
         RAILS,

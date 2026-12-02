@@ -220,11 +220,19 @@ pub trait Endpoints {
     /// Clears the flag behind `event`, and no other. Called once the driver
     /// has armed its answer to it. A SETUP's flag set beside a transfer flag
     /// stays set, and [`next_event`](Self::next_event) gives it once the
-    /// transfer is finished.
+    /// transfer is finished. A finished bus reset leaves the device at
+    /// address 0.
     fn finish(&mut self, event: UsbEvent);
     /// Returns true when the link runs at high speed.
     fn high_speed(&self) -> bool;
-    /// Sets the device address.
+    /// Takes the address a SET_ADDRESS request assigns. Called while the
+    /// driver handles the request's SETUP, before its status stage. The
+    /// device keeps its old address until that status stage completes, and
+    /// takes the new one after it (USB 2.0 sec 9.4.6). The provider of a
+    /// controller that times the change itself hands the address over here.
+    /// The provider of one that takes a new address at once holds it until
+    /// the IN completion of the status stage is finished. A held address is
+    /// dropped by the next SETUP or bus reset.
     fn set_address(&mut self, addr: u8);
 
     /// Points endpoint 0 at its buffer and parks both directions on NAK.

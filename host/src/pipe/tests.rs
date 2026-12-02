@@ -300,36 +300,48 @@ fn set_address_takes_effect_after_the_status_stage() {
         [
             EpOp::Ep0OutNak,
             EpOp::Ep0InNak,
+            EpOp::SetAddress(0x2A),
             EpOp::Ep0Send {
                 bytes: vec![],
                 data1: true
             },
             EpOp::Finish(set),
-        ],
-        "the old address answers the status stage"
+        ]
     );
+    assert_eq!(ep.address(), 0, "the old address answers the status stage");
     let ops = step(&mut p, &ep, EP0_IN);
-    assert_eq!(
-        ops,
-        [EpOp::Ep0InNak, EpOp::SetAddress(0x2A), EpOp::Finish(EP0_IN)]
-    );
+    assert_eq!(ops, [EpOp::Ep0InNak, EpOp::Finish(EP0_IN)]);
+    assert_eq!(ep.address(), 0x2A);
     let ops = control_write(&mut p, &ep, setup(0x00, 9, 1, 0, 0));
     assert!(!ops.iter().any(|op| matches!(op, EpOp::SetAddress(_))));
+    assert_eq!(ep.address(), 0x2A);
+}
+
+#[test]
+fn a_setup_ahead_of_the_status_stage_keeps_the_old_address() {
+    let (mut p, ep) = pipe(true);
+    step(&mut p, &ep, UsbEvent::BusReset);
+    step(&mut p, &ep, setup(0x00, 5, 0x2A, 0, 0));
+    let status = control_read(&mut p, &ep, setup(0x80, 0, 0, 0, 2));
+    assert_eq!(status, [0, 0]);
+    control_write(&mut p, &ep, setup(0x00, 9, 1, 0, 0));
+    assert_eq!(ep.address(), 0);
 }
 
 #[test]
 fn a_bus_reset_returns_to_address_0_and_parks_the_bulk_pair() {
     let (mut p, ep) = enumerated(true);
+    assert_eq!(ep.address(), 9);
     let ops = step(&mut p, &ep, UsbEvent::BusReset);
     assert_eq!(
         ops,
         [
-            EpOp::SetAddress(0),
             EpOp::Ep0Reset,
             EpOp::CloseBulk,
             EpOp::Finish(UsbEvent::BusReset),
         ]
     );
+    assert_eq!(ep.address(), 0);
 }
 
 #[test]
