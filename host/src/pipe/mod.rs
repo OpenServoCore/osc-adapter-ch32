@@ -19,7 +19,7 @@ mod out_buffer;
 #[cfg(test)]
 mod tests;
 
-pub use control::{EP0_MPS, Identity};
+pub use control::{EP0_MPS, Identity, SERIAL_MAX};
 pub use in_queue::{IN_QUEUE_LEN, InSink};
 pub use out_buffer::REQUEST_BUFFER_LEN;
 
@@ -79,7 +79,8 @@ impl<E: Endpoints> Pipe<E> {
     ///
     /// # Panics
     ///
-    /// Panics if `identity` asks for more than 500 mA.
+    /// Panics if `identity` asks for more than 500 mA, or its serial number
+    /// is longer than [`SERIAL_MAX`] bytes.
     pub fn new(ep: E, identity: &Identity) -> Self {
         Self {
             ep,

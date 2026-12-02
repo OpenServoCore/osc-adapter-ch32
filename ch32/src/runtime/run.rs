@@ -38,9 +38,10 @@ pub fn run() -> ! {
         fail_blink(&mut led_pin);
     }
 
+    let uid = Endpoints::uid();
     let identity = Identity {
         product: "osc-adapter-wchlinke",
-        uid: Endpoints::uid(),
+        serial: &uid,
         // The adapter feeds its target's 3V3 rail from the bus.
         max_power_ma: 500,
     };

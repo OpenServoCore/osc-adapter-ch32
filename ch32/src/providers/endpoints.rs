@@ -78,6 +78,12 @@ fn in_queue_base() -> *mut u8 {
     unsafe { (&raw mut (*EP1_IN_QUEUE.get()).0).cast() }
 }
 
+/// The UID's three words as bytes, each word most significant byte first,
+/// so the serial string reads each word as one hex number.
+fn uid_bytes(words: [u32; 3]) -> [u8; 12] {
+    core::array::from_fn(|i| words[i / 4].to_be_bytes()[i % 4])
+}
+
 fn tog(data1: bool) -> EpTog {
     if data1 { EpTog::DATA1 } else { EpTog::DATA0 }
 }
@@ -94,9 +100,11 @@ impl Endpoints {
 
     /// Returns the chip's 96-bit unique ID, the serial number the
     /// descriptors report.
-    pub fn uid() -> [u32; 3] {
+    pub fn uid() -> [u8; 12] {
         // SAFETY: ESIG is a read-only factory region, always mapped.
-        core::array::from_fn(|w| unsafe { UID_BASE.add(w).read_volatile() })
+        uid_bytes(core::array::from_fn(|w| unsafe {
+            UID_BASE.add(w).read_volatile()
+        }))
     }
 
     fn ep0_buf() -> &'static mut [u8; EP0_MPS] {
@@ -321,5 +329,20 @@ impl traits::Endpoints for Endpoints {
         dregs()
             .ep_rx_ctrl(1)
             .modify(|w| w.set_mask_uep_r_tog(EpTog::DATA0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_uid_reads_word_by_word_most_significant_byte_first() {
+        assert_eq!(
+            uid_bytes([0x0123_4567, 0x89AB_CDEF, 0xDEAD_BEEF]),
+            [
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF
+            ]
+        );
     }
 }

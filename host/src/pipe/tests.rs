@@ -17,7 +17,9 @@ use crate::testutil::link::{Resp, Rig, req, rig_on};
 use crate::testutil::{EpOp, FakeEndpoints, WireOp};
 use crate::traits::UsbEvent;
 
-const UID: [u32; 3] = [0x0123_4567, 0x89AB_CDEF, 0xDEAD_BEEF];
+const UID: [u8; 12] = [
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF,
+];
 
 /// The two bulk packet sizes, as (high speed, packet size).
 const SPEEDS: [(bool, usize); 2] = [(true, 512), (false, 64)];
@@ -26,7 +28,7 @@ fn pipe(high_speed: bool) -> (Pipe<FakeEndpoints>, FakeEndpoints) {
     let ep = FakeEndpoints::new(high_speed);
     let identity = Identity {
         product: "osc-test",
-        uid: UID,
+        serial: &UID,
         max_power_ma: 500,
     };
     (Pipe::new(ep.clone(), &identity), ep)
@@ -252,6 +254,22 @@ fn the_descriptors_name_the_device_and_its_bulk_packet_size() {
         assert_eq!(product[0] as usize, product.len());
         assert_eq!(&product[2..6], [b'o', 0, b's', 0]);
     }
+}
+
+#[test]
+fn the_serial_number_is_its_bytes_in_hex() {
+    let ep = FakeEndpoints::new(false);
+    let identity = Identity {
+        product: "osc-test",
+        serial: &[0xE6, 0x61, 0x38, 0x52, 0x83, 0x07, 0x5A, 0x2C],
+        max_power_ma: 100,
+    };
+    let mut p = Pipe::new(ep.clone(), &identity);
+    step(&mut p, &ep, UsbEvent::BusReset);
+    let serial = control_read(&mut p, &ep, get_descriptor(3, 3, 255));
+    assert_eq!(serial[..2], [34, 3]);
+    let text: Vec<u8> = serial[2..].iter().step_by(2).copied().collect();
+    assert_eq!(text, b"e661385283075a2c");
 }
 
 #[test]
@@ -2080,7 +2098,7 @@ fn the_descriptors_keep_their_bytes() {
         let ep = FakeEndpoints::new(hs);
         let identity = Identity {
             product: "osc-adapter-wchlinke",
-            uid: UID,
+            serial: &UID,
             max_power_ma: 500,
         };
         let mut p = Pipe::new(ep.clone(), &identity);
