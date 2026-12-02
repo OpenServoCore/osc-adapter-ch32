@@ -177,9 +177,11 @@ max_tb_payload(2) mode(1) bps(4) deadline_us(2) diag(30)`
 ### 4.2 RAILS
 
 Drives the adapter's target power rails, where it has them (`RAILS`
-feature). Bit 0 is 3V3, bit 1 is 5V. Only bits set in `mask` change;
-`mask` 0 reads the rails without driving them. The result is the rails'
-state after the change.
+feature). Bit 0 is 3V3, bit 1 is 5V. Which of the two rails an adapter
+has, and which are on at boot, is a fact of its board. A rail the board
+lacks reads 0, and a request to turn it on changes nothing. Only bits set
+in `mask` change; `mask` 0 reads the rails without driving them. The
+result is the rails' state after the change.
 
 ### 4.3 ADAPTER_IAP
 

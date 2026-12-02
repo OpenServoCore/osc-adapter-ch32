@@ -1061,12 +1061,18 @@ pub mod link {
     use osc_servo_abi::baud::BaudRate;
 
     use crate::engine::HostBus;
-    use crate::link::{LinkServer, MAX_RESPONSE, RecordSink};
+    use crate::link::{LinkServer, MAX_RESPONSE, Rails, RecordSink};
     use osc_adapter_link::record::{
         DONE, ERROR, EXCHANGE_STREAM, FEATURE_ADAPTER_IAP, FEATURE_RAILS, FRAME, OSC_EXCHANGE,
     };
 
     use super::{FakeBaud, FakeDeadline, FakeRing, FakeStore, FakeWire, TestProviders};
+
+    /// The rails of the WCH-LinkE: 3V3 and 5V, both on at boot.
+    pub const BOARD_RAILS: Rails = Rails {
+        present: 0b11,
+        boot: 0b11,
+    };
     use crate::pipe::REQUEST_BUFFER_LEN;
 
     /// A sink that always has a slot: every record in a list.
@@ -1211,7 +1217,7 @@ pub mod link {
             BaudRate::B1000000,
         );
         Rig {
-            server: LinkServer::new(FEATURE_RAILS | FEATURE_ADAPTER_IAP),
+            server: LinkServer::new(FEATURE_RAILS | FEATURE_ADAPTER_IAP, BOARD_RAILS),
             pending: 0..0,
             store,
             bus,

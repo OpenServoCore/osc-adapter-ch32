@@ -16,7 +16,7 @@ use crate::providers::digital_out::DigitalOut;
 use crate::providers::edges::Edges;
 use crate::providers::endpoints::Endpoints;
 use crate::providers::loader::Loader;
-use crate::providers::pins::{self, LED_ON, RAIL_ON};
+use crate::providers::pins::{self, LED_ON, RAIL_ON, RAILS};
 use crate::providers::ring::RxRing;
 use crate::runtime::{Drivers, crash, init};
 
@@ -41,9 +41,14 @@ pub fn run() -> ! {
     let identity = Identity {
         product: "osc-adapter-wchlinke",
         uid: Endpoints::uid(),
+        // The adapter feeds its target's 3V3 rail from the bus.
+        max_power_ma: 500,
     };
     let mut pipe = Pipe::new(Endpoints, &identity);
-    let mut server = LinkServer::new(FEATURE_RAILS | FEATURE_ADAPTER_IAP | FEATURE_TINYBOOT);
+    let mut server = LinkServer::new(
+        FEATURE_RAILS | FEATURE_ADAPTER_IAP | FEATURE_TINYBOOT,
+        RAILS,
+    );
     server.set_diag(crash::diag());
     let mut led = Led::new(led_pin, LED_ON, LED_PULSE_US * systick::TICKS_PER_US);
 

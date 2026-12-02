@@ -132,10 +132,6 @@ pub const OUTCOME_TIMEOUT: u8 = 0x02;
 /// (link sec 6.2).
 pub const FLAG_GARBLE_AFTER_LAST_FRAME: u8 = 1 << 0;
 
-/// The rails state at adapter boot: both on, so a bare adapter powers its
-/// bus. Bit 0 is 3V3, bit 1 is 5V (link sec 4.2).
-pub const RAILS_BOOT_STATE: u8 = 0b11;
-
 /// INFO `reset` bit 0: pin reset (link sec 4.1).
 ///
 /// The `RESET_*` bits are the reset causes the adapter's chip records. A

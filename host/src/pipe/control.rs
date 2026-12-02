@@ -49,8 +49,9 @@ const QUALIFIER_DESC: [u8; 10] = [
     1, 0,
 ];
 
-/// Config + interface + two bulk endpoints; `mps` is speed-dependent.
-fn config_desc(dst: &mut [u8], mps: usize) -> usize {
+/// Config + interface + two bulk endpoints; `mps` is speed-dependent,
+/// `max_power` in units of 2 mA.
+fn config_desc(dst: &mut [u8], mps: usize, max_power: u8) -> usize {
     #[rustfmt::skip]
     let desc: [u8; 32] = [
         9, DESC_CONFIG, 32, 0,
@@ -58,7 +59,7 @@ fn config_desc(dst: &mut [u8], mps: usize) -> usize {
         1,                  // bConfigurationValue
         0,
         0x80,               // bus powered
-        250,                // 500 mA: the adapter feeds the DUT's 3V3 rail
+        max_power,
         // interface 0: osc-host, vendor class
         9, 4, 0, 0, 2, 0xFF, 0x00, 0x00, 4,
         // EP1 OUT bulk
@@ -124,6 +125,10 @@ pub struct Identity {
     pub product: &'static str,
     /// The chip's 96-bit unique ID. The serial number string is its hex.
     pub uid: [u32; 3],
+    /// The largest current the board draws from the bus, in mA, at most
+    /// 500.
+    /// It counts what the board feeds its target, such as a powered rail.
+    pub max_power_ma: u16,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -150,10 +155,16 @@ pub(super) struct Control {
     pub(super) stage: [u8; 256],
     serial: [u8; 24],
     product: &'static str,
+    /// bMaxPower, in units of 2 mA.
+    max_power: u8,
 }
 
 impl Control {
     pub(super) fn new(identity: &Identity) -> Self {
+        assert!(
+            identity.max_power_ma <= 500,
+            "USB 2.0 caps bMaxPower at 500 mA"
+        );
         let mut serial = [0u8; 24];
         for (w, word) in identity.uid.iter().enumerate() {
             for (i, item) in serial[w * 8..w * 8 + 8].iter_mut().enumerate() {
@@ -168,6 +179,7 @@ impl Control {
             stage: [0; 256],
             serial,
             product: identity.product,
+            max_power: (identity.max_power_ma / 2) as u8,
         }
     }
 
@@ -179,7 +191,7 @@ impl Control {
                 self.stage[..18].copy_from_slice(&DEVICE_DESC);
                 Some(18)
             }
-            DESC_CONFIG => Some(config_desc(&mut self.stage, mps)),
+            DESC_CONFIG => Some(config_desc(&mut self.stage, mps, self.max_power)),
             DESC_QUALIFIER => {
                 self.stage[..10].copy_from_slice(&QUALIFIER_DESC);
                 Some(10)

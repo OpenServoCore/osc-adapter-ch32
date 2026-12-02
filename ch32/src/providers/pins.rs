@@ -9,8 +9,8 @@
 //!   boot so the DUT side has power. PA5 shares package pin 2 with PA1
 //!   (double bond): PA1 stays an input.
 //! - PB12 = 5V rail enable, ACTIVE LOW (CH217K U3), driven low at boot -
-//!   both rails default ON so a bare adapter powers its bus; the link's
-//!   RAILS_BOOT_STATE mirror must match.
+//!   both rails default ON so a bare adapter powers its bus; `RAILS.boot`
+//!   must match.
 //! - PB2 = unbonded die pad (datasheet Note 5): input pull-down to stop
 //!   input-buffer leakage.
 //! - PC9 = blue LED, active low. PA8 is its package-pin-12 twin (double
@@ -30,6 +30,7 @@
 
 use ch32_metapac::{GPIOA, GPIOB, GPIOC};
 
+use osc_host::link::Rails;
 use osc_host::traits::Level;
 
 use crate::hal::gpio::{self, PinMode};
@@ -80,3 +81,10 @@ pub const fn rail_5v() -> DigitalOut {
 
 /// Both rail enables are active low.
 pub const RAIL_ON: Level = Level::Low;
+
+/// The board's rails for the link server: 3V3 and 5V, both turned on by
+/// [`Pins::init`].
+pub const RAILS: Rails = Rails {
+    present: 0b11,
+    boot: 0b11,
+};

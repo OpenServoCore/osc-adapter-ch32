@@ -75,7 +75,11 @@ pub struct Pipe<E: Endpoints> {
 
 impl<E: Endpoints> Pipe<E> {
     /// Returns a pipe that waits for the host's bus reset. `identity` fills
-    /// the product and serial number strings.
+    /// the product and serial number strings and the power draw.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `identity` asks for more than 500 mA.
     pub fn new(ep: E, identity: &Identity) -> Self {
         Self {
             ep,
