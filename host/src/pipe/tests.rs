@@ -918,7 +918,8 @@ fn a_record_start_with_no_packet_of_room_behind_it_moves_to_the_base() {
 /// A packet the endpoint refuses, written where the parked endpoint points,
 /// changes no byte in use. This covers the endpoint parked with nothing
 /// moving. Three windows rely instead on the controller not writing a
-/// refused packet, which is not established (`Endpoints::out_park`). A
+/// refused packet, which the manual does not state and a CH32V305 was
+/// seen to keep to (`Endpoints::out_park`). A
 /// packet refused before its predecessor is served lands on the
 /// predecessor. A request start moved to the base can lie under the parked
 /// room until the accept

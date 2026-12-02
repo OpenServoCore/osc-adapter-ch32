@@ -152,8 +152,10 @@ pub enum UsbEvent {
 /// every buffer the controller reads or writes. While a transfer event is
 /// taken and not yet finished, the controller answers the host with NAK
 /// (RM sec 22.2.1.1), so the driver arms its answer before the host can see
-/// the endpoint again. Whether the controller also answers NAK on endpoint
-/// 1 while only a SETUP's flag is set is not established.
+/// the endpoint again. The manual does not say whether the controller also
+/// answers NAK on endpoint 1 while only a SETUP's flag is set. On a
+/// CH32V305, 200 streamed bursts all arrived whole with control requests
+/// sent in a loop beside them.
 pub trait Endpoints {
     /// Takes the next controller event. A flag that needs no driver action
     /// (a suspend, a token the device does not use) is cleared here and
@@ -228,8 +230,13 @@ pub trait Endpoints {
     /// changes nothing even if the controller writes it.
     ///
     /// Three windows rely on the controller not writing a packet it refuses
-    /// with NAK at all. Whether it does is not established, nor whether it
-    /// takes a new address late.
+    /// with NAK at all, and on it taking a new address at once. The manual
+    /// states neither. A CH32V305 was seen to keep to both: a host wrote
+    /// transfers of 40 KB without reading until the endpoint parked for
+    /// good, 600 times at full speed and 600 at high speed, which opens
+    /// all three windows, and every request was answered whole. A port to
+    /// another controller has to show the same of it, or keep every byte
+    /// in use out of the parked room in these windows too.
     ///
     /// - Between an OUT completion and its service the endpoint still
     ///   points at the packet just received, so a refused packet lands on

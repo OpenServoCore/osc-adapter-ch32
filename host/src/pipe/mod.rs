@@ -405,9 +405,11 @@ impl<E: Endpoints> Pipe<E> {
 
     /// Accepts at once if room clear of the frame last reported is there,
     /// else parks where a refused packet hits no byte in use. The event in
-    /// hand is a SETUP. Whether the controller answers NAK on endpoint 1
-    /// until it is finished, so that the OUT endpoint moves with no packet
-    /// on its way, is not established.
+    /// hand is a SETUP. The manual does not say whether the controller
+    /// answers NAK on endpoint 1 until it is finished, so that the OUT
+    /// endpoint moves with no packet on its way. On a CH32V305, 200 new
+    /// sessions opened into a running stream each answered their first
+    /// request.
     fn accept_or_park(&mut self) {
         if !self.try_accept() {
             let at = self.out.park_room(self.mps());
