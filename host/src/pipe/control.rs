@@ -190,15 +190,22 @@ impl Control {
     }
 
     /// Writes descriptor `kind` number `idx` into the stage and returns its
-    /// length, or `None` for a descriptor the device does not have.
-    pub(super) fn load_descriptor(&mut self, kind: u8, idx: u8, mps: usize) -> Option<usize> {
+    /// length, or `None` for a descriptor the device does not have. A
+    /// device that cannot run at high speed has no qualifier.
+    pub(super) fn load_descriptor(
+        &mut self,
+        kind: u8,
+        idx: u8,
+        mps: usize,
+        high_speed_capable: bool,
+    ) -> Option<usize> {
         match kind {
             DESC_DEVICE => {
                 self.stage[..18].copy_from_slice(&DEVICE_DESC);
                 Some(18)
             }
             DESC_CONFIG => Some(config_desc(&mut self.stage, mps, self.max_power)),
-            DESC_QUALIFIER => {
+            DESC_QUALIFIER if high_speed_capable => {
                 self.stage[..10].copy_from_slice(&QUALIFIER_DESC);
                 Some(10)
             }

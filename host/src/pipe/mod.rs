@@ -270,8 +270,12 @@ impl<E: Endpoints> Pipe<E> {
         let reply: Option<usize> = match (req_type, request) {
             GET_DESCRIPTOR => {
                 let mps = self.mps();
-                self.ctl
-                    .load_descriptor((value >> 8) as u8, (value & 0xFF) as u8, mps)
+                self.ctl.load_descriptor(
+                    (value >> 8) as u8,
+                    (value & 0xFF) as u8,
+                    mps,
+                    E::HIGH_SPEED_CAPABLE,
+                )
             }
             GET_STATUS_DEVICE | GET_STATUS_INTERFACE | GET_STATUS_ENDPOINT => {
                 self.ctl.stage[..2].copy_from_slice(&[0, 0]);

@@ -273,6 +273,23 @@ fn the_serial_number_is_its_bytes_in_hex() {
 }
 
 #[test]
+fn a_full_speed_only_controller_stalls_the_qualifier() {
+    let ep = FakeEndpoints::<false>::new(false);
+    let identity = Identity {
+        product: "osc-test",
+        serial: &UID,
+        max_power_ma: 500,
+    };
+    let mut p = Pipe::new(ep.clone(), &identity);
+    for event in [UsbEvent::BusReset, get_descriptor(6, 0, 10)] {
+        ep.clear();
+        ep.event(event);
+        p.poll();
+    }
+    assert!(ep.log().contains(&EpOp::Ep0Stall));
+}
+
+#[test]
 fn set_address_takes_effect_after_the_status_stage() {
     let (mut p, ep) = pipe(true);
     step(&mut p, &ep, UsbEvent::BusReset);
