@@ -39,6 +39,25 @@ use out_buffer::OutBuffer;
 /// derives from it.
 pub const FLUSH_BOUND_US: u32 = 100_000;
 
+// The `(bmRequestType, bRequest)` pairs the pipe answers: USB 2.0 sec 9.4,
+// and link sec 8.2 for OPEN_SESSION.
+const GET_STATUS_DEVICE: (u8, u8) = (0x80, 0);
+const GET_STATUS_INTERFACE: (u8, u8) = (0x81, 0);
+const GET_STATUS_ENDPOINT: (u8, u8) = (0x82, 0);
+const CLEAR_FEATURE_ENDPOINT: (u8, u8) = (0x02, 1);
+const SET_ADDRESS: (u8, u8) = (0x00, 5);
+const GET_DESCRIPTOR: (u8, u8) = (0x80, 6);
+const GET_CONFIGURATION: (u8, u8) = (0x80, 8);
+const SET_CONFIGURATION: (u8, u8) = (0x00, 9);
+const GET_INTERFACE: (u8, u8) = (0x81, 10);
+const SET_INTERFACE: (u8, u8) = (0x01, 11);
+const MS_OS_DESCRIPTOR: (u8, u8) = (0xC0, MS_VENDOR_CODE);
+const OPEN_SESSION: (u8, u8) = (0x41, USB_REQ_OPEN_SESSION);
+
+/// The bmRequestType bit set when a request's data stage runs device to
+/// host.
+const DEVICE_TO_HOST: u8 = 0x80;
+
 /// The USB pipe driver over the controller's endpoints `E`.
 pub struct Pipe<E: Endpoints> {
     ep: E,
@@ -205,10 +224,17 @@ impl<E: Endpoints> Pipe<E> {
     fn on_bus_reset(&mut self) {
         self.ep.set_address(0);
         self.ep.ep0_reset();
-        // EP1 parks until SET_CONFIGURATION re-enables it.
-        self.ep.close_bulk();
         self.ctl.state = Ep0::Idle;
         self.ctl.address_pending = None;
+        self.close_bulk_pair();
+    }
+
+    /// Parks EP1 until SET_CONFIGURATION re-enables it, and ends the
+    /// session that rode it. An unconfigured device has no bulk pair (USB
+    /// 2.0 sec 9.1.1.5), and the outstanding bus request goes with the
+    /// session.
+    fn close_bulk_pair(&mut self) {
+        self.ep.close_bulk();
         self.configured = false;
         self.start_session();
     }
@@ -228,27 +254,32 @@ impl<E: Endpoints> Pipe<E> {
         // A SETUP mid-transfer aborts the old one (control-pipe law).
         self.ctl.state = Ep0::Idle;
 
+        // No request of this device has an OUT data stage. A host to device
+        // request that announces one is stalled as a request error (USB 2.0
+        // sec 9.2.7) before its action runs.
+        if req_type & DEVICE_TO_HOST == 0 && length != 0 {
+            self.ep0_stall();
+            return;
+        }
+
         let reply: Option<usize> = match (req_type, request) {
-            // GET_DESCRIPTOR
-            (0x80, 6) => {
+            GET_DESCRIPTOR => {
                 let mps = self.mps();
                 self.ctl
                     .load_descriptor((value >> 8) as u8, (value & 0xFF) as u8, mps)
             }
-            // GET_STATUS (device/interface/endpoint)
-            (0x80..=0x82, 0) => {
+            GET_STATUS_DEVICE | GET_STATUS_INTERFACE | GET_STATUS_ENDPOINT => {
                 self.ctl.stage[..2].copy_from_slice(&[0, 0]);
                 Some(2)
             }
-            // SET_ADDRESS: applied after the status stage (controller law).
-            (0x00, 5) => {
+            // Applied after the status stage (controller law).
+            SET_ADDRESS => {
                 self.ctl.address_pending = Some((value & 0x7F) as u8);
                 Some(0)
             }
-            // SET_CONFIGURATION
-            (0x00, 9) => match value {
+            SET_CONFIGURATION => match value {
                 0 => {
-                    self.configured = false;
+                    self.close_bulk_pair();
                     Some(0)
                 }
                 1 => {
@@ -257,22 +288,21 @@ impl<E: Endpoints> Pipe<E> {
                 }
                 _ => None,
             },
-            // GET_CONFIGURATION
-            (0x80, 8) => {
+            GET_CONFIGURATION => {
                 self.ctl.stage[0] = self.configured as u8;
                 Some(1)
             }
-            // GET_INTERFACE / SET_INTERFACE (one interface, one alt)
-            (0x81, 10) => {
+            // One interface, one alternate setting.
+            GET_INTERFACE => {
                 self.ctl.stage[0] = 0;
                 Some(1)
             }
-            (0x01, 11) if value == 0 => Some(0),
+            SET_INTERFACE if value == 0 => Some(0),
             // CLEAR_FEATURE(ENDPOINT_HALT): the named EP1 toggle goes back
             // to DATA0 in the pipe and in the endpoint's register both. The
             // register is not rewritten until the next packet otherwise,
             // and the packets in between are taken for duplicates.
-            (0x02, 1) if value == 0 => {
+            CLEAR_FEATURE_ENDPOINT if value == 0 => {
                 match index as u8 {
                     0x01 => {
                         self.rx_tog = false;
@@ -286,9 +316,9 @@ impl<E: Endpoints> Pipe<E> {
                 }
                 Some(0)
             }
-            // MS OS 2.0 descriptor set request
-            (0xC0, MS_VENDOR_CODE) if index == 7 => Some(control::ms_os_desc(&mut self.ctl.stage)),
-            (0x41, USB_REQ_OPEN_SESSION) if self.configured && index == 0 => {
+            // The MS OS 2.0 descriptor set.
+            MS_OS_DESCRIPTOR if index == 7 => Some(control::ms_os_desc(&mut self.ctl.stage)),
+            OPEN_SESSION if self.configured && index == 0 => {
                 self.open_session();
                 Some(0)
             }

@@ -322,6 +322,45 @@ fn an_unknown_request_stalls_endpoint_0() {
 }
 
 #[test]
+fn a_no_data_request_with_a_nonzero_wlength_stalls_and_changes_nothing() {
+    let (mut p, ep) = enumerated(true);
+    let set_address = setup(0x00, 5, 0x2A, 0, 1);
+    assert_eq!(
+        step(&mut p, &ep, set_address),
+        [
+            EpOp::Ep0OutNak,
+            EpOp::Ep0InNak,
+            EpOp::Ep0Stall,
+            EpOp::Finish(set_address)
+        ]
+    );
+    assert_eq!(
+        step(&mut p, &ep, EP0_IN),
+        [EpOp::Finish(EP0_IN)],
+        "no status stage, no address applied"
+    );
+    for other in [
+        setup(0x00, 9, 0, 0, 1),
+        setup(0x01, 11, 0, 0, 1),
+        setup(0x02, 1, 0, 0x81, 1),
+        setup(0x41, USB_REQ_OPEN_SESSION, 0, 0, 1),
+    ] {
+        assert_eq!(
+            step(&mut p, &ep, other),
+            [
+                EpOp::Ep0OutNak,
+                EpOp::Ep0InNak,
+                EpOp::Ep0Stall,
+                EpOp::Finish(other)
+            ]
+        );
+    }
+    assert!(!p.take_new_session());
+    assert!(ep.bulk_open());
+    assert_eq!(control_read(&mut p, &ep, setup(0x80, 8, 0, 0, 1)), [1]);
+}
+
+#[test]
 fn open_session_stalls_before_the_device_is_configured() {
     let (mut p, ep) = pipe(true);
     step(&mut p, &ep, UsbEvent::BusReset);
@@ -415,6 +454,37 @@ fn set_configuration_opens_a_session_and_resets_both_toggles() {
         ep.host_out(&request(2, 5), true);
         p.poll();
         assert_eq!(parked_on(&ep), Some(true), "OUT took DATA0");
+    }
+}
+
+#[test]
+fn set_configuration_0_closes_the_bulk_pair_and_1_reopens_it_on_data0() {
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        toggles_at_data1(&mut p, &ep);
+        arm(&mut p, &[3; 20]);
+        let ops = control_write(&mut p, &ep, setup(0x00, 9, 0, 0, 0));
+        assert!(ops.contains(&EpOp::CloseBulk), "{ops:?}");
+        assert!(!ep.bulk_open());
+        assert!(!ep.in_armed(), "the IN packet in flight is dropped");
+        assert!(!ep.out_accepting());
+        assert!(p.take_new_session(), "the session ends with the pair");
+        queue(&mut p, &[4]);
+        assert!(!p.can_send(), "nothing is sent on a closed pair");
+
+        let ops = control_write(&mut p, &ep, setup(0x00, 9, 1, 0, 0));
+        assert!(ops.contains(&EpOp::OpenBulk(mps)));
+        assert!(ep.bulk_open());
+        assert!(p.take_new_session());
+        assert_eq!(
+            send(&mut p, &ep, &[2]),
+            [(vec![2], false)],
+            "IN on DATA0, no record of the closed session"
+        );
+        ep.clear();
+        assert!(ep.host_out_on(&request(2, 5), false), "OUT takes DATA0");
+        p.poll();
+        assert_eq!(take_out(&mut p, &ep), Some(request(2, 5)));
     }
 }
 
