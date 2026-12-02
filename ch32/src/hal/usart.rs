@@ -78,8 +78,8 @@ pub fn data_addr(r: Regs) -> u32 {
     r.datar().as_ptr() as u32
 }
 
-// SAFETY: CTLR1 is written from MAIN, the engine vectors and the USART3
-// vector above them; CS keeps every RMW atomic.
+// CTLR1 is written from MAIN, the engine vectors and the USART3 vector
+// above them. The critical section keeps every read-modify-write atomic.
 #[inline(always)]
 pub fn set_tc_irq(r: Regs, enable: bool) {
     critical_section::with(|_| {

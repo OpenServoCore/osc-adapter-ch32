@@ -11,12 +11,15 @@ use core::ops::Range;
 
 use ch32_metapac::usbhs::regs::EpConfig;
 use ch32_metapac::usbhs::vals::{EpRxResponse, EpTog, EpTxResponse, SpeedType, UsbToken};
-use osc_host::pipe::{IN_QUEUE_LEN, REQUEST_BUFFER_LEN};
+use osc_host::pipe::{EP0_MPS, IN_QUEUE_LEN, REQUEST_BUFFER_LEN};
 use osc_host::traits::{self, UsbEvent};
 
 use crate::hal::usbhs::{self, dregs, regs};
 
-const EP0_MPS: usize = 64;
+/// Endpoint 1 in the pac's per-endpoint fields that start at endpoint 1
+/// (the DMA addresses and the enables). The control and length registers
+/// start at endpoint 0 and take the endpoint number.
+const EP1_IDX: usize = 0;
 
 /// ESIG 96-bit UID (RM: 0x1FFFF7E8), the serial string source.
 const UID_BASE: *const u32 = 0x1FFF_F7E8 as *const u32;
@@ -222,8 +225,8 @@ impl traits::Endpoints for Endpoints {
         d.ep_max_len(1).write(|w| w.set_len(mps as u16));
         // Bulk is EpType reset default; buf_mod stays single-buffer.
         d.ep_config().modify(|w| {
-            w.set_t_en(0, true);
-            w.set_r_en(0, true);
+            w.set_t_en(EP1_IDX, true);
+            w.set_r_en(EP1_IDX, true);
         });
         d.ep_rx_ctrl(1).write(|w| {
             w.set_mask_uep_r_tog(EpTog::DATA0);
@@ -275,7 +278,7 @@ impl traits::Endpoints for Endpoints {
 
     fn in_send(&mut self, offset: usize, len: usize, data1: bool) {
         let d = dregs();
-        d.ep_tx_dma(0)
+        d.ep_tx_dma(EP1_IDX)
             .write_value(in_queue_base() as u32 + offset as u32);
         d.ep_t_len(1).write(|w| w.set_len(len as u16));
         d.ep_tx_ctrl(1).modify(|w| {
@@ -298,7 +301,7 @@ impl traits::Endpoints for Endpoints {
 
     fn out_accept(&mut self, offset: usize) {
         let d = dregs();
-        d.ep_rx_dma(0)
+        d.ep_rx_dma(EP1_IDX)
             .write_value(requests_base() as u32 + offset as u32);
         d.ep_rx_ctrl(1)
             .modify(|w| w.set_mask_uep_r_res(EpRxResponse::ACK));
@@ -310,7 +313,7 @@ impl traits::Endpoints for Endpoints {
             w.set_mask_uep_r_tog(tog(data1));
             w.set_mask_uep_r_res(EpRxResponse::NAK);
         });
-        d.ep_rx_dma(0)
+        d.ep_rx_dma(EP1_IDX)
             .write_value(requests_base() as u32 + offset as u32);
     }
 

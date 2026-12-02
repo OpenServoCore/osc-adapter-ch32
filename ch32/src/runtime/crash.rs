@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use osc_adapter_link::record::{self, Diag};
 
-use crate::hal::{pfic, rcc};
+use crate::hal::rcc;
 
 // Bump on any `Record` layout change: the record outlives a reflash, and a
 // layout must never adopt fields another layout wrote.
@@ -121,6 +121,7 @@ fn adopt(por: bool) -> u8 {
 
 /// Exception fields in, `seq` up. Adopts a blank record first: a trap
 /// before `boot` must still leave evidence.
+#[cfg(any(target_arch = "riscv32", test))]
 fn write_exception(mcause: u32, mepc: u32, mtval: u32) {
     if !valid() {
         reset_record();
@@ -175,9 +176,10 @@ pub fn note_hse_fail() {
 
 /// The trap backstop's tail: record the exception, then reset. The loader
 /// re-enters the app, bringup re-attaches USB, INFO carries the evidence.
+#[cfg(target_arch = "riscv32")]
 pub fn exception(mcause: u32, mepc: u32, mtval: u32) -> ! {
     write_exception(mcause, mepc, mtval);
-    pfic::software_reset()
+    crate::hal::pfic::software_reset()
 }
 
 pub fn diag() -> Diag {

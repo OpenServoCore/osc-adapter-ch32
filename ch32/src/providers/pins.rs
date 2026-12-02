@@ -36,6 +36,7 @@ use crate::hal::gpio::{self, PinMode};
 use crate::providers::digital_out::DigitalOut;
 
 pub const BUS_PIN: usize = 10; // PB10
+const BUS_RX_PIN: usize = 11; // PB11
 
 pub struct Pins;
 
@@ -47,10 +48,10 @@ impl Pins {
         gpio::set_level(GPIOB, 12, false);
         gpio::configure(GPIOB, 12, PinMode::OUTPUT_2MHZ);
 
-        gpio::set_level(GPIOB, 10, true); // pull-up select until bus_attach
-        gpio::configure(GPIOB, 10, PinMode::INPUT_PULL);
-        gpio::set_level(GPIOB, 11, true); // pull-up select
-        gpio::configure(GPIOB, 11, PinMode::INPUT_PULL);
+        gpio::set_level(GPIOB, BUS_PIN, true); // pull-up select until bus_attach
+        gpio::configure(GPIOB, BUS_PIN, PinMode::INPUT_PULL);
+        gpio::set_level(GPIOB, BUS_RX_PIN, true); // pull-up select
+        gpio::configure(GPIOB, BUS_RX_PIN, PinMode::INPUT_PULL);
         gpio::set_level(GPIOB, 2, false); // pull-down select
         gpio::configure(GPIOB, 2, PinMode::INPUT_PULL);
 

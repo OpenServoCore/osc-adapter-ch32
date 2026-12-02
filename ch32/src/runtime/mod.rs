@@ -3,11 +3,11 @@
 //! reset-surviving record the backstop and the watchdog leave behind), run
 //! (the main loop).
 
-pub mod crash;
-pub mod init;
+pub(crate) mod crash;
+pub(crate) mod init;
 pub mod isr;
-pub mod registry;
+pub(crate) mod registry;
 pub mod run;
-pub mod trap;
+pub(crate) mod trap;
 
-pub use registry::Drivers;
+pub(crate) use registry::Drivers;

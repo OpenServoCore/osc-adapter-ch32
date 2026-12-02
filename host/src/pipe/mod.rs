@@ -19,7 +19,7 @@ mod out_buffer;
 #[cfg(test)]
 mod tests;
 
-pub use control::Identity;
+pub use control::{EP0_MPS, Identity};
 pub use in_queue::{IN_QUEUE_LEN, InSink};
 pub use out_buffer::REQUEST_BUFFER_LEN;
 
@@ -29,7 +29,7 @@ use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
 
 use crate::traits::{Endpoints, UsbEvent};
 
-use control::{BULK_MPS_FS, BULK_MPS_HS, Control, EP0_MPS, Ep0, MS_VENDOR_CODE};
+use control::{BULK_MPS_FS, BULK_MPS_HS, Control, Ep0, MS_VENDOR_CODE};
 use in_queue::{InQueue, owes_zlp};
 use out_buffer::OutBuffer;
 
