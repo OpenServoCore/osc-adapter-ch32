@@ -43,8 +43,19 @@ pub trait RecordSink {
 pub enum AdapterRequest {
     /// Flush the pipe, disarm the resident bootloader's arm flag, reset.
     EnterBootloader,
-    /// Drive the DUT power rails to this absolute state.
+    /// Drive the DUT power rails to this absolute state. A rail the board
+    /// lacks ([`Rails::present`]) is always false.
     SetRails { v3v3: bool, v5: bool },
+}
+
+/// The board's target power rails, in the bits of the RAILS request: bit 0
+/// is 3V3, bit 1 is 5V (link sec 4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rails {
+    /// The rails the board has. A RAILS request leaves the others off.
+    pub present: u8,
+    /// The rails the board turns on at boot, before any request.
+    pub boot: u8,
 }
 
 /// The bus request the engine is working on: its DONE echoes the kind and
@@ -64,6 +75,7 @@ struct AdapterState {
     rails_dirty: bool,
     enter_loader: bool,
     rails: u8,
+    rails_present: u8,
     diag: rec::Diag,
     uptime_ticks: u64,
 }
@@ -88,8 +100,10 @@ impl LinkServer {
     /// `features`: what the chip has (`FEATURE_RAILS`, `FEATURE_ADAPTER_IAP`,
     /// `FEATURE_TINYBOOT`).
     /// The server adds `FEATURE_INSTRUMENT` when it serves the instrument
-    /// kinds and drops any bit it has no handler for.
-    pub fn new(features: u16) -> Self {
+    /// kinds and drops any bit it has no handler for. `rails` is the board's
+    /// rails and their state at boot, which RAILS reports until a request
+    /// changes it.
+    pub fn new(features: u16, rails: Rails) -> Self {
         let instrument = if cfg!(feature = "bench") {
             rec::FEATURE_INSTRUMENT
         } else {
@@ -106,7 +120,8 @@ impl LinkServer {
                 adapter: AdapterState {
                     rails_dirty: false,
                     enter_loader: false,
-                    rails: rec::RAILS_BOOT_STATE,
+                    rails: rails.boot & rails.present,
+                    rails_present: rails.present,
                     diag: rec::Diag::default(),
                     uptime_ticks: 0,
                 },
@@ -541,6 +556,7 @@ impl Core {
             }
             Req::Rails { state, mask } => {
                 let a = &mut self.adapter;
+                let mask = mask & a.rails_present;
                 a.rails = (a.rails & !mask) | (state & mask);
                 a.rails_dirty |= mask != 0;
                 let rails = a.rails;
@@ -612,7 +628,7 @@ mod tests {
     use super::*;
     use crate::engine::tb_framer::tb_crc;
     use crate::testutil::link::Rig;
-    use crate::testutil::link::{Resp, ping, req, rig, stream_arm};
+    use crate::testutil::link::{BOARD_RAILS, Resp, ping, req, rig, stream_arm};
     use crate::testutil::{FakeDeadline, WireOp, sealed_status};
     use osc_adapter_link::record::*;
 
@@ -756,7 +772,7 @@ mod tests {
     #[test]
     fn features_the_server_cannot_serve_are_not_reported() {
         let mut r = rig();
-        r.server = LinkServer::new(0xFFFF);
+        r.server = LinkServer::new(0xFFFF, BOARD_RAILS);
         r.send(&req(GET_INFO, 0, &[]));
         let [Resp::Done { result, .. }] = &r.take()[..] else {
             panic!("one DONE");
@@ -1060,7 +1076,7 @@ mod tests {
     #[test]
     fn unknown_and_unsupported_kinds() {
         let mut r = rig();
-        r.server = LinkServer::new(0);
+        r.server = LinkServer::new(0, BOARD_RAILS);
         for kind in [0x03, 0x11, 0x23, 0x31, 0x67, 0x7F, 0x80, 0xFF] {
             r.send(&req(kind, 1, &[]));
             assert_eq!(
@@ -1269,6 +1285,35 @@ mod tests {
     }
 
     #[test]
+    fn the_rails_follow_the_board() {
+        let mut r = rig();
+        let rails = Rails {
+            present: 0b01,
+            boot: 0b00,
+        };
+        r.server = LinkServer::new(FEATURE_RAILS, rails);
+        r.send(&req(RAILS, 1, &[0b00, 0b00]));
+        r.send(&req(RAILS, 2, &[0b10, 0b10]));
+        r.send(&req(RAILS, 3, &[0b11, 0b11]));
+        let states: Vec<Vec<u8>> = r
+            .take()
+            .into_iter()
+            .map(|resp| match resp {
+                Resp::Done { result, .. } => result,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(states, [vec![0b00], vec![0b00], vec![0b01]], "no 5V rail");
+        assert_eq!(
+            r.server.take_adapter_request(),
+            Some(AdapterRequest::SetRails {
+                v3v3: true,
+                v5: false
+            })
+        );
+    }
+
+    #[test]
     fn zero_mask_reads_the_rails_without_driving_them() {
         let mut r = rig();
         r.send(&req(RAILS, 1, &[0b11, 0b00]));
@@ -1277,7 +1322,7 @@ mod tests {
             [Resp::Done {
                 seq: 1,
                 kind: RAILS,
-                result: vec![RAILS_BOOT_STATE]
+                result: vec![BOARD_RAILS.boot]
             }]
         );
         assert_eq!(r.server.take_adapter_request(), None);
@@ -1621,7 +1666,7 @@ mod tests {
     }
     fn tb_rig() -> Rig {
         let mut r = rig();
-        r.server = LinkServer::new(CHIP | FEATURE_TINYBOOT);
+        r.server = LinkServer::new(CHIP | FEATURE_TINYBOOT, BOARD_RAILS);
         r
     }
 

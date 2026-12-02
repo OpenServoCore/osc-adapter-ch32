@@ -11,7 +11,7 @@ pub mod server;
 #[cfg_attr(not(feature = "bench"), path = "wire_stub.rs")]
 mod wire;
 
-pub use server::{AdapterRequest, LinkServer, RecordSink};
+pub use server::{AdapterRequest, LinkServer, Rails, RecordSink};
 
 /// Largest request the adapter accepts, `len` included: comfortably past
 /// an OSC_EXCHANGE with a 252-byte payload.

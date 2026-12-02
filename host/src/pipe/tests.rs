@@ -27,6 +27,7 @@ fn pipe(high_speed: bool) -> (Pipe<FakeEndpoints>, FakeEndpoints) {
     let identity = Identity {
         product: "osc-test",
         uid: UID,
+        max_power_ma: 500,
     };
     (Pipe::new(ep.clone(), &identity), ep)
 }
@@ -2080,6 +2081,7 @@ fn the_descriptors_keep_their_bytes() {
         let identity = Identity {
             product: "osc-adapter-wchlinke",
             uid: UID,
+            max_power_ma: 500,
         };
         let mut p = Pipe::new(ep.clone(), &identity);
         step(&mut p, &ep, UsbEvent::BusReset);
