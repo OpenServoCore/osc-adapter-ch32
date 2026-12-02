@@ -272,6 +272,9 @@ struct Await {
     want: Want,
     /// The window, ticks.
     window: u32,
+    /// One starve horizon at the await's rate, ticks: the quiet that
+    /// garble behind a completing status paces.
+    horizon: u32,
 }
 
 impl Await {
@@ -448,10 +451,7 @@ impl<P: Providers> HostBus<P> {
             State::Transmitting(plan) => {
                 let tx = self.frame.len as u32 * self.byte_ticks();
                 let owed = match plan {
-                    Plan::Osc(shape) => Want::of(shape.replies).map(|want| {
-                        let window = self.window_for(&shape);
-                        (window, Await { want, window }.rearm())
-                    }),
+                    Plan::Osc(shape) => self.await_for(&shape).map(|a| (a.window, a.rearm())),
                     Plan::Tb(tb) => {
                         (!matches!(tb.expect, TbExpect::None)).then_some((tb.window, 0))
                     }
@@ -689,14 +689,13 @@ impl<P: Providers> HostBus<P> {
             return;
         }
         self.tx.release();
-        let Some(want) = Want::of(shape.replies) else {
+        let Some(a) = self.await_for(&shape) else {
             return self.finish(Outcome::Sent);
         };
-        let window = self.window_for(&shape);
         self.got = 0;
         self.last_written = self.ring.written();
-        self.state = State::Awaiting(Await { want, window });
-        self.arm(self.deadline.now().wrapping_add(window));
+        self.state = State::Awaiting(a);
+        self.arm(self.deadline.now().wrapping_add(a.window));
     }
 
     fn tb_sent(&mut self, tb: TbPlan) {
@@ -778,16 +777,10 @@ impl<P: Providers> HostBus<P> {
     }
 
     fn poll_await(&mut self, now: u32, a: Await) -> Option<Event<'_>> {
-        // Stream awaits ride the one wide client window: no per-frame or
-        // per-progress re-arm anywhere below.
-        let stream = a.fixed();
-        // Precomputed: the status arm below runs under a live ring borrow,
-        // where whole-`self` helpers can't be called.
-        let pace_at = now.wrapping_add(wire::STARVE_HORIZON_BYTE_TIMES * self.byte_ticks());
         // A yielded status is recorded as coordinates and materialized only
         // after every mutation - returning the ring borrow from inside the
         // walk would pin it across the timeout path below.
-        let mut emit: Option<(u8, Id, Inst, usize, usize)> = None;
+        let mut emit: Option<(Id, Inst, usize, usize)> = None;
         loop {
             let marked = self.ring.marked();
             let written = self.ring.written();
@@ -796,99 +789,92 @@ impl<P: Providers> HostBus<P> {
                 .step(self.ring.bytes(), written, self.ring.marks(), marked)
             {
                 Step::Frame(f) if f.inst.is_status() => {
-                    self.got = self.got.wrapping_add(1);
-                    self.evidence.statuses = self.evidence.statuses.saturating_add(1);
-                    self.evidence.garble_after_last_frame = false;
-                    let done = match a.want {
-                        Want::Count(n) => self.got == n,
-                        Want::Collect => false,
-                        Want::Stream => tel::stream_last(f.inst, f.payload),
-                    };
-                    if done {
-                        self.deadline.cancel();
-                        self.state = State::Idle;
-                        // Ring content no verdict consumed by terminal time
-                        // is evidence, not silence (see the horizon path).
-                        let left = self.framer.unresolved(written);
-                        if left > 0 {
-                            self.evidence.garble = self.evidence.garble.saturating_add(left);
-                            self.evidence.garble_after_last_frame = true;
-                        }
-                        if self.evidence.garble > 0 {
-                            self.pace_until = Some(pace_at);
-                            self.quiet_mark = written;
-                        }
-                        self.pending_done = Some(Terminal {
-                            outcome: Outcome::Complete,
-                            tick: now,
-                            evidence: core::mem::take(&mut self.evidence),
-                        });
-                    } else if !stream {
-                        self.deadline_at = now.wrapping_add(a.window);
-                        self.deadline.set(self.deadline_at);
-                    }
-                    self.last_written = written;
-                    emit = Some((
-                        self.got.wrapping_sub(1),
-                        f.id,
-                        f.inst,
-                        f.payload_pos,
-                        f.payload.len(),
-                    ));
+                    let last = a.fixed() && tel::stream_last(f.inst, f.payload);
+                    emit = Some((f.id, f.inst, f.payload_pos, f.payload.len()));
+                    self.await_status(now, written, a, last);
                     break;
                 }
                 Step::Frame(f) => {
                     // A CRC-clean non-status while awaiting: a rogue talker.
                     // Junk for evidence purposes, but still wire progress.
                     let footprint = wire::footprint(wire::len_for(f.payload.len() as u8)) as u16;
-                    self.evidence.garble = self.evidence.garble.saturating_add(footprint);
-                    self.evidence.garble_after_last_frame = true;
-                    if !stream {
-                        self.deadline_at = now.wrapping_add(a.window);
-                        self.deadline.set(self.deadline_at);
-                    }
+                    self.await_junk(now, a, footprint);
                 }
-                Step::Garble(n) => {
-                    self.evidence.garble = self.evidence.garble.saturating_add(n);
-                    self.evidence.garble_after_last_frame = true;
-                    if !stream {
-                        self.deadline_at = now.wrapping_add(a.window);
-                        self.deadline.set(self.deadline_at);
-                    }
-                }
+                Step::Garble(n) => self.await_junk(now, a, n),
                 Step::Lapped(n) => {
                     self.evidence.laps = self.evidence.laps.saturating_add(n);
                 }
                 Step::Partial | Step::Idle => break,
             }
         }
-        if let Some((slot, id, inst, pos, len)) = emit {
+        if let Some((id, inst, pos, len)) = emit {
             return Some(Event::Status {
-                slot,
+                slot: self.got.wrapping_sub(1),
                 id,
                 inst,
                 payload: framer::payload_view(self.ring.bytes(), pos, len),
             });
         }
-        // Byte-level progress since the previous poll extends the window;
-        // ring-derived, never IDLE-derived.
+        self.await_quiet(now, a);
+        self.pending_done.take().map(Event::Done)
+    }
+
+    /// A clean status: the await completes on it (`last` is a stream's LAST
+    /// flag) or re-arms.
+    fn await_status(&mut self, now: u32, written: u32, a: Await, last: bool) {
+        self.got = self.got.wrapping_add(1);
+        self.evidence.statuses = self.evidence.statuses.saturating_add(1);
+        self.evidence.garble_after_last_frame = false;
+        let done = match a.want {
+            Want::Count(n) => self.got == n,
+            Want::Collect => false,
+            Want::Stream => last,
+        };
+        if done {
+            self.deadline.cancel();
+            self.state = State::Idle;
+            // Ring content no verdict consumed by terminal time is evidence,
+            // not silence (see the horizon path).
+            self.fold_unresolved(self.framer.unresolved(written));
+            if self.evidence.garble > 0 {
+                self.pace_until = Some(now.wrapping_add(a.horizon));
+                self.quiet_mark = written;
+            }
+            self.pending_done = Some(Terminal {
+                outcome: Outcome::Complete,
+                tick: now,
+                evidence: core::mem::take(&mut self.evidence),
+            });
+        } else {
+            self.rearm_window(now, a);
+        }
+        self.last_written = written;
+    }
+
+    /// `n` ring bytes that anchored no clean status: evidence, and still
+    /// wire progress.
+    fn await_junk(&mut self, now: u32, a: Await, n: u16) {
+        self.evidence.garble = self.evidence.garble.saturating_add(n);
+        self.evidence.garble_after_last_frame = true;
+        self.rearm_window(now, a);
+    }
+
+    /// No status this poll: byte-level progress since the previous poll
+    /// extends the window (ring-derived, never IDLE-derived), and a window
+    /// that ends closes the await.
+    fn await_quiet(&mut self, now: u32, a: Await) {
         let written = self.ring.written();
         let progressed = written != self.last_written;
         self.last_written = written;
-        if progressed && !stream {
-            self.deadline_at = now.wrapping_add(a.window);
-            self.deadline.set(self.deadline_at);
+        if progressed && !a.fixed() {
+            self.rearm_window(now, a);
         } else if tick_reached(now, self.deadline_at) {
             self.deadline.cancel();
             // Superimposed ENUM replies can wire-AND into a plausible frame
             // PREFIX that parks the resolver: at the horizon those bytes are
             // collision evidence, not silence - without this fold an
             // all-matcher collision reads exactly like an empty subtree.
-            let left = self.framer.unresolved(written);
-            if left > 0 {
-                self.evidence.garble = self.evidence.garble.saturating_add(left);
-                self.evidence.garble_after_last_frame = true;
-            }
+            self.fold_unresolved(self.framer.unresolved(written));
             let outcome = match a.want {
                 // Quiet horizon reached: that IS collect's completion.
                 Want::Collect => Outcome::Complete,
@@ -896,7 +882,14 @@ impl<P: Providers> HostBus<P> {
             };
             self.finish(outcome);
         }
-        self.pending_done.take().map(Event::Done)
+    }
+
+    /// Wire progress pushes the window out, unless it is fixed.
+    fn rearm_window(&mut self, now: u32, a: Await) {
+        if !a.fixed() {
+            self.deadline_at = now.wrapping_add(a.window);
+            self.deadline.set(self.deadline_at);
+        }
     }
 
     /// The tinyboot await: one fixed window, never re-armed by frames,
@@ -920,7 +913,7 @@ impl<P: Providers> HostBus<P> {
                     emit = Some((cmd, status, addr, flags, pos, len));
                     if !collect {
                         self.deadline.cancel();
-                        self.fold_tb_unresolved(written);
+                        self.fold_unresolved(self.tb_framer.unresolved(written));
                         self.finish(Outcome::Complete);
                     }
                     break;
@@ -947,7 +940,7 @@ impl<P: Providers> HostBus<P> {
         }
         if tick_reached(now, self.deadline_at) {
             self.deadline.cancel();
-            self.fold_tb_unresolved(self.ring.written());
+            self.fold_unresolved(self.tb_framer.unresolved(self.ring.written()));
             let outcome = if collect {
                 Outcome::Complete
             } else {
@@ -958,10 +951,9 @@ impl<P: Providers> HostBus<P> {
         self.pending_done.take().map(Event::Done)
     }
 
-    /// Ring content no verdict consumed by terminal time is evidence, not
-    /// silence (as the osc await's horizon fold).
-    fn fold_tb_unresolved(&mut self, written: u32) {
-        let left = self.tb_framer.unresolved(written);
+    /// `left` ring bytes no verdict consumed by terminal time: evidence,
+    /// not silence.
+    fn fold_unresolved(&mut self, left: u16) {
         if left > 0 {
             self.evidence.garble = self.evidence.garble.saturating_add(left);
             self.evidence.garble_after_last_frame = true;
@@ -1041,6 +1033,16 @@ impl<P: Providers> HostBus<P> {
     fn arm(&mut self, at: u32) {
         self.deadline_at = at;
         self.deadline.set(at);
+    }
+
+    /// The await that follows the TX of `shape`. `None` when it owes no
+    /// reply.
+    fn await_for(&self, shape: &Shape) -> Option<Await> {
+        Some(Await {
+            want: Want::of(shape.replies)?,
+            window: self.window_for(shape),
+            horizon: self.horizon(),
+        })
     }
 
     /// Full await window: RESPONSE_DEADLINE + the expected reply's wire
