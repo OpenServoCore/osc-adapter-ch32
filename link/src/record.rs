@@ -8,6 +8,8 @@
 //! `seq`, and a bus exchange streams FRAMEs first. The adapter builds what
 //! a client parses, and the other way round, from one definition.
 
+use core::ops::RangeInclusive;
+
 use crate::request::Outcome;
 
 /// GET_INFO: the adapter's features, limits, bus state and health (link
@@ -48,6 +50,11 @@ pub const CAPTURE_RESET: u8 = 0x66;
 /// ADAPTER_PANIC: makes the adapter panic, and the panic resets it (link
 /// sec 9). No response answers it.
 pub const ADAPTER_PANIC: u8 = 0x67;
+
+/// The kinds of the osc requests, valid in osc mode only (link sec 5).
+pub const OSC_KINDS: RangeInclusive<u8> = 0x20..=0x2F;
+/// The kinds of the wire ops, valid in osc mode only (link sec 5).
+pub const WIRE_OPS: RangeInclusive<u8> = WIRE_SEND..=WIRE_BAUD;
 
 /// FRAME: one clean frame received from the bus (link sec 3.2).
 pub const FRAME: u8 = 0x80;
@@ -684,6 +691,26 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_osc_mode_ranges_hold_the_osc_requests_and_the_wire_ops() {
+        for kind in [OSC_EXCHANGE, OSC_RESCUE, OSC_DEADLINE] {
+            assert!(OSC_KINDS.contains(&kind));
+        }
+        for kind in [WIRE_SEND, WIRE_BURST, WIRE_PULSE, WIRE_TRAIN, WIRE_BAUD] {
+            assert!(WIRE_OPS.contains(&kind));
+        }
+        for kind in [
+            GET_INFO,
+            RAILS,
+            ADAPTER_IAP,
+            SET_BUS,
+            TB_EXCHANGE,
+            EDGE_DRAIN,
+        ] {
+            assert!(!OSC_KINDS.contains(&kind) && !WIRE_OPS.contains(&kind));
+        }
+    }
 
     #[test]
     fn info_round_trips() {
