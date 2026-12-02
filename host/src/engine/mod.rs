@@ -2,8 +2,10 @@
 //! protocol deadline (RESPONSE_DEADLINE windows, fault pacing, the CAL
 //! train grid, the rescue pulse) executes here, never client-side.
 //!
-//! Sans-io surface: `submit` accepts one [`Command`], the chip (or a simulation)
-//! calls `poll` freely plus `on_tx_complete`/`on_deadline` from its ISRs,
+//! Sans-io surface: `submit` accepts one [`Request`], whose bytes are already
+//! in the [`FrameStore`] where the frame is sent from. The chip (or a
+//! simulation) calls `poll` freely plus `on_tx_complete`/`on_deadline` from
+//! its ISRs,
 //! and `poll` yields [`Event`]s - streamed statuses, then exactly one
 //! [`Terminal`]. Only the CAL train is time-critical inside `on_deadline`
 //! (break placement rides ISR entry); every other transition times off
@@ -18,16 +20,13 @@ mod tests;
 
 use osc_adapter_link::request::{Command, Outcome, TbExpect};
 use osc_protocol::FrameBytes;
-use osc_protocol::buf::FrameBuf;
 use osc_protocol::tel;
 use osc_protocol::wire::{self, Id, Inst};
 use osc_servo_abi::baud::BaudRate;
 use osc_servo_abi::table::config::DEFAULT_RESPONSE_DEADLINE_US;
 
-use crate::traits::{Deadline, Providers, RxRing, TxWire, UsartBaud, tick_reached};
+use crate::traits::{Deadline, FrameStore, Providers, RxRing, TxWire, UsartBaud, tick_reached};
 
-#[cfg(feature = "bench")]
-pub use wireop::WIRE_CAP;
 /// The instrument side door; a same-shaped no-op without `bench`.
 #[cfg_attr(not(feature = "bench"), path = "wireop_stub.rs")]
 mod wireop;
@@ -36,6 +35,108 @@ use shape::{InvalidReason, Replies, Shape};
 use tb_framer::{TbFramer, TbStep};
 
 pub use framer::Frame;
+
+/// Where bytes are in the frame store.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub at: usize,
+    pub len: usize,
+}
+
+impl Span {
+    pub const fn end(self) -> usize {
+        self.at + self.len
+    }
+}
+
+/// One bus command as the engine takes it: [`Command`] with each payload
+/// named by where it is in the frame store. The engine writes the frame's
+/// header in the bytes ahead of the payload ([`OSC_HEAD`] or [`TB_HEAD`] of
+/// them) and the CRC in the two behind it, and sends the frame from there.
+#[derive(Copy, Clone, Debug)]
+pub enum Request {
+    /// [`Command::Exchange`], or [`Command::ExchangeStream`] with its
+    /// window.
+    Exchange {
+        id: Id,
+        inst: Inst,
+        payload: Span,
+        stream_window_us: Option<u32>,
+    },
+    Rescue,
+    HostBaud {
+        bps: u32,
+    },
+    SetResponseDeadline {
+        us: u16,
+    },
+    TbExchange {
+        cmd: u8,
+        addr: u32,
+        flags: u8,
+        data: Span,
+        expect: TbExpect,
+        window_us: u32,
+    },
+}
+
+/// Bytes an osc frame's header takes ahead of its payload: `ID LEN INST`.
+pub const OSC_HEAD: usize = 3;
+/// Bytes a tinyboot frame's header takes ahead of its data (link sec 7).
+pub const TB_HEAD: usize = tb_framer::HEADER;
+
+/// Copies the payload of `cmd` into `store` at `at` and returns the command
+/// as the engine takes it. For a caller whose payload is not in the store
+/// yet (a simulation, a test). `store` is the engine's frame store, `at` is
+/// [`TB_HEAD`] or more, and the bytes from [`TB_HEAD`] ahead of the payload
+/// to 2 behind it hold no frame the engine still sends from
+/// ([`HostBus::held`]).
+pub fn stage(cmd: Command<'_>, store: &mut [u8], at: usize) -> Request {
+    let mut put = |bytes: &[u8]| {
+        store[at..at + bytes.len()].copy_from_slice(bytes);
+        Span {
+            at,
+            len: bytes.len(),
+        }
+    };
+    match cmd {
+        Command::Exchange { id, inst, payload } => Request::Exchange {
+            id,
+            inst,
+            payload: put(payload),
+            stream_window_us: None,
+        },
+        Command::ExchangeStream {
+            id,
+            inst,
+            payload,
+            window_us,
+        } => Request::Exchange {
+            id,
+            inst,
+            payload: put(payload),
+            stream_window_us: Some(window_us),
+        },
+        Command::Rescue => Request::Rescue,
+        Command::HostBaud { bps } => Request::HostBaud { bps },
+        Command::SetResponseDeadline { us } => Request::SetResponseDeadline { us },
+        Command::TbExchange {
+            cmd,
+            addr,
+            flags,
+            data,
+            expect,
+            window_us,
+        } => Request::TbExchange {
+            cmd,
+            addr,
+            flags,
+            data: put(data),
+            expect,
+            window_us,
+        },
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SubmitError {
@@ -141,12 +242,9 @@ pub const CHAIN_READY_LAG_US: u32 = 5_000;
 /// The slowest rate the engine times, the tinyboot catalog's floor; below
 /// it the byte-time arithmetic leaves u32.
 pub const MIN_BPS: u32 = 9_600;
-const TX_LEN: usize = 264;
-/// TX scratch: the largest legal frame (258 ring bytes) plus alignment.
-type TxBuf = FrameBuf<TX_LEN>;
-/// Largest tinyboot data the engine sends or accepts: the TX scratch less
-/// the frame overhead.
-pub const MAX_TB_PAYLOAD: usize = TX_LEN - tb_framer::OVERHEAD;
+/// Largest tinyboot data the engine sends or accepts, as large as the
+/// largest osc payload.
+pub const MAX_TB_PAYLOAD: usize = wire::MAX_PAYLOAD as usize;
 
 /// Whether a client window fits: the deadline compare sees half the tick
 /// range ahead.
@@ -172,14 +270,15 @@ pub struct HostBus<P: Providers> {
     baud: P::Baud,
     framer: Framer,
     tb_framer: TbFramer,
-    buf: TxBuf,
+    store: P::Store,
+    /// The frame in the store from the break on, while it is held: from
+    /// submit until the wire is released.
+    frame: Span,
     state: State,
     /// The active Exchange's derived plan; `None` outside one.
     plan: Option<Shape>,
     /// The active TbExchange's plan; `None` outside one.
     tb: Option<TbPlan>,
-    /// The TbExchange frame's length in `buf`, from offset 0.
-    tb_len: u16,
     /// The UART's rate; every byte-time derives from it.
     bps: u32,
     response_deadline_us: u16,
@@ -211,6 +310,7 @@ impl<P: Providers> HostBus<P> {
         deadline: P::Deadline,
         tx: P::Tx,
         baud: P::Baud,
+        store: P::Store,
         rate: BaudRate,
     ) -> Self {
         Self {
@@ -220,11 +320,11 @@ impl<P: Providers> HostBus<P> {
             baud,
             framer: Framer::new(),
             tb_framer: TbFramer::new(),
-            buf: TxBuf::new(),
+            store,
+            frame: Span { at: 0, len: 0 },
             state: State::Idle,
             plan: None,
             tb: None,
-            tb_len: 0,
             bps: rate.as_hz(),
             response_deadline_us: DEFAULT_RESPONSE_DEADLINE_US,
             pace_until: None,
@@ -254,6 +354,22 @@ impl<P: Providers> HostBus<P> {
         self.response_deadline_us
     }
 
+    /// The frame store, for the caller that parses requests where they are.
+    pub fn store(&mut self) -> &mut [u8] {
+        self.store.bytes()
+    }
+
+    /// The bytes of the frame store the engine still sends from: a frame
+    /// from its submit until the wire is released. `None` when it holds
+    /// none.
+    pub fn held(&self) -> Option<Span> {
+        match self.state {
+            State::Pacing | State::Transmitting => Some(self.frame),
+            State::Wire => self.wire_held(),
+            _ => None,
+        }
+    }
+
     /// Abandon the outstanding op for a new link session (link sec 2): stop
     /// driving the wire, mid-span if need be, and drop its unconsumed
     /// events. The next frame waits until whatever the old exchange still
@@ -272,12 +388,12 @@ impl<P: Providers> HostBus<P> {
             (State::Awaiting, Some(plan), _) => Some((self.deadline_at, self.rearm_for(&plan))),
             (State::Awaiting, _, Some(_)) => Some((self.deadline_at, 0)),
             (State::Transmitting, Some(plan), _) => {
-                let tx = self.buf.frame().len() as u32 * self.byte_ticks();
+                let tx = self.frame.len as u32 * self.byte_ticks();
                 let end = now.wrapping_add(tx + self.window_for(&plan));
                 Some((end, self.rearm_for(&plan)))
             }
             (State::Transmitting, _, Some(tb)) => {
-                let tx = self.tb_len as u32 * self.byte_ticks();
+                let tx = self.frame.len as u32 * self.byte_ticks();
                 Some((now.wrapping_add(tx + tb.window), 0))
             }
             _ => None,
@@ -321,24 +437,24 @@ impl<P: Providers> HostBus<P> {
         self.pace();
     }
 
-    pub fn submit(&mut self, cmd: Command<'_>) -> Result<(), SubmitError> {
+    pub fn submit(&mut self, req: Request) -> Result<(), SubmitError> {
         if self.busy() {
             return Err(SubmitError::Busy);
         }
         self.evidence = WireEvidence::default();
-        match cmd {
-            Command::SetResponseDeadline { us } => {
+        match req {
+            Request::SetResponseDeadline { us } => {
                 self.response_deadline_us = us;
                 self.finish(Outcome::Complete);
             }
-            Command::HostBaud { bps } => {
+            Request::HostBaud { bps } => {
                 if bps < MIN_BPS {
                     return Err(SubmitError::Invalid(InvalidReason::BadPayload));
                 }
                 self.set_bps(bps);
                 self.finish(Outcome::Complete);
             }
-            Command::Rescue => {
+            Request::Rescue => {
                 self.tx.claim();
                 self.tx.hold_low();
                 self.state = State::RescueHold;
@@ -348,18 +464,15 @@ impl<P: Providers> HostBus<P> {
                         .wrapping_add(RESCUE_HOLD_US * P::Deadline::TICKS_PER_US),
                 );
             }
-            Command::Exchange { id, inst, payload } => {
-                self.start_exchange(id, inst, payload, None)?;
-            }
-            Command::ExchangeStream {
+            Request::Exchange {
                 id,
                 inst,
                 payload,
-                window_us,
+                stream_window_us,
             } => {
-                self.start_exchange(id, inst, payload, Some(window_us))?;
+                self.start_exchange(id, inst, payload, stream_window_us)?;
             }
-            Command::TbExchange {
+            Request::TbExchange {
                 cmd,
                 addr,
                 flags,
@@ -377,48 +490,64 @@ impl<P: Providers> HostBus<P> {
         &mut self,
         id: Id,
         inst: Inst,
-        payload: &[u8],
+        payload: Span,
         stream_window_us: Option<u32>,
     ) -> Result<(), SubmitError> {
-        let mut plan = Shape::derive(id, inst, payload).map_err(SubmitError::Invalid)?;
+        let b = self.store.bytes();
+        if payload.at < OSC_HEAD || payload.end() + 2 > b.len() {
+            return Err(SubmitError::Invalid(InvalidReason::TooLong));
+        }
+        let mut plan =
+            Shape::derive(id, inst, &b[payload.at..payload.end()]).map_err(SubmitError::Invalid)?;
         if let Some(us) = stream_window_us {
             Self::window_ticks(us)?;
             plan = plan.stream(us).map_err(SubmitError::Invalid)?;
         }
-        self.buf.start(id, inst);
-        self.buf.payload_mut()[..payload.len()].copy_from_slice(payload);
-        let Ok(frame) = self.buf.finish(payload.len()) else {
-            return Err(SubmitError::Invalid(InvalidReason::TooLong));
+        // `derive` refuses a payload over `wire::MAX_PAYLOAD`.
+        let at = payload.at - OSC_HEAD;
+        b[at..payload.at].copy_from_slice(&[
+            id.as_byte(),
+            wire::len_for(payload.len as u8),
+            inst.as_byte(),
+        ]);
+        let crc = osc_protocol::crc::checksum(&b[at..payload.end()]);
+        tinyslice::put_le_bytes(&mut b[payload.end()..payload.end() + 2], crc.into());
+        self.frame = Span {
+            at,
+            len: payload.end() + 2 - at,
         };
-        frame.seal();
         self.plan = Some(plan);
         self.gate_tx();
         Ok(())
     }
 
-    /// Seal the tinyboot frame in the TX scratch (link sec 7):
+    /// Seal the tinyboot frame around its data in the store (link sec 7):
     /// `AA 55 cmd 00 addr(3) flags len(2) data crc(2)`, all LE.
     fn start_tb(
         &mut self,
         cmd: u8,
         addr: u32,
         flags: u8,
-        data: &[u8],
+        data: Span,
         expect: TbExpect,
         window_us: u32,
     ) -> Result<(), SubmitError> {
-        if data.len() > MAX_TB_PAYLOAD {
+        if data.len > MAX_TB_PAYLOAD {
             return Err(SubmitError::Invalid(InvalidReason::TooLong));
         }
         if addr > 0xFF_FFFF || (matches!(expect, TbExpect::None) != (window_us == 0)) {
             return Err(SubmitError::Invalid(InvalidReason::BadPayload));
         }
         let window = Self::window_ticks(window_us)?;
-        let b = self.buf.bytes_mut();
+        let b = self.store.bytes();
+        if data.at < TB_HEAD || data.end() + 2 > b.len() {
+            return Err(SubmitError::Invalid(InvalidReason::TooLong));
+        }
+        let at = data.at - TB_HEAD;
         let [a0, a1, a2, _] = addr.to_le_bytes();
-        let [n0, n1] = (data.len() as u16).to_le_bytes();
+        let [n0, n1] = (data.len as u16).to_le_bytes();
         let [s0, s1] = tb_framer::SYNC;
-        b[..tb_framer::HEADER].copy_from_slice(&[
+        b[at..data.at].copy_from_slice(&[
             s0,
             s1,
             cmd,
@@ -430,11 +559,12 @@ impl<P: Providers> HostBus<P> {
             n0,
             n1,
         ]);
-        let end = tb_framer::HEADER + data.len();
-        b[tb_framer::HEADER..end].copy_from_slice(data);
-        let crc = tb_framer::tb_crc(0xFFFF, &b[..end]);
-        tinyslice::put_le_bytes(&mut b[end..end + 2], crc.into());
-        self.tb_len = (end + 2) as u16;
+        let crc = tb_framer::tb_crc(0xFFFF, &b[at..data.end()]);
+        tinyslice::put_le_bytes(&mut b[data.end()..data.end() + 2], crc.into());
+        self.frame = Span {
+            at,
+            len: data.end() + 2 - at,
+        };
         self.tb = Some(TbPlan { expect, window });
         self.gate_tx();
         Ok(())
@@ -785,13 +915,13 @@ impl<P: Providers> HostBus<P> {
             // tinyboot frames carry no break (link sec 7).
             self.tb_framer.resync(self.ring.written());
             self.tx.claim();
-            self.tx.send(&self.buf.bytes()[..self.tb_len as usize]);
         } else {
             self.framer.resync(self.ring.written(), self.ring.marked());
             self.tx.claim();
             self.tx.send_break();
-            self.tx.send(&self.buf.frame()[1..]);
         }
+        let f = self.frame;
+        self.tx.send(&self.store.bytes()[f.at..f.end()]);
         self.state = State::Transmitting;
     }
 

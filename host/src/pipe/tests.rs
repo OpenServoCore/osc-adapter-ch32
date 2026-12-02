@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::vec;
 use std::vec::Vec;
 
-use osc_adapter_link::record::{self as rec, ADAPTER_IAP};
+use osc_adapter_link::record::{self as rec, ADAPTER_IAP, HEADER};
 use osc_adapter_link::usb::{PID, USB_REQ_OPEN_SESSION, VID};
 use osc_protocol::buf::FrameBuf;
 use osc_protocol::build;
@@ -12,7 +12,7 @@ use osc_protocol::wire::{Id, Inst, Opcode};
 
 use super::*;
 use crate::link::{AdapterRequest, MAX_REQUEST, MAX_RESPONSE, RecordSink};
-use crate::testutil::link::{Resp, Rig, req, rig};
+use crate::testutil::link::{Resp, Rig, req, rig_on};
 use crate::testutil::{EpOp, FakeEndpoints, WireOp};
 use crate::traits::UsbEvent;
 
@@ -172,13 +172,22 @@ fn parked_on(ep: &FakeEndpoints) -> Option<bool> {
 }
 
 /// The bytes of the OUT packet waiting, if any, and the endpoint let go.
-fn take_out(p: &mut Pipe<FakeEndpoints>) -> Option<Vec<u8>> {
+fn take_out(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) -> Option<Vec<u8>> {
     let mut got = None;
     p.receive(|bytes, _| {
-        got = Some(bytes.to_vec());
-        bytes.len()
+        let n = bytes.len();
+        got = Some(ep.store().read(bytes));
+        (n, None)
     });
     got
+}
+
+/// Offers the requests waiting to the server, as the main loop does.
+fn serve(p: &mut Pipe<FakeEndpoints>, r: &mut Rig) -> bool {
+    p.receive(|bytes, sink| {
+        let n = r.server.on_pipe(bytes, &mut r.bus, sink);
+        (n, r.bus.held().map(|h| h.at..h.end()))
+    })
 }
 
 // --- endpoint 0 --------------------------------------------------------------
@@ -347,7 +356,7 @@ fn get_configuration_reports_the_configuration() {
 fn toggles_at_data1(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) {
     ep.host_out(&request(1, 5), true);
     p.poll();
-    assert_eq!(take_out(p), Some(request(1, 5)));
+    assert_eq!(take_out(p, ep), Some(request(1, 5)));
     assert_eq!(send(p, ep, &[1]), [(vec![1], false)]);
 }
 
@@ -382,7 +391,7 @@ fn open_session_opens_a_session_and_keeps_both_toggles() {
     toggles_at_data1(&mut p, &ep);
     ep.host_out(&request(2, 5), true);
     p.poll();
-    take_out(&mut p);
+    take_out(&mut p, &ep);
     // An IN packet armed on DATA1 and never taken, an OUT packet taken on
     // DATA0 and never read.
     arm(&mut p, &[3; 20]);
@@ -400,7 +409,7 @@ fn open_session_opens_a_session_and_keeps_both_toggles() {
     );
     assert!(!ops.iter().any(|op| matches!(op, EpOp::OpenBulk(_))));
     assert!(p.take_new_session());
-    assert_eq!(take_out(&mut p), None, "the old packet is gone");
+    assert_eq!(take_out(&mut p, &ep), None, "the old packet is gone");
     assert_eq!(
         send(&mut p, &ep, &[4]),
         [(vec![4], true)],
@@ -431,7 +440,7 @@ fn a_duplicate_out_packet_is_ignored() {
         [EpOp::Finish(dup)],
         "stays ACK-armed on its toggle"
     );
-    assert_eq!(take_out(&mut p), None, "a duplicate delivered");
+    assert_eq!(take_out(&mut p, &ep), None, "a duplicate delivered");
     ep.clear();
     ep.host_out(&request(1, 5), true);
     p.poll();
@@ -443,7 +452,7 @@ fn a_duplicate_out_packet_is_ignored() {
         },
         "written over the duplicate, parked behind it"
     );
-    assert_eq!(take_out(&mut p), Some(request(1, 5)));
+    assert_eq!(take_out(&mut p, &ep), Some(request(1, 5)));
 }
 
 #[test]
@@ -460,7 +469,7 @@ fn clear_feature_resets_the_named_toggle() {
     ep.host_out(&request(1, 5), true);
     p.poll();
     assert_eq!(parked_on(&ep), Some(false), "OUT untouched, it took DATA1");
-    take_out(&mut p);
+    take_out(&mut p, &ep);
 
     control_write(&mut p, &ep, setup(0x02, 1, 0, 0x01, 0));
     ep.clear();
@@ -540,16 +549,17 @@ fn an_out_packet_stays_parked_while_the_sink_is_full() {
     p.poll();
     while try_queue(&mut p, &[0xEE; MAX_RESPONSE]) {}
     ep.clear();
-    assert!(!p.receive(|_, _| 0), "nothing taken");
+    assert!(!p.receive(|_, _| (0, None)), "nothing taken");
     assert!(p.receive(|bytes, _| {
-        assert_eq!(bytes, two);
-        5
+        assert_eq!(ep.store().read(bytes), two);
+        (5, None)
     }));
     assert!(ep.log().is_empty(), "the endpoint stays parked");
     let mut got = Vec::new();
     assert!(p.receive(|bytes, _| {
-        got.extend_from_slice(bytes);
-        bytes.len()
+        let n = bytes.len();
+        got = ep.store().read(bytes);
+        (n, None)
     }));
     assert_eq!(got, request(2, 9), "the rest offered again, in place");
     assert_eq!(ep.log(), [EpOp::OutAccept { offset: 0 }]);
@@ -613,7 +623,7 @@ fn records(stream: &[u8]) -> Vec<Vec<u8>> {
 fn full_packets_continue_a_record_in_place() {
     for (hs, mps) in SPEEDS {
         let (mut p, ep) = enumerated(hs);
-        let mut r = rig();
+        let mut r = rig_on(ep.store());
         // A request of 3.5 packets behind a small one: every packet but the
         // last ends inside it.
         let stream = [request(1, 9), request(2, MAX_REQUEST.min(mps * 7 / 2))].concat();
@@ -643,7 +653,7 @@ fn a_record_split_at_a_short_packet_is_made_contiguous() {
     for (hs, _) in SPEEDS {
         for cut in 1..40 {
             let (mut p, ep) = enumerated(hs);
-            let mut r = rig();
+            let mut r = rig_on(ep.store());
             let stream = [request(1, 7), request(2, 40)].concat();
             ep.clear();
             host_sends(&mut p, &ep, &mut r, &stream[..cut]);
@@ -661,7 +671,7 @@ fn a_record_split_at_a_short_packet_is_made_contiguous() {
 fn a_record_start_with_no_packet_of_room_behind_it_moves_to_the_base() {
     for (hs, mps) in SPEEDS {
         let (mut p, ep) = enumerated(hs);
-        let mut r = rig();
+        let mut r = rig_on(ep.store());
         // Requests just longer than a packet: no packet ends on a request
         // until long past the buffer's end.
         let size = (mps + 1).min(MAX_REQUEST - 3);
@@ -698,7 +708,7 @@ fn a_record_start_with_no_packet_of_room_behind_it_moves_to_the_base() {
 fn bytes_behind_the_write_address_survive_a_refused_packet() {
     for (hs, mps) in SPEEDS {
         let (mut p, ep) = enumerated(hs);
-        let mut r = rig();
+        let mut r = rig_on(ep.store());
         while try_queue(&mut p, &filler()) {}
         // A whole request and the start of the next, both still in use
         // while the sink is full.
@@ -710,13 +720,131 @@ fn bytes_behind_the_write_address_survive_a_refused_packet() {
         ep.host_out_refused(&vec![0xFF; mps]);
         drain(&mut p, &ep);
         ep.clear();
-        p.receive(|bytes, sink| r.server.on_pipe(bytes, &mut r.bus, sink));
+        serve(&mut p, &mut r);
         ep.host_out(&stream[14..], true);
         p.poll();
-        p.receive(|bytes, sink| r.server.on_pipe(bytes, &mut r.bus, sink));
+        serve(&mut p, &mut r);
         ep.clear();
         drain(&mut p, &ep);
         assert_eq!(answered(&ep), [1, 2], "mps {mps}");
+    }
+}
+
+/// A frame of 255 bytes on the wire from the base of the buffer, then
+/// requests of 300 bytes in full packets behind it, the host reading every
+/// answer. Returns the frame's request and the packets the host could not
+/// send while the frame held the bus.
+fn frame_at_the_base(
+    p: &mut Pipe<FakeEndpoints>,
+    ep: &FakeEndpoints,
+    r: &mut Rig,
+    mps: usize,
+) -> Vec<u8> {
+    let (request, _) = noreply_write(1, &[0x3C; 250]);
+    for packet in request.chunks(mps) {
+        host_sends(p, ep, r, packet);
+    }
+    assert_eq!(ep.store().in_flight(), Some(HEADER + 4..request.len() + 2));
+    let stream: Vec<u8> = (2..40).flat_map(|seq| request_of(seq, 300)).collect();
+    let mut sent = 0;
+    while ep.out_accepting() && sent < stream.len() {
+        let n = mps.min(stream.len() - sent);
+        host_sends(p, ep, r, &stream[sent..sent + n]);
+        while p.can_send() {
+            p.send_packet();
+            host_takes(p, ep);
+        }
+        sent += n;
+    }
+    stream[sent..].to_vec()
+}
+
+fn request_of(seq: u16, len: usize) -> Vec<u8> {
+    request(seq, len)
+}
+
+#[test]
+fn out_parks_when_no_packet_fits() {
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        let mut r = rig_on(ep.store());
+        let rest = frame_at_the_base(&mut p, &ep, &mut r, mps);
+        assert!(!rest.is_empty(), "the buffer ran to its end, mps {mps}");
+        // Parked: every room left would reach the frame on the wire.
+        for _ in 0..3 {
+            serve(&mut p, &mut r);
+            assert!(!ep.out_accepting(), "mps {mps}");
+        }
+        // TC: the frame is out, the OUT endpoint accepts again.
+        r.wire.complete();
+        r.bus.on_tx_complete();
+        assert!(serve(&mut p, &mut r));
+        assert!(ep.out_accepting());
+        for packet in rest.chunks(mps) {
+            host_sends(&mut p, &ep, &mut r, packet);
+        }
+        r.server.pump(&mut r.bus, &mut p.sink());
+        drain(&mut p, &ep);
+        let mut seqs = answered(&ep);
+        seqs.sort();
+        assert_eq!(seqs, (1..40).collect::<Vec<u16>>(), "mps {mps}");
+    }
+}
+
+#[test]
+fn a_new_session_never_writes_over_a_frame_taken_as_the_queue_filled() {
+    let (mut p, ep) = enumerated(true);
+    let mut r = rig_on(ep.store());
+    // A frame request, then GET_INFOs behind it until the queue is full:
+    // the server stops with the frame held and requests left.
+    let (request, _) = noreply_write(1, &[0x77; 40]);
+    let mut packet = request.clone();
+    for seq in 2..100 {
+        packet.extend_from_slice(&request_of(seq, 5));
+    }
+    // Room for a few answers only.
+    for _ in 0..11 {
+        assert!(try_queue(&mut p, &filler()));
+    }
+    ep.host_out(&packet[..512], true);
+    p.poll();
+    serve(&mut p, &mut r);
+    assert!(ep.store().in_flight().is_some(), "the frame is on the wire");
+    assert!(!p.out.drained(), "the queue filled first");
+    // The fake refuses an OUT address over the frame on the wire, and the
+    // release checks the frame's bytes unchanged.
+    open_a_session(&mut p, &ep, 2);
+    assert!(p.take_new_session());
+    if ep.out_accepting() {
+        ep.host_out(&request_of(200, 9), true);
+        p.poll();
+    }
+    r.reset_session();
+    drain(&mut p, &ep);
+    serve(&mut p, &mut r);
+    assert!(ep.out_accepting());
+}
+
+#[test]
+fn the_wire_reads_the_request_unchanged_until_release() {
+    for (hs, mps) in SPEEDS {
+        for how in 0..3 {
+            let (mut p, ep) = enumerated(hs);
+            let mut r = rig_on(ep.store());
+            frame_at_the_base(&mut p, &ep, &mut r, mps);
+            // A new session drops the requests, not the frame: the endpoint
+            // waits until the cancel lets go of it.
+            open_a_session(&mut p, &ep, how);
+            assert!(p.take_new_session());
+            assert!(!ep.out_accepting(), "parked clear of the frame");
+            r.reset_session();
+            assert!(ep.store().in_flight().is_none(), "the cancel released it");
+            serve(&mut p, &mut r);
+            assert!(ep.out_accepting(), "session opener {how}");
+            host_sends(&mut p, &ep, &mut r, &request(77, 9));
+            drain(&mut p, &ep);
+            assert_eq!(answered(&ep).last(), Some(&77));
+        }
     }
 }
 
@@ -735,23 +863,46 @@ fn noreply_write(seq: u16, data: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (req(rec::OSC_EXCHANGE, seq, &body), frame)
 }
 
+/// A WIRE_SEND of `data`, or a WIRE_BURST of it cut in frames, as a
+/// request, with the frames it puts on the bus pushed to `frames`.
+#[cfg(feature = "bench")]
+fn wire_request(seq: u16, data: &[u8], frames: &mut Vec<Vec<u8>>) -> Vec<u8> {
+    if data.len().is_multiple_of(2) {
+        frames.push(data.to_vec());
+        return req(rec::WIRE_SEND, seq, data);
+    }
+    let mut body = Vec::new();
+    for frame in data.chunks(1 + data.len() / 3) {
+        body.push(frame.len() as u8);
+        body.extend_from_slice(frame);
+        frames.push(frame.to_vec());
+    }
+    req(rec::WIRE_BURST, seq, &body)
+}
+
+#[cfg(not(feature = "bench"))]
+fn wire_request(_: u16, _: &[u8], _: &mut Vec<Vec<u8>>) -> Vec<u8> {
+    unreachable!("instrument kinds need the bench feature")
+}
+
 /// Requests of every size the link takes, cut into packets anywhere, with
 /// the queue, the host's reads and the bus each running at their own pace:
 /// the bus sees exactly the frames requested, in order, and every request
 /// is answered once, in order of arrival. The fake refuses an OUT address
 /// off a word, one without a packet of room, one the start of a request is
-/// not right ahead of, and a park address over bytes in use.
+/// not right ahead of, a park address over bytes in use, and any room over
+/// the frame on the wire, whose bytes it checks unchanged until its TC.
 #[test]
 fn the_bus_sees_every_frame_requested_whatever_the_packets() {
     let (steps, seeds) = if cfg!(miri) {
-        (1_500, &[7u32][..])
+        (800, &[7u32][..])
     } else {
         (20_000, &[7, 0x9E37_79B9, 0xC0FF_EE11][..])
     };
     for (hs, mps) in SPEEDS {
         for &seed in seeds {
             let (mut p, ep) = enumerated(hs);
-            let mut r = rig();
+            let mut r = rig_on(ep.store());
             let mut rng = XorShift(seed);
             // The host's bytes not yet sent, the frames it asked for, the
             // seqs in the order it sent them, the bus request it waits on.
@@ -767,7 +918,7 @@ fn the_bus_sees_every_frame_requested_whatever_the_packets() {
             let mut read = 0;
             let mut got: Vec<u16> = Vec::new();
             let mut bus_seqs: Vec<u16> = Vec::new();
-            let (mut continued, mut at_base) = (0, 0);
+            let (mut continued, mut at_base, mut waiting) = (0, 0, 0);
             let mut i = 0;
             while i < steps || got.len() < sent.len() {
                 i += 1;
@@ -781,9 +932,14 @@ fn the_bus_sees_every_frame_requested_whatever_the_packets() {
                         if bus_seq.is_none() && rng.below(3) == 0 {
                             let len = 1 + rng.below(250) as usize;
                             let data: Vec<u8> = (0..len).map(|i| (i as u16 ^ seq) as u8).collect();
-                            let (request, frame) = noreply_write(seq, &data);
+                            let request = if cfg!(feature = "bench") && rng.below(3) == 0 {
+                                wire_request(seq, &data, &mut frames)
+                            } else {
+                                let (request, frame) = noreply_write(seq, &data);
+                                frames.push(frame);
+                                request
+                            };
                             unsent.extend_from_slice(&request);
-                            frames.push(frame);
                             bus_seq = Some(seq);
                             bus_seqs.push(seq);
                         } else {
@@ -814,16 +970,22 @@ fn the_bus_sees_every_frame_requested_whatever_the_packets() {
                         p.poll();
                     }
                     40..60 => {
-                        p.receive(|bytes, sink| r.server.on_pipe(bytes, &mut r.bus, sink));
+                        serve(&mut p, &mut r);
                     }
                     60..70 => r.server.pump(&mut r.bus, &mut p.sink()),
                     70..80 if p.can_send() => p.send_packet(),
                     80..90 if ep.in_armed() => host_takes(&mut p, &ep),
-                    90.. if in_flight => {
-                        r.bus.on_tx_complete();
+                    // Phases of a slow bus, where a frame stays on the wire
+                    // while packets keep coming.
+                    90.. if in_flight && (i / 700 % 3 != 2 || rng.below(20) == 0) => {
+                        r.wire.complete();
                         in_flight = false;
+                        r.bus.on_tx_complete();
                     }
                     _ => {}
+                }
+                if p.out.busy() && !p.out.pending() {
+                    waiting += 1;
                 }
                 for op in r.wire.log() {
                     if let WireOp::Send(bytes) = op {
@@ -877,6 +1039,9 @@ fn the_bus_sees_every_frame_requested_whatever_the_packets() {
                 assert!(wire.len() > 30, "frames: {}", wire.len());
                 assert!(continued > 500, "continued in place: {continued}");
                 assert!(at_base > 30, "back at the base: {at_base}");
+                // At 64 bytes a packet nearly always finds room clear of
+                // the frame.
+                assert!(mps < 512 || waiting > 30, "waits on the frame: {waiting}");
             }
         }
     }
@@ -1095,7 +1260,7 @@ fn a_slot_never_overlaps_the_packet_in_flight() {
 fn a_packet_of_requests_is_answered_in_full_through_the_queue() {
     for (hs, mps) in SPEEDS {
         let (mut p, ep) = enumerated(hs);
-        let mut r = rig();
+        let mut r = rig_on(ep.store());
         let packet: Vec<u8> = (0..102)
             .flat_map(|seq| req(rec::GET_INFO, seq, &[]))
             .collect();
@@ -1135,7 +1300,7 @@ fn a_packet_of_requests_is_answered_in_full_through_the_queue() {
 /// Offers the waiting OUT packet to the server once. Returns true while
 /// part of it still waits.
 fn take_pending(p: &mut Pipe<FakeEndpoints>, r: &mut Rig) -> bool {
-    p.receive(|bytes, sink| r.server.on_pipe(bytes, &mut r.bus, sink));
+    serve(p, r);
     p.out.pending()
 }
 
@@ -1258,14 +1423,14 @@ fn the_host_reads_every_record_in_order_whatever_the_lengths() {
 fn the_iap_done_and_its_zlp_leave_before_the_reset() {
     for (hs, mps) in SPEEDS {
         let (mut p, ep) = enumerated(hs);
-        let mut r = rig();
+        let mut r = rig_on(ep.store());
         let mut done = [0u8; 16];
         let done_len = rec::done(&mut done, 0x31, ADAPTER_IAP, |_| 0).len();
         queue(&mut p, &vec![0xF0; mps - done_len]);
         ep.host_out(&req(ADAPTER_IAP, 0x31, &[]), true);
         p.poll();
-        assert!(p.receive(|bytes, sink| r.server.on_pipe(bytes, &mut r.bus, sink)));
-        assert_eq!(take_out(&mut p), None, "the request taken whole");
+        assert!(serve(&mut p, &mut r));
+        assert_eq!(take_out(&mut p, &ep), None, "the request taken whole");
         assert_eq!(
             r.server.take_adapter_request(),
             Some(AdapterRequest::EnterBootloader)

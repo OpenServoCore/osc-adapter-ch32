@@ -8,6 +8,7 @@ pub mod digital_out;
 #[cfg_attr(not(feature = "bench"), path = "edges_stub.rs")]
 pub mod edges;
 pub mod endpoints;
+pub mod frame_store;
 pub mod loader;
 pub mod pins;
 pub mod ring;

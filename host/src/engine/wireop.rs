@@ -6,16 +6,13 @@
 //! and the one-owner rule - a wire op and a command reject each other as
 //! Busy through the same State machine.
 
-use crate::traits::{Deadline, Providers, TxWire, UsartBaud, tick_reached};
+use crate::traits::{Deadline, FrameStore, Providers, TxWire, UsartBaud, tick_reached};
 
 use super::shape::InvalidReason;
-use super::{HostBus, MIN_BPS, State, SubmitError};
-
-/// Raw TX staging bound (burst streams included).
-pub const WIRE_CAP: usize = 640;
+use super::{HostBus, MIN_BPS, Span, State, SubmitError};
 
 enum Mode {
-    /// One break-framed span: the whole buffer.
+    /// One break-framed span: the whole op.
     Single,
     /// Length-prefixed frames (`len(1) bytes` repeated), fired
     /// back-to-back: each TC chains the next break + span.
@@ -39,8 +36,9 @@ enum Phase {
 /// Instrument state the engine carries only under `bench`.
 pub(super) struct Wire<P: Providers> {
     edges: P::Edges,
-    buf: [u8; WIRE_CAP],
-    len: usize,
+    /// The op's bytes in the frame store, sent where they are.
+    bytes: Span,
+    /// Next burst frame's length byte, an offset in the store.
     cursor: usize,
     mode: Mode,
     phase: Phase,
@@ -55,8 +53,7 @@ impl<P: Providers> Wire<P> {
     pub(super) fn new() -> Self {
         Self {
             edges: P::Edges::default(),
-            buf: [0; WIRE_CAP],
-            len: 0,
+            bytes: Span { at: 0, len: 0 },
             cursor: 0,
             mode: Mode::Single,
             phase: Phase::Tx,
@@ -87,6 +84,11 @@ impl<P: Providers> HostBus<P> {
         &mut self.wire.edges
     }
 
+    /// The op's bytes while a frame of them may still be sent.
+    pub(super) fn wire_held(&self) -> Option<Span> {
+        matches!(self.wire.phase, Phase::Tx).then_some(self.wire.bytes)
+    }
+
     /// Current engine tick - the drain reply's unwrap reference.
     pub fn now(&self) -> u32 {
         self.deadline.now()
@@ -99,28 +101,29 @@ impl<P: Providers> HostBus<P> {
         Ok(())
     }
 
-    /// One law break + `bytes`, raw. Completion surfaces as
-    /// [`Event::WireDone`](super::Event::WireDone).
-    pub fn wire_send(&mut self, bytes: &[u8]) -> Result<(), SubmitError> {
+    /// One law break + the `bytes` of the frame store, raw. Completion
+    /// surfaces as [`Event::WireDone`](super::Event::WireDone).
+    pub fn wire_send(&mut self, bytes: Span) -> Result<(), SubmitError> {
         self.wire_ready()?;
-        if bytes.is_empty() {
+        if bytes.len == 0 {
             // A bare break never raises TC (TxWire contract) - an empty
             // send would wedge WireTx, so it is not a legal op.
             return Err(SubmitError::Invalid(InvalidReason::BadPayload));
         }
-        if bytes.len() > WIRE_CAP {
-            return Err(SubmitError::Invalid(InvalidReason::TooLong));
-        }
-        self.wire.buf[..bytes.len()].copy_from_slice(bytes);
-        self.wire.len = bytes.len();
+        self.wire.bytes = bytes;
         self.wire.mode = Mode::Single;
         self.wire.train = None;
+        self.wire_single();
+        Ok(())
+    }
+
+    fn wire_single(&mut self) {
+        let b = self.wire.bytes;
         self.tx.claim();
         self.tx.send_break();
-        self.tx.send(&self.wire.buf[..self.wire.len]);
+        self.tx.send(&self.store.bytes()[b.at..b.end()]);
         self.wire.phase = Phase::Tx;
         self.state = State::Wire;
-        Ok(())
     }
 
     /// Announce frame + `breaks` bare law breaks spaced `gap_us` apart on
@@ -130,26 +133,18 @@ impl<P: Providers> HostBus<P> {
     /// an ordinary CAL the engine never has to parse.
     pub fn wire_train(
         &mut self,
-        announce: &[u8],
+        announce: Span,
         gap_us: u16,
         breaks: u8,
     ) -> Result<(), SubmitError> {
         self.wire_ready()?;
-        if announce.is_empty() || gap_us == 0 || breaks == 0 {
+        if announce.len == 0 || gap_us == 0 || breaks == 0 {
             return Err(SubmitError::Invalid(InvalidReason::BadPayload));
         }
-        if announce.len() > WIRE_CAP {
-            return Err(SubmitError::Invalid(InvalidReason::TooLong));
-        }
-        self.wire.buf[..announce.len()].copy_from_slice(announce);
-        self.wire.len = announce.len();
+        self.wire.bytes = announce;
         self.wire.mode = Mode::Single;
         self.wire.train = Some((breaks, gap_us as u32 * P::Deadline::TICKS_PER_US));
-        self.tx.claim();
-        self.tx.send_break();
-        self.tx.send(&self.wire.buf[..self.wire.len]);
-        self.wire.phase = Phase::Tx;
-        self.state = State::Wire;
+        self.wire_single();
         Ok(())
     }
 
@@ -171,15 +166,13 @@ impl<P: Providers> HostBus<P> {
     /// Length-prefixed frames fired back-to-back, each break-framed. The
     /// inter-frame gap is one TC service - microseconds, under a character
     /// time at every operational baud.
-    pub fn wire_burst(&mut self, stream: &[u8]) -> Result<(), SubmitError> {
+    pub fn wire_burst(&mut self, stream: Span) -> Result<(), SubmitError> {
         self.wire_ready()?;
-        if stream.len() > WIRE_CAP {
-            return Err(SubmitError::Invalid(InvalidReason::TooLong));
-        }
+        let b = &self.store.bytes()[stream.at..stream.end()];
         let mut at = 0usize;
-        while at < stream.len() {
-            let flen = stream[at] as usize;
-            if flen == 0 || at + 1 + flen > stream.len() {
+        while at < b.len() {
+            let flen = b[at] as usize;
+            if flen == 0 || at + 1 + flen > b.len() {
                 return Err(SubmitError::Invalid(InvalidReason::BadPayload));
             }
             at += 1 + flen;
@@ -187,9 +180,8 @@ impl<P: Providers> HostBus<P> {
         if at == 0 {
             return Err(SubmitError::Invalid(InvalidReason::BadPayload));
         }
-        self.wire.buf[..stream.len()].copy_from_slice(stream);
-        self.wire.len = stream.len();
-        self.wire.cursor = 0;
+        self.wire.bytes = stream;
+        self.wire.cursor = stream.at;
         self.wire.mode = Mode::Stream;
         self.tx.claim();
         self.wire_next_frame();
@@ -231,7 +223,8 @@ impl<P: Providers> HostBus<P> {
             self.arm(self.deadline.now().wrapping_add(gap));
             return;
         }
-        let more = matches!(self.wire.mode, Mode::Stream) && self.wire.cursor < self.wire.len;
+        let more =
+            matches!(self.wire.mode, Mode::Stream) && self.wire.cursor < self.wire.bytes.end();
         if more {
             self.wire_next_frame();
         } else {
@@ -268,10 +261,10 @@ impl<P: Providers> HostBus<P> {
 
     fn wire_next_frame(&mut self) {
         let at = self.wire.cursor;
-        let flen = self.wire.buf[at] as usize;
+        let flen = self.store.bytes()[at] as usize;
         self.wire.cursor = at + 1 + flen;
         self.tx.send_break();
-        self.tx.send(&self.wire.buf[at + 1..at + 1 + flen]);
+        self.tx.send(&self.store.bytes()[at + 1..at + 1 + flen]);
     }
 
     fn wire_finish(&mut self) {

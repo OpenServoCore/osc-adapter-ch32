@@ -28,9 +28,21 @@ struct DmaBuf<const N: usize>([u8; N]);
 /// strictly sequential, so the reuse is safe.
 static EP0_BUF: SyncUnsafeCell<DmaBuf<EP0_MPS>> = SyncUnsafeCell::new(DmaBuf([0; EP0_MPS]));
 /// The pipe's request buffer: the endpoint's RX DMA address points into it
-/// for every packet.
+/// for every packet, and the USART TX DMA sends each frame from it.
 static EP1_REQUESTS: SyncUnsafeCell<DmaBuf<REQUEST_BUFFER_LEN>> =
     SyncUnsafeCell::new(DmaBuf([0; REQUEST_BUFFER_LEN]));
+
+/// The request buffer, for the pipe in the main loop and for the bus.
+pub(crate) fn requests() -> &'static mut [u8] {
+    // SAFETY: no reference outlives the call that takes it, and the users
+    // touch disjoint bytes. The pipe touches no byte behind the OUT
+    // endpoint's address while it may accept, and no byte of the frame the
+    // bus still sends from (the server tells it which). The bus writes a
+    // frame's header and CRC only inside `Drivers::with_bus`, around a
+    // request the server has handed over, and its engine-level vector reads
+    // only the bytes of that frame.
+    unsafe { &mut (*EP1_REQUESTS.get()).0 }
+}
 /// The pipe's IN queue: the endpoint's TX DMA address points into it for
 /// every packet.
 static EP1_IN_QUEUE: SyncUnsafeCell<DmaBuf<IN_QUEUE_LEN>> =
@@ -176,7 +188,6 @@ impl traits::Endpoints for Endpoints {
         let d = dregs();
         // The DMA addresses are written with each packet (`in_send`,
         // `out_accept`).
-        d.ep_rx_dma(0).write_value(EP1_REQUESTS.get() as u32);
         d.ep_max_len(1).write(|w| w.set_len(mps as u16));
         // Bulk is EpType reset default; buf_mod stays single-buffer.
         d.ep_config().modify(|w| {
@@ -185,7 +196,7 @@ impl traits::Endpoints for Endpoints {
         });
         d.ep_rx_ctrl(1).write(|w| {
             w.set_mask_uep_r_tog(EpTog::DATA0);
-            w.set_mask_uep_r_res(EpRxResponse::ACK);
+            w.set_mask_uep_r_res(EpRxResponse::NAK);
         });
         d.ep_tx_ctrl(1).write(|w| {
             w.set_mask_uep_t_tog(EpTog::DATA0);
@@ -202,13 +213,15 @@ impl traits::Endpoints for Endpoints {
             .write(|w| w.set_mask_uep_r_res(EpRxResponse::NAK));
     }
 
-    fn storage(&mut self) -> (&mut [u8], &mut [u8]) {
-        // SAFETY: the driver touches no byte behind the OUT endpoint's
-        // address while it may accept, and writes no byte of an armed IN
-        // packet (trait contract), so neither overlaps a DMA access.
-        // Main-loop-only access: the controller has no vector.
-        let (requests, queue) = unsafe { (&mut *EP1_REQUESTS.get(), &mut *EP1_IN_QUEUE.get()) };
-        (&mut requests.0, &mut queue.0)
+    fn in_storage(&mut self) -> &mut [u8] {
+        // SAFETY: the driver writes no byte of an armed IN packet (trait
+        // contract), so no write overlaps a DMA access. Main-loop-only
+        // access: the controller has no vector.
+        unsafe { &mut (*EP1_IN_QUEUE.get()).0 }
+    }
+
+    fn requests(&mut self) -> &mut [u8] {
+        requests()
     }
 
     fn in_send(&mut self, offset: usize, len: usize, data1: bool) {

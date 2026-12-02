@@ -4,7 +4,9 @@
 //! OPEN_SESSION request, keeps the data toggles and the sessions, receives
 //! the requests in place in its request buffer, and stages the outbound
 //! records in its IN queue, whose storage the controller sends from. The
-//! link layer owns the framing of the bytes it carries.
+//! link layer owns the framing of the bytes it carries, and the bus sends
+//! each frame from the request buffer, so the pipe writes no packet over a
+//! frame the bus still sends from.
 //!
 //! The pipe is polled. [`Pipe::poll`] takes one controller event from the
 //! [`Endpoints`] provider and routes it to the matching `on_*` handler. The
@@ -20,6 +22,8 @@ mod tests;
 pub use control::Identity;
 pub use in_queue::{IN_QUEUE_LEN, InSink};
 pub use out_buffer::REQUEST_BUFFER_LEN;
+
+use core::ops::Range;
 
 use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
 
@@ -89,30 +93,41 @@ impl<E: Endpoints> Pipe<E> {
         core::mem::take(&mut self.new_session)
     }
 
-    /// Hands the requests received and not yet taken, in place, and the IN
-    /// queue to `f`, which returns how many of the bytes it took. `f` takes
-    /// whole requests while the sink has a slot, so bytes it leaves with a
-    /// slot free are the start of a request, and the endpoint accepts the
-    /// next packet right behind them. Bytes it leaves with the sink full
-    /// keep the endpoint parked, and they are offered again. Returns true
-    /// when `f` took bytes or the endpoint accepts again, false when no
-    /// packet waits or `f` took nothing.
-    pub fn receive(&mut self, f: impl FnOnce(&[u8], &mut InSink<'_>) -> usize) -> bool {
-        if !self.out.pending() {
+    /// Hands where the requests received and not yet taken are in the
+    /// request buffer, and the IN queue, to `f`. `f` returns how many of the
+    /// bytes it took and the bytes of the request buffer the bus still sends
+    /// from. `f` takes whole requests while the sink has a slot, so bytes it
+    /// leaves with a slot free are the start of a request, and the endpoint
+    /// accepts the next packet right behind them. Bytes it leaves with the
+    /// sink full keep the endpoint parked, and they are offered again, as
+    /// they are while no room clear of the bus's frame takes a packet.
+    /// Returns true when `f` took bytes or the endpoint accepts again.
+    pub fn receive(
+        &mut self,
+        f: impl FnOnce(Range<usize>, &mut InSink<'_>) -> (usize, Option<Range<usize>>),
+    ) -> bool {
+        if !self.configured || !self.out.busy() {
             return false;
         }
-        let (requests, storage) = self.ep.storage();
         let mut sink = InSink {
             queue: &mut self.queue,
-            storage,
+            storage: self.ep.in_storage(),
         };
-        let taken = f(&requests[self.out.unparsed()], &mut sink);
-        self.out.take(taken);
+        let (taken, held) = f(self.out.unparsed(), &mut sink);
+        self.out.take(taken, held);
         if !self.out.drained() && !self.queue.has_slot() {
             return taken > 0;
         }
+        self.try_accept() || taken > 0
+    }
+
+    /// Lets the OUT endpoint accept once there is room clear of the frame
+    /// the bus sends from.
+    fn try_accept(&mut self) -> bool {
         let mps = self.mps();
-        let at = self.out.settle(self.ep.storage().0, mps);
+        let Some(at) = self.out.settle(self.ep.requests(), mps) else {
+            return false;
+        };
         self.ep.out_accept(at);
         true
     }
@@ -121,7 +136,7 @@ impl<E: Endpoints> Pipe<E> {
     pub fn sink(&mut self) -> InSink<'_> {
         InSink {
             queue: &mut self.queue,
-            storage: self.ep.storage().1,
+            storage: self.ep.in_storage(),
         }
     }
 
@@ -174,11 +189,13 @@ impl<E: Endpoints> Pipe<E> {
 
     /// Opens a session with the bulk IN endpoint already parked on NAK: the
     /// old session's records go, so no byte of them reaches the new one,
-    /// not even inside the loader flush. The old requests go with them.
+    /// not even inside the loader flush. The old requests go with them,
+    /// and the OUT endpoint accepts again once the bus lets go of the old
+    /// session's frame.
     fn start_session(&mut self) {
         self.tx_busy = false;
         self.queue.clear();
-        self.out.clear();
+        self.out.restart();
         self.zlp_owed = false;
         self.new_session = true;
     }
@@ -359,6 +376,7 @@ impl<E: Endpoints> Pipe<E> {
         self.tx_tog = false;
         self.start_session();
         self.configured = true;
+        self.accept_or_park();
     }
 
     /// Drop the bulk pair's in-flight packets. Both toggles stay: the host
@@ -367,8 +385,17 @@ impl<E: Endpoints> Pipe<E> {
     fn open_session(&mut self) {
         self.ep.in_nak();
         self.start_session();
-        // The controller answers NAK until this SETUP is finished, so the
-        // OUT endpoint moves to the base with no packet on its way.
-        self.ep.out_accept(0);
+        self.accept_or_park();
+    }
+
+    /// Accepts at once if room clear of the frame last reported is there,
+    /// else parks where a refused packet hits no byte in use. The
+    /// controller answers NAK until the event in hand is finished, so the
+    /// OUT endpoint moves with no packet on its way.
+    fn accept_or_park(&mut self) {
+        if !self.try_accept() {
+            let at = self.out.park_room(self.mps());
+            self.ep.out_park(at, self.rx_tog);
+        }
     }
 }

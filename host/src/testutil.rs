@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::rc::Rc;
 use std::vec::Vec;
 
@@ -14,6 +15,11 @@ use osc_servo_abi::baud::BaudRate;
 use osc_adapter_link::record::HEADER;
 use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
 
+use osc_adapter_link::request::Command;
+
+#[cfg(feature = "bench")]
+use crate::engine::Span;
+use crate::engine::{HostBus, SubmitError, stage};
 use crate::link::MAX_REQUEST;
 use crate::pipe::{IN_QUEUE_LEN, REQUEST_BUFFER_LEN};
 use crate::traits::{self, UsbEvent};
@@ -142,34 +148,135 @@ pub enum WireOp {
     Release,
 }
 
-#[derive(Clone, Default)]
-pub struct FakeWire(Rc<RefCell<Vec<WireOp>>>);
+/// The request buffer, word-aligned as the controller's DMA requires.
+#[repr(align(4))]
+struct RequestBuffer([u8; REQUEST_BUFFER_LEN]);
+
+struct StoreState {
+    bytes: UnsafeCell<RequestBuffer>,
+    /// The span the wire reads, as a store offset, and its bytes when it
+    /// was sent.
+    in_flight: RefCell<Option<(usize, Vec<u8>)>>,
+}
+
+/// The request buffer the fake endpoints write OUT packets into, the
+/// engine's frame store and what the fake wire sends from: one memory, as
+/// on the chip.
+#[derive(Clone)]
+pub struct FakeStore(Rc<StoreState>);
+
+impl FakeStore {
+    pub fn new() -> Self {
+        FakeStore(Rc::new(StoreState {
+            bytes: UnsafeCell::new(RequestBuffer([0; REQUEST_BUFFER_LEN])),
+            in_flight: RefCell::new(None),
+        }))
+    }
+
+    fn base(&self) -> usize {
+        self.0.bytes.get() as usize
+    }
+
+    /// A copy of the bytes at `range`.
+    pub fn read(&self, range: Range<usize>) -> Vec<u8> {
+        // SAFETY: test-only, single-threaded; no store slice handed out is
+        // live while the test or a fake reads or writes through here.
+        unsafe { (&(*self.0.bytes.get()).0)[range].to_vec() }
+    }
+
+    /// Writes `bytes` at `at`, as the controller or a test does.
+    pub fn write(&self, at: usize, bytes: &[u8]) {
+        // SAFETY: as `read`.
+        unsafe { (&mut (*self.0.bytes.get()).0)[at..at + bytes.len()].copy_from_slice(bytes) };
+    }
+
+    /// The store span the wire still reads, if any.
+    pub fn in_flight(&self) -> Option<Range<usize>> {
+        self.0
+            .in_flight
+            .borrow()
+            .as_ref()
+            .map(|(at, b)| *at..at + b.len())
+    }
+
+    /// The wire has read its span to the end: its bytes are as they were
+    /// when it was sent, and they are free.
+    pub fn check_in_flight(&self) {
+        if let Some((at, bytes)) = self.0.in_flight.borrow_mut().take() {
+            assert_eq!(
+                self.read(at..at + bytes.len()),
+                bytes,
+                "the bytes of the frame on the wire changed"
+            );
+        }
+    }
+}
+
+impl traits::FrameStore for FakeStore {
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: as `read`; the engine's slice ends before the test or a
+        // fake touches the store again.
+        unsafe { &mut (*self.0.bytes.get()).0 }
+    }
+}
+
+/// The TX wire: a log of the calls, and the span it reads checked unchanged
+/// from its send until the wire is done with it (the next span, a break,
+/// a release, or a test's [`complete`](Self::complete)).
+#[derive(Clone)]
+pub struct FakeWire {
+    log: Rc<RefCell<Vec<WireOp>>>,
+    store: FakeStore,
+}
 
 impl FakeWire {
+    pub fn new(store: &FakeStore) -> Self {
+        Self {
+            log: Rc::default(),
+            store: store.clone(),
+        }
+    }
+
     pub fn log(&self) -> Vec<WireOp> {
-        self.0.borrow().clone()
+        self.log.borrow().clone()
     }
 
     pub fn clear(&self) {
-        self.0.borrow_mut().clear();
+        self.log.borrow_mut().clear();
+    }
+
+    /// The last byte of the span in flight left: TC, before the engine
+    /// hears of it.
+    pub fn complete(&self) {
+        self.store.check_in_flight();
     }
 }
 
 impl traits::TxWire for FakeWire {
     fn claim(&mut self) {
-        self.0.borrow_mut().push(WireOp::Claim);
+        self.log.borrow_mut().push(WireOp::Claim);
     }
     fn send_break(&mut self) {
-        self.0.borrow_mut().push(WireOp::Break);
+        self.store.check_in_flight();
+        self.log.borrow_mut().push(WireOp::Break);
     }
     fn send(&mut self, span: &[u8]) {
-        self.0.borrow_mut().push(WireOp::Send(span.to_vec()));
+        self.store.check_in_flight();
+        let at = (span.as_ptr() as usize).wrapping_sub(self.store.base());
+        assert!(
+            at + span.len() <= REQUEST_BUFFER_LEN,
+            "a span outside the frame store"
+        );
+        *self.store.0.in_flight.borrow_mut() = Some((at, span.to_vec()));
+        self.log.borrow_mut().push(WireOp::Send(span.to_vec()));
     }
     fn hold_low(&mut self) {
-        self.0.borrow_mut().push(WireOp::HoldLow);
+        self.store.check_in_flight();
+        self.log.borrow_mut().push(WireOp::HoldLow);
     }
     fn release(&mut self) {
-        self.0.borrow_mut().push(WireOp::Release);
+        self.store.check_in_flight();
+        self.log.borrow_mut().push(WireOp::Release);
     }
 }
 
@@ -205,6 +312,7 @@ impl traits::Providers for TestProviders {
     type Deadline = FakeDeadline;
     type Tx = FakeWire;
     type Baud = FakeBaud;
+    type Store = FakeStore;
     #[cfg(feature = "bench")]
     type Edges = bench::FakeEdges;
 }
@@ -244,10 +352,6 @@ pub enum EpOp {
 #[repr(align(4))]
 struct InStorage([u8; IN_QUEUE_LEN]);
 
-/// The request buffer, word-aligned as the controller's DMA requires.
-#[repr(align(4))]
-struct RequestBuffer([u8; REQUEST_BUFFER_LEN]);
-
 /// The bulk OUT endpoint as the host sees it, and the host's own ledger of
 /// the request stream it sent.
 #[derive(Default)]
@@ -258,7 +362,7 @@ struct OutState {
     accepting: bool,
     /// The bytes of the requests the server may not have taken, as a span
     /// of the request buffer.
-    in_use: (usize, usize),
+    in_use: Range<usize>,
     /// The start of the request the stream ends inside.
     partial: Vec<u8>,
     /// The stream broke its framing: the server ignores the rest.
@@ -292,12 +396,12 @@ impl OutState {
     fn new_session(&mut self) {
         self.partial.clear();
         self.breached = false;
-        self.in_use = (0, 0);
+        self.in_use = 0..0;
     }
 }
 
-fn overlaps(a: (usize, usize), b: (usize, usize)) -> bool {
-    a.0 < b.1 && b.0 < a.1
+fn overlaps(a: Range<usize>, b: Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
 }
 
 struct EpState {
@@ -308,7 +412,7 @@ struct EpState {
     /// `InComplete`.
     host_reads: Cell<bool>,
     in_storage: UnsafeCell<InStorage>,
-    requests: UnsafeCell<RequestBuffer>,
+    store: FakeStore,
     out: RefCell<OutState>,
     /// The armed IN packet: its storage offset and its bytes when armed.
     armed: RefCell<Option<(usize, Vec<u8>)>>,
@@ -329,7 +433,7 @@ impl FakeEndpoints {
             high_speed: Cell::new(high_speed),
             host_reads: Cell::new(false),
             in_storage: UnsafeCell::new(InStorage([0; IN_QUEUE_LEN])),
-            requests: UnsafeCell::new(RequestBuffer([0; REQUEST_BUFFER_LEN])),
+            store: FakeStore::new(),
             out: RefCell::new(OutState::default()),
             armed: RefCell::new(None),
             host_in: RefCell::new(Vec::new()),
@@ -356,10 +460,12 @@ impl FakeEndpoints {
     /// does.
     fn write_out(&self, at: usize, bytes: &[u8]) {
         assert!(bytes.len() <= self.mps(), "a packet past the endpoint size");
-        // SAFETY: test-only, single-threaded; never called while a
-        // `storage()` slice is live.
-        let buf = unsafe { &mut (*self.0.requests.get()).0 };
-        buf[at..at + bytes.len()].copy_from_slice(bytes);
+        self.0.store.write(at, bytes);
+    }
+
+    /// The request buffer, which is also the engine's frame store.
+    pub fn store(&self) -> &FakeStore {
+        &self.0.store
     }
 
     /// The host sends `bytes` on the bulk OUT endpoint, which must accept.
@@ -371,7 +477,7 @@ impl FakeEndpoints {
             assert!(out.accepting, "the host sends to an endpoint on NAK");
             if toggle_ok {
                 out.accepting = false;
-                out.in_use = (out.at - out.partial.len(), out.at + bytes.len());
+                out.in_use = out.at - out.partial.len()..out.at + bytes.len();
                 out.extend(bytes);
             }
             out.at
@@ -402,13 +508,20 @@ impl FakeEndpoints {
     }
 
     /// An OUT address is a word (RM sec 22.2.2.6) with a packet of room
-    /// behind it inside the buffer.
+    /// behind it inside the buffer, clear of the frame on the wire.
     fn check_out_offset(&self, offset: usize) {
         assert_eq!(offset % 4, 0, "an OUT address off a word: {offset}");
+        let room = offset..offset + self.mps();
         assert!(
-            offset + self.mps() <= REQUEST_BUFFER_LEN,
+            room.end <= REQUEST_BUFFER_LEN,
             "no packet of room at {offset}"
         );
+        if let Some(wire) = self.0.store.in_flight() {
+            assert!(
+                !overlaps(room.clone(), wire.clone()),
+                "OUT room {room:?} over the frame on the wire at {wire:?}"
+            );
+        }
     }
 
     pub fn set_host_reads(&self, on: bool) {
@@ -434,7 +547,7 @@ impl FakeEndpoints {
         self.0.armed.borrow().is_some()
     }
 
-    fn in_storage(&self) -> &[u8; IN_QUEUE_LEN] {
+    fn in_bytes(&self) -> &[u8; IN_QUEUE_LEN] {
         // SAFETY: test-only, single-threaded; no `storage()` slice is live
         // while the fake itself reads the storage.
         unsafe { &(*self.0.in_storage.get()).0 }
@@ -475,7 +588,7 @@ impl traits::Endpoints for FakeEndpoints {
             && let Some((at, bytes)) = self.0.armed.borrow_mut().take()
         {
             assert_eq!(
-                self.in_storage()[at..at + bytes.len()],
+                self.in_bytes()[at..at + bytes.len()],
                 bytes[..],
                 "the bytes of the packet in flight changed"
             );
@@ -518,8 +631,7 @@ impl traits::Endpoints for FakeEndpoints {
         self.0.armed.borrow_mut().take();
         let mut out = self.0.out.borrow_mut();
         out.new_session();
-        out.at = 0;
-        out.accepting = true;
+        out.accepting = false;
         drop(out);
         self.push(EpOp::OpenBulk(mps));
     }
@@ -528,13 +640,14 @@ impl traits::Endpoints for FakeEndpoints {
         self.0.out.borrow_mut().accepting = false;
         self.push(EpOp::CloseBulk);
     }
-    fn storage(&mut self) -> (&mut [u8], &mut [u8]) {
-        // SAFETY: test-only aliasing; the fake reads the storages and
-        // `host_out` writes the request buffer only while no returned slice
-        // is live.
-        let requests = unsafe { &mut (*self.0.requests.get()).0 };
-        let storage = unsafe { &mut (*self.0.in_storage.get()).0 };
-        (&mut requests[..], &mut storage[..])
+    fn in_storage(&mut self) -> &mut [u8] {
+        // SAFETY: test-only aliasing; the fake reads the IN storage only
+        // while no returned slice is live.
+        unsafe { &mut (*self.0.in_storage.get()).0 }
+    }
+    fn requests(&mut self) -> &mut [u8] {
+        // SAFETY: as `FakeStore::read`.
+        unsafe { &mut (*self.0.store.0.bytes.get()).0 }
     }
     fn in_send(&mut self, offset: usize, len: usize, data1: bool) {
         let mps = if self.0.high_speed.get() { 512 } else { 64 };
@@ -544,7 +657,7 @@ impl traits::Endpoints for FakeEndpoints {
             self.0.armed.borrow().is_none(),
             "a packet already in flight"
         );
-        let bytes = self.in_storage()[offset..offset + len].to_vec();
+        let bytes = self.in_bytes()[offset..offset + len].to_vec();
         *self.0.armed.borrow_mut() = Some((offset, bytes.clone()));
         self.push(EpOp::InSend {
             offset,
@@ -567,14 +680,12 @@ impl traits::Endpoints for FakeEndpoints {
         // of the packet that continues it.
         let n = out.partial.len();
         assert!(offset >= n, "no room ahead of {offset} for {n} bytes");
-        // SAFETY: as `write_out`.
-        let buf = unsafe { &(*self.0.requests.get()).0 };
         assert_eq!(
-            buf[offset - n..offset],
+            self.0.store.read(offset - n..offset),
             out.partial[..],
             "the request start is not right ahead of {offset}"
         );
-        out.in_use = (offset - n, offset);
+        out.in_use = offset - n..offset;
         out.at = offset;
         out.accepting = true;
         drop(out);
@@ -583,9 +694,9 @@ impl traits::Endpoints for FakeEndpoints {
     fn out_park(&mut self, offset: usize, data1: bool) {
         self.check_out_offset(offset);
         let mut out = self.0.out.borrow_mut();
-        let room = (offset, offset + self.mps());
+        let room = offset..offset + self.mps();
         assert!(
-            !overlaps(room, out.in_use),
+            !overlaps(room.clone(), out.in_use.clone()),
             "parked at {room:?} over the requests at {:?}",
             out.in_use
         );
@@ -593,6 +704,60 @@ impl traits::Endpoints for FakeEndpoints {
         out.accepting = false;
         drop(out);
         self.push(EpOp::OutPark { offset, data1 });
+    }
+}
+
+/// Where a test stages bytes in the store: clear of the frame the engine
+/// still sends from, so a submit the engine refuses as busy changes no byte
+/// on the wire.
+fn stage_at(bus: &HostBus<TestProviders>) -> usize {
+    const AT: usize = 16;
+    match bus.held() {
+        Some(h) if h.at < REQUEST_BUFFER_LEN / 2 => REQUEST_BUFFER_LEN / 2 + AT,
+        _ => AT,
+    }
+}
+
+impl HostBus<TestProviders> {
+    /// Submits a client command, its payload staged in the store first.
+    pub fn submit_cmd(&mut self, cmd: Command<'_>) -> Result<(), SubmitError> {
+        let at = stage_at(self);
+        let req = stage(cmd, self.store(), at);
+        self.submit(req)
+    }
+
+    /// Puts `bytes` in the store and returns where.
+    #[cfg(feature = "bench")]
+    fn put(&mut self, bytes: &[u8]) -> Span {
+        let at = stage_at(self);
+        self.store()[at..at + bytes.len()].copy_from_slice(bytes);
+        Span {
+            at,
+            len: bytes.len(),
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn wire_send_bytes(&mut self, bytes: &[u8]) -> Result<(), SubmitError> {
+        let span = self.put(bytes);
+        self.wire_send(span)
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn wire_burst_bytes(&mut self, stream: &[u8]) -> Result<(), SubmitError> {
+        let span = self.put(stream);
+        self.wire_burst(span)
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn wire_train_bytes(
+        &mut self,
+        announce: &[u8],
+        gap_us: u16,
+        breaks: u8,
+    ) -> Result<(), SubmitError> {
+        let span = self.put(announce);
+        self.wire_train(span, gap_us, breaks)
     }
 }
 
@@ -665,6 +830,7 @@ pub mod bench {
 
 /// Link-server rig: the production server over the engine on the fakes.
 pub mod link {
+    use std::ops::Range;
     use std::vec;
     use std::vec::Vec;
 
@@ -678,7 +844,8 @@ pub mod link {
         DONE, ERROR, EXCHANGE_STREAM, FEATURE_ADAPTER_IAP, FEATURE_RAILS, FRAME, OSC_EXCHANGE,
     };
 
-    use super::{FakeBaud, FakeDeadline, FakeRing, FakeWire, TestProviders};
+    use super::{FakeBaud, FakeDeadline, FakeRing, FakeStore, FakeWire, TestProviders};
+    use crate::pipe::REQUEST_BUFFER_LEN;
 
     /// A sink that always has a slot: every record in a list.
     #[derive(Default)]
@@ -740,8 +907,10 @@ pub mod link {
 
     pub struct Rig {
         pub server: LinkServer,
-        /// Bytes sent and not yet taken: the start of a request.
-        pub pending: Vec<u8>,
+        /// Where the bytes sent and not yet taken are in the store: the
+        /// start of a request.
+        pub pending: Range<usize>,
+        pub store: FakeStore,
         pub bus: HostBus<TestProviders>,
         pub ring: FakeRing,
         pub clock: FakeDeadline,
@@ -751,18 +920,37 @@ pub mod link {
     }
 
     impl Rig {
-        /// Sends `bytes` behind the ones still held, as the pipe does.
+        /// Sends `bytes` into the store behind the start of a request still
+        /// there, clear of the frame the bus sends from, as the pipe does.
         pub fn send(&mut self, bytes: &[u8]) {
-            self.pending.extend_from_slice(bytes);
+            let held = self.bus.held().map(|h| h.end());
+            let Range { mut start, mut end } = self.pending.clone();
+            if start == end {
+                end = held.map_or(0, |h| h.max(end));
+                start = end;
+            }
+            if end + bytes.len() + 2 > REQUEST_BUFFER_LEN {
+                let partial = self.store.read(start..end);
+                assert!(
+                    self.bus
+                        .held()
+                        .is_none_or(|h| h.at > partial.len() + bytes.len() + 2),
+                    "no room in the store"
+                );
+                self.store.write(0, &partial);
+                (start, end) = (0, partial.len());
+            }
+            self.store.write(end, bytes);
+            end += bytes.len();
             let taken = self
                 .server
-                .on_pipe(&self.pending, &mut self.bus, &mut self.sink);
-            self.pending.drain(..taken);
+                .on_pipe(start..end, &mut self.bus, &mut self.sink);
+            self.pending = start + taken..end;
         }
 
         /// A new session: the server's and the held bytes' both.
         pub fn reset_session(&mut self) {
-            self.pending.clear();
+            self.pending = self.pending.end..self.pending.end;
             self.server.reset_session(&mut self.bus);
         }
 
@@ -782,20 +970,28 @@ pub mod link {
 
     /// A server with the chip adapter's features (rails, adapter IAP).
     pub fn rig() -> Rig {
+        rig_on(&FakeStore::new())
+    }
+
+    /// [`rig`] over `store`, the fake endpoints' request buffer.
+    pub fn rig_on(store: &FakeStore) -> Rig {
+        let store = store.clone();
         let ring = FakeRing::new();
         let clock = FakeDeadline::new();
-        let wire = FakeWire::default();
+        let wire = FakeWire::new(&store);
         let baud = FakeBaud::default();
         let bus = HostBus::new(
             ring.clone(),
             clock.clone(),
             wire.clone(),
             baud.clone(),
+            store.clone(),
             BaudRate::B1000000,
         );
         Rig {
             server: LinkServer::new(FEATURE_RAILS | FEATURE_ADAPTER_IAP),
-            pending: Vec::new(),
+            pending: 0..0,
+            store,
             bus,
             ring,
             clock,

@@ -5,34 +5,43 @@
 use osc_adapter_link::record;
 
 use crate::engine::shape::InvalidReason;
-use crate::engine::{HostBus, SubmitError};
+use crate::engine::{HostBus, Span, SubmitError};
 use crate::traits::{EdgeCapture, Providers};
 
 use super::DRAIN_MAX;
 
-enum Op<'a> {
-    Send(&'a [u8]),
-    Burst(&'a [u8]),
+enum Op {
+    Send(Span),
+    Burst(Span),
     Pulse(u16),
     Train {
         gap_us: u16,
         breaks: u8,
-        announce: &'a [u8],
+        announce: Span,
     },
     Baud(u32),
     Drain(u8),
     Reset,
 }
 
-fn parse(kind: u8, body: &[u8]) -> Option<Op<'_>> {
+/// `body` is at `at` in the frame store, and the bytes an op sends are
+/// named by where they are there.
+fn parse(kind: u8, body: &[u8], at: usize) -> Option<Op> {
+    let all = Span {
+        at,
+        len: body.len(),
+    };
     Some(match (kind, body) {
-        (record::WIRE_SEND, bytes) => Op::Send(bytes),
-        (record::WIRE_BURST, stream) => Op::Burst(stream),
+        (record::WIRE_SEND, _) => Op::Send(all),
+        (record::WIRE_BURST, _) => Op::Burst(all),
         (record::WIRE_PULSE, &[u0, u1]) => Op::Pulse(u16::from_le_bytes([u0, u1])),
-        (record::WIRE_TRAIN, &[g0, g1, breaks, ref announce @ ..]) => Op::Train {
+        (record::WIRE_TRAIN, &[g0, g1, breaks, ..]) => Op::Train {
             gap_us: u16::from_le_bytes([g0, g1]),
             breaks,
-            announce,
+            announce: Span {
+                at: at + 3,
+                len: body.len() - 3,
+            },
         },
         (record::WIRE_BAUD, &[b0, b1, b2, b3]) => Op::Baud(u32::from_le_bytes([b0, b1, b2, b3])),
         (record::EDGE_DRAIN, &[max]) => Op::Drain(max),
@@ -47,11 +56,11 @@ fn parse(kind: u8, body: &[u8]) -> Option<Op<'_>> {
 pub(super) fn handle<P: Providers>(
     kind: u8,
     seq: u16,
-    body: &[u8],
+    body: Span,
     bus: &mut HostBus<P>,
     out: &mut [u8],
 ) -> usize {
-    let Some(op) = parse(kind, body) else {
+    let Some(op) = parse(kind, &bus.store()[body.at..body.end()], body.at) else {
         return record::error(out, seq, kind, record::ERR_MALFORMED).len();
     };
     let res = match op {
@@ -240,6 +249,40 @@ mod tests {
         r.send(&burst_request(126, 4));
         assert_eq!(r.take(), [error(SEQ_NONE, KIND_NONE, ERR_FRAMING)]);
         assert!(r.wire.log().is_empty(), "nothing reached the wire");
+    }
+
+    #[test]
+    fn a_burst_is_read_in_place_frame_by_frame() {
+        let mut r = rig();
+        let mut body = Vec::new();
+        for (i, len) in [3usize, 1, 200, 7].into_iter().enumerate() {
+            body.push(len as u8);
+            body.extend((0..len).map(|j| (i * 50 + j) as u8));
+        }
+        let request = req(WIRE_BURST, 9, &body);
+        r.send(&request);
+        // Each frame is sent from the request's own bytes: the fake wire
+        // checks them unchanged until its TC.
+        let mut at = HEADER;
+        for _ in 0..4 {
+            let len = request[at] as usize;
+            assert_eq!(r.store.in_flight(), Some(at + 1..at + 1 + len));
+            at += 1 + len;
+            r.wire.complete();
+            r.bus.on_tx_complete();
+        }
+        r.pump();
+        assert!(matches!(r.take()[..], [Resp::Done { seq: 9, .. }]));
+        let sent: Vec<Vec<u8>> = r
+            .wire
+            .log()
+            .into_iter()
+            .filter_map(|op| match op {
+                WireOp::Send(b) => Some(b),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.concat().len(), body.len() - 4);
     }
 
     fn edges(r: &Resp) -> (u8, u32, Vec<u16>, Vec<u16>) {
