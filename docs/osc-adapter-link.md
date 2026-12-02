@@ -163,11 +163,14 @@ max_tb_payload(2) mode(1) bps(4) deadline_us(2) diag(30)`
   - `phase`: where the adapter's main loop stood when that reset hit. The
     values name the steps of the adapter's own loop.
   - `crash_seq`, `cause`, `pc`, `addr`: the last exception the adapter
-    trapped, kept across resets. `cause` is the chip's code for the
-    exception, `pc` the address of the instruction that trapped and
-    `addr` the faulting address or other value the trap reports. On a
-    RISC-V chip they are `mcause`, `mepc` and `mtval`. `crash_seq` 0 means
-    none on record.
+    trapped, or its last panic, kept across resets. For an exception,
+    `cause` is the chip's code for it, `pc` the address of the instruction
+    that trapped and `addr` the faulting address or other value the trap
+    reports. On a RISC-V chip they are `mcause`, `mepc` and `mtval`. A
+    panic has `cause` `0xFFFFFFFF`, `pc` the return address in the code
+    that panicked and `addr` the return address in the core panic function
+    it called. Either address is 0 when the adapter could not read it.
+    `crash_seq` counts both, and 0 means none on record.
   - `hse_fail`: crystal start failures. `resets`: resets since power-on.
   - `uptime_ms`: live, wraps at about 49 days. Shorter than the time since
     the client last saw the adapter means it restarted.
