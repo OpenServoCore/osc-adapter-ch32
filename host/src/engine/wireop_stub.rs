@@ -9,6 +9,11 @@ use super::{HostBus, Span};
 
 pub(super) struct Wire<P>(PhantomData<P>);
 
+/// No wire op exists without `bench`, so the engine never enters
+/// `State::Wire`.
+#[derive(Clone, Copy)]
+pub(super) enum Phase {}
+
 impl<P: Providers> Wire<P> {
     pub(super) fn new() -> Self {
         Self(PhantomData)
@@ -26,13 +31,19 @@ impl<P: Providers> Wire<P> {
 }
 
 impl<P: Providers> HostBus<P> {
-    pub(super) fn wire_held(&self) -> Option<Span> {
-        None
+    pub(super) fn wire_held(&self, phase: Phase) -> Option<Span> {
+        match phase {}
     }
 
-    pub(super) fn wire_tx_complete(&mut self) {}
+    pub(super) fn wire_tx_complete(&mut self, phase: Phase) {
+        match phase {}
+    }
 
-    pub(super) fn wire_deadline(&mut self) {}
+    pub(super) fn wire_deadline(&mut self, phase: Phase) {
+        match phase {}
+    }
 
-    pub(super) fn wire_poll(&mut self, _now: u32) {}
+    pub(super) fn wire_poll(&mut self, _now: u32, phase: Phase) {
+        match phase {}
+    }
 }

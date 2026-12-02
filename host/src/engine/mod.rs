@@ -213,9 +213,9 @@ enum State {
     Idle,
     /// Enforced bus silence before the TX (protocol sec 3.4): after garble, a
     /// rate change or a cancel.
-    Pacing,
+    Pacing(Plan),
     /// Frame armed on the wire; waiting for the chip's `on_tx_complete`.
-    Transmitting,
+    Transmitting(Plan),
     /// CAL train: `left` breaks still to send on the `gap`-tick grid.
     Training {
         left: u8,
@@ -223,10 +223,69 @@ enum State {
     },
     /// Rescue pulse held dominant until the deadline.
     RescueHold,
-    Awaiting,
-    /// An instrument wire op owns the engine; `wireop` holds its phase.
+    /// An osc exchange's replies.
+    Awaiting(Await),
+    /// A tinyboot exchange's replies, in one fixed window. With `collect`
+    /// the await gathers every reply until the window ends, else the first
+    /// clean reply completes it.
+    TbAwaiting {
+        collect: bool,
+    },
+    /// An instrument wire op owns the engine.
     #[cfg_attr(not(feature = "bench"), allow(dead_code))]
-    Wire,
+    Wire(wireop::Phase),
+}
+
+/// The frame of the exchange being sent, and what it owes back.
+#[derive(Copy, Clone)]
+enum Plan {
+    Osc(Shape),
+    Tb(TbPlan),
+}
+
+/// What an osc await waits for. A shape that owes no reply never awaits.
+#[derive(Copy, Clone)]
+enum Want {
+    /// This many statuses: one for a unicast, one per slot of a chain.
+    Count(u8),
+    /// ENUM replies, until the window ends quiet.
+    Collect,
+    /// TEL statuses until one carries LAST, in one window never re-armed.
+    Stream,
+}
+
+impl Want {
+    fn of(replies: Replies) -> Option<Want> {
+        match replies {
+            Replies::None => None,
+            Replies::Single => Some(Want::Count(1)),
+            Replies::Chain(n) => Some(Want::Count(n)),
+            Replies::Collect => Some(Want::Collect),
+            Replies::Stream { .. } => Some(Want::Stream),
+        }
+    }
+}
+
+/// An osc await, set when its frame has left.
+#[derive(Copy, Clone)]
+struct Await {
+    want: Want,
+    /// The window, ticks.
+    window: u32,
+}
+
+impl Await {
+    /// A stream's window is fixed. Every other window is pushed out by wire
+    /// progress.
+    fn fixed(self) -> bool {
+        matches!(self.want, Want::Stream)
+    }
+
+    /// What wire progress pushes the window out by, and what each byte a
+    /// cancel leaves behind restarts the quiet by. 0 for a fixed window.
+    fn rearm(self) -> u32 {
+        if self.fixed() { 0 } else { self.window }
+    }
 }
 
 /// Rescue pulse hold: the least a host sends (protocol sec 8.1). The release
@@ -278,10 +337,6 @@ pub struct HostBus<P: Providers> {
     /// submit until the wire is released.
     frame: Span,
     state: State,
-    /// The active Exchange's derived plan; `None` outside one.
-    plan: Option<Shape>,
-    /// The active TbExchange's plan; `None` outside one.
-    tb: Option<TbPlan>,
     /// The UART's rate; every byte-time derives from it.
     bps: u32,
     response_deadline_us: u16,
@@ -296,10 +351,9 @@ pub struct HostBus<P: Providers> {
     rearm: u32,
     /// Current state's deadline tick (window end, pulse end, train slot).
     deadline_at: u32,
-    /// Await re-arm span: any wire progress pushes the window out by this.
-    window: u32,
-    /// Statuses delivered for the active command.
+    /// Frames delivered by the active await.
     got: u8,
+    /// The ring's count at the active await's last look.
     last_written: u32,
     evidence: WireEvidence,
     pending_done: Option<Terminal>,
@@ -326,15 +380,12 @@ impl<P: Providers> HostBus<P> {
             store,
             frame: Span { at: 0, len: 0 },
             state: State::Idle,
-            plan: None,
-            tb: None,
             bps: rate.as_hz(),
             response_deadline_us: DEFAULT_RESPONSE_DEADLINE_US,
             pace_until: None,
             quiet_mark: 0,
             rearm: 0,
             deadline_at: 0,
-            window: 0,
             got: 0,
             last_written: 0,
             evidence: WireEvidence::default(),
@@ -373,8 +424,8 @@ impl<P: Providers> HostBus<P> {
     /// none.
     pub fn held(&self) -> Option<Span> {
         match self.state {
-            State::Pacing | State::Transmitting => Some(self.frame),
-            State::Wire => self.wire_held(),
+            State::Pacing(_) | State::Transmitting(_) => Some(self.frame),
+            State::Wire(phase) => self.wire_held(phase),
             _ => None,
         }
     }
@@ -391,25 +442,27 @@ impl<P: Providers> HostBus<P> {
         // A cut frame may still have left whole (the UART drains what it
         // holds), so a transmitting exchange is owed its replies too.
         // A stream or tinyboot window is fixed: no byte re-arms its drain.
-        let drain = match (&self.state, self.plan, self.tb) {
-            (_, Some(plan), _) if matches!(plan.replies, Replies::None) => None,
-            (_, _, Some(tb)) if matches!(tb.expect, TbExpect::None) => None,
-            (State::Awaiting, Some(plan), _) => Some((self.deadline_at, self.rearm_for(&plan))),
-            (State::Awaiting, _, Some(_)) => Some((self.deadline_at, 0)),
-            (State::Transmitting, Some(plan), _) => {
+        let drain = match self.state {
+            State::Awaiting(a) => Some((self.deadline_at, a.rearm())),
+            State::TbAwaiting { .. } => Some((self.deadline_at, 0)),
+            State::Transmitting(plan) => {
                 let tx = self.frame.len as u32 * self.byte_ticks();
-                let end = now.wrapping_add(tx + self.window_for(&plan));
-                Some((end, self.rearm_for(&plan)))
-            }
-            (State::Transmitting, _, Some(tb)) => {
-                let tx = self.frame.len as u32 * self.byte_ticks();
-                Some((now.wrapping_add(tx + tb.window), 0))
+                let owed = match plan {
+                    Plan::Osc(shape) => Want::of(shape.replies).map(|want| {
+                        let window = self.window_for(&shape);
+                        (window, Await { want, window }.rearm())
+                    }),
+                    Plan::Tb(tb) => {
+                        (!matches!(tb.expect, TbExpect::None)).then_some((tb.window, 0))
+                    }
+                };
+                owed.map(|(window, rearm)| (now.wrapping_add(tx + window), rearm))
             }
             _ => None,
         };
         if matches!(
             self.state,
-            State::Transmitting | State::Training { .. } | State::RescueHold | State::Wire
+            State::Transmitting(_) | State::Training { .. } | State::RescueHold | State::Wire(_)
         ) {
             self.tx.release();
         }
@@ -417,8 +470,6 @@ impl<P: Providers> HostBus<P> {
             self.deadline.cancel();
         }
         self.state = State::Idle;
-        self.plan = None;
-        self.tb = None;
         self.pending_done = None;
         self.evidence = WireEvidence::default();
         self.wire.cancel();
@@ -538,8 +589,7 @@ impl<P: Providers> HostBus<P> {
         let crc = osc_protocol::crc::checksum(&b[..end]);
         tinyslice::put_le_bytes(&mut b[end..end + 2], crc.into());
         self.frame = frame;
-        self.plan = Some(plan);
-        self.gate_tx();
+        self.gate_tx(Plan::Osc(plan));
         Ok(())
     }
 
@@ -589,8 +639,7 @@ impl<P: Providers> HostBus<P> {
         let crc = tb_framer::tb_crc(0xFFFF, &b[..end]);
         tinyslice::put_le_bytes(&mut b[end..end + 2], crc.into());
         self.frame = frame;
-        self.tb = Some(TbPlan { expect, window });
-        self.gate_tx();
+        self.gate_tx(Plan::Tb(TbPlan { expect, window }));
         Ok(())
     }
 
@@ -604,46 +653,31 @@ impl<P: Providers> HostBus<P> {
     }
 
     /// TX now, or pace first (protocol sec 3.4).
-    fn gate_tx(&mut self) {
+    fn gate_tx(&mut self, plan: Plan) {
         self.track_quiet(self.deadline.now());
         match self.pace_until {
             Some(until) => {
-                self.state = State::Pacing;
+                self.state = State::Pacing(plan);
                 self.arm(until);
             }
-            None => self.start_tx(),
+            None => self.start_tx(plan),
         }
     }
 
     /// Chip TC ISR: the armed frame span drained (never fired for bare
     /// breaks - see [`TxWire::send_break`]).
     pub fn on_tx_complete(&mut self) {
-        if matches!(self.state, State::Wire) {
-            self.wire_tx_complete();
-            return;
+        match self.state {
+            State::Wire(phase) => self.wire_tx_complete(phase),
+            State::Transmitting(Plan::Osc(shape)) => self.osc_sent(shape),
+            State::Transmitting(Plan::Tb(tb)) => self.tb_sent(tb),
+            // The TC of a frame a cancel cut finds the engine idle.
+            _ => {}
         }
-        if !matches!(self.state, State::Transmitting) {
-            return;
-        }
-        if let Some(tb) = self.tb {
-            self.tx.release();
-            if matches!(tb.expect, TbExpect::None) {
-                self.finish(Outcome::Sent);
-            } else {
-                self.got = 0;
-                self.state = State::Awaiting;
-                self.arm(self.deadline.now().wrapping_add(tb.window));
-            }
-            return;
-        }
-        let Some(plan) = self.plan else {
-            // A plan always exists while Transmitting. Should that ever
-            // break, the wire is released so the bus is not left claimed.
-            self.tx.release();
-            self.finish(Outcome::Sent);
-            return;
-        };
-        if let Some((gap_us, gaps)) = plan.train {
+    }
+
+    fn osc_sent(&mut self, shape: Shape) {
+        if let Some((gap_us, gaps)) = shape.train {
             // The wire stays claimed for the whole train: broadcast CAL
             // draws no reply.
             let gap = gap_us as u32 * P::Deadline::TICKS_PER_US;
@@ -652,17 +686,29 @@ impl<P: Providers> HostBus<P> {
                 gap,
             };
             self.arm(self.deadline.now().wrapping_add(gap));
-        } else if matches!(plan.replies, Replies::None) {
-            self.tx.release();
-            self.finish(Outcome::Sent);
-        } else {
-            self.tx.release();
-            self.window = self.window_for(&plan);
-            self.got = 0;
-            self.last_written = self.ring.written();
-            self.state = State::Awaiting;
-            self.arm(self.deadline.now().wrapping_add(self.window));
+            return;
         }
+        self.tx.release();
+        let Some(want) = Want::of(shape.replies) else {
+            return self.finish(Outcome::Sent);
+        };
+        let window = self.window_for(&shape);
+        self.got = 0;
+        self.last_written = self.ring.written();
+        self.state = State::Awaiting(Await { want, window });
+        self.arm(self.deadline.now().wrapping_add(window));
+    }
+
+    fn tb_sent(&mut self, tb: TbPlan) {
+        self.tx.release();
+        let collect = match tb.expect {
+            TbExpect::None => return self.finish(Outcome::Sent),
+            TbExpect::One => false,
+            TbExpect::Collect => true,
+        };
+        self.got = 0;
+        self.state = State::TbAwaiting { collect };
+        self.arm(self.deadline.now().wrapping_add(tb.window));
     }
 
     /// Chip tick-compare ISR. Only the CAL train acts here (break placement
@@ -688,7 +734,7 @@ impl<P: Providers> HostBus<P> {
                     self.deadline.set(self.deadline_at);
                 }
             }
-            State::Wire => self.wire_deadline(),
+            State::Wire(phase) => self.wire_deadline(phase),
             _ => {}
         }
     }
@@ -705,11 +751,11 @@ impl<P: Providers> HostBus<P> {
         let now = self.deadline.now();
         match self.state {
             State::Idle => self.track_quiet(now),
-            State::Transmitting | State::Training { .. } => {}
-            State::Pacing => {
+            State::Transmitting(_) | State::Training { .. } => {}
+            State::Pacing(plan) => {
                 self.track_quiet(now);
                 match self.pace_until {
-                    None => self.start_tx(),
+                    None => self.start_tx(plan),
                     Some(until) if until != self.deadline_at => self.arm(until),
                     Some(_) => {}
                 }
@@ -721,9 +767,9 @@ impl<P: Providers> HostBus<P> {
                     self.finish(Outcome::Sent);
                 }
             }
-            State::Wire => self.wire_poll(now),
-            State::Awaiting if self.tb.is_some() => return self.poll_tb_await(now),
-            State::Awaiting => return self.poll_await(now),
+            State::Wire(phase) => self.wire_poll(now, phase),
+            State::Awaiting(a) => return self.poll_await(now, a),
+            State::TbAwaiting { collect } => return self.poll_tb_await(now, collect),
         }
         if let Some(tick) = self.wire.take_done() {
             return Some(Event::WireDone { tick });
@@ -731,19 +777,10 @@ impl<P: Providers> HostBus<P> {
         self.pending_done.take().map(Event::Done)
     }
 
-    fn poll_await(&mut self, now: u32) -> Option<Event<'_>> {
-        let plan = self.plan?;
-        let expected = match plan.replies {
-            Replies::Single => Some(1),
-            Replies::Chain(n) => Some(n),
-            Replies::Collect | Replies::Stream { .. } => None,
-            // Unreachable by construction (Replies::None never awaits);
-            // fall back to a single-reply window rather than wedging.
-            Replies::None => Some(1),
-        };
+    fn poll_await(&mut self, now: u32, a: Await) -> Option<Event<'_>> {
         // Stream awaits ride the one wide client window: no per-frame or
         // per-progress re-arm anywhere below.
-        let stream = matches!(plan.replies, Replies::Stream { .. });
+        let stream = a.fixed();
         // Precomputed: the status arm below runs under a live ring borrow,
         // where whole-`self` helpers can't be called.
         let pace_at = now.wrapping_add(wire::STARVE_HORIZON_BYTE_TIMES * self.byte_ticks());
@@ -762,10 +799,10 @@ impl<P: Providers> HostBus<P> {
                     self.got = self.got.wrapping_add(1);
                     self.evidence.statuses = self.evidence.statuses.saturating_add(1);
                     self.evidence.garble_after_last_frame = false;
-                    let done = if stream {
-                        tel::stream_last(f.inst, f.payload)
-                    } else {
-                        expected == Some(self.got)
+                    let done = match a.want {
+                        Want::Count(n) => self.got == n,
+                        Want::Collect => false,
+                        Want::Stream => tel::stream_last(f.inst, f.payload),
                     };
                     if done {
                         self.deadline.cancel();
@@ -786,9 +823,8 @@ impl<P: Providers> HostBus<P> {
                             tick: now,
                             evidence: core::mem::take(&mut self.evidence),
                         });
-                        self.plan = None;
                     } else if !stream {
-                        self.deadline_at = now.wrapping_add(self.window);
+                        self.deadline_at = now.wrapping_add(a.window);
                         self.deadline.set(self.deadline_at);
                     }
                     self.last_written = written;
@@ -808,7 +844,7 @@ impl<P: Providers> HostBus<P> {
                     self.evidence.garble = self.evidence.garble.saturating_add(footprint);
                     self.evidence.garble_after_last_frame = true;
                     if !stream {
-                        self.deadline_at = now.wrapping_add(self.window);
+                        self.deadline_at = now.wrapping_add(a.window);
                         self.deadline.set(self.deadline_at);
                     }
                 }
@@ -816,7 +852,7 @@ impl<P: Providers> HostBus<P> {
                     self.evidence.garble = self.evidence.garble.saturating_add(n);
                     self.evidence.garble_after_last_frame = true;
                     if !stream {
-                        self.deadline_at = now.wrapping_add(self.window);
+                        self.deadline_at = now.wrapping_add(a.window);
                         self.deadline.set(self.deadline_at);
                     }
                 }
@@ -840,7 +876,7 @@ impl<P: Providers> HostBus<P> {
         let progressed = written != self.last_written;
         self.last_written = written;
         if progressed && !stream {
-            self.deadline_at = now.wrapping_add(self.window);
+            self.deadline_at = now.wrapping_add(a.window);
             self.deadline.set(self.deadline_at);
         } else if tick_reached(now, self.deadline_at) {
             self.deadline.cancel();
@@ -853,9 +889,9 @@ impl<P: Providers> HostBus<P> {
                 self.evidence.garble = self.evidence.garble.saturating_add(left);
                 self.evidence.garble_after_last_frame = true;
             }
-            let outcome = match plan.replies {
+            let outcome = match a.want {
                 // Quiet horizon reached: that IS collect's completion.
-                Replies::Collect => Outcome::Complete,
+                Want::Collect => Outcome::Complete,
                 _ => Outcome::Timeout { slot: self.got },
             };
             self.finish(outcome);
@@ -865,8 +901,7 @@ impl<P: Providers> HostBus<P> {
 
     /// The tinyboot await: one fixed window, never re-armed by frames,
     /// garble or byte progress (link sec 7).
-    fn poll_tb_await(&mut self, now: u32) -> Option<Event<'_>> {
-        let tb = self.tb?;
+    fn poll_tb_await(&mut self, now: u32, collect: bool) -> Option<Event<'_>> {
         // Coordinates only, materialized after every mutation (as
         // `poll_await`).
         let mut emit: Option<(u8, u8, u32, u8, usize, usize)> = None;
@@ -883,7 +918,7 @@ impl<P: Providers> HostBus<P> {
                     self.evidence.statuses = self.evidence.statuses.saturating_add(1);
                     self.evidence.garble_after_last_frame = false;
                     emit = Some((cmd, status, addr, flags, pos, len));
-                    if matches!(tb.expect, TbExpect::One) {
+                    if !collect {
                         self.deadline.cancel();
                         self.fold_tb_unresolved(written);
                         self.finish(Outcome::Complete);
@@ -913,9 +948,10 @@ impl<P: Providers> HostBus<P> {
         if tick_reached(now, self.deadline_at) {
             self.deadline.cancel();
             self.fold_tb_unresolved(self.ring.written());
-            let outcome = match tb.expect {
-                TbExpect::Collect => Outcome::Complete,
-                _ => Outcome::Timeout { slot: 0 },
+            let outcome = if collect {
+                Outcome::Complete
+            } else {
+                Outcome::Timeout { slot: 0 }
             };
             self.finish(outcome);
         }
@@ -932,28 +968,31 @@ impl<P: Providers> HostBus<P> {
         }
     }
 
-    fn start_tx(&mut self) {
+    fn start_tx(&mut self, plan: Plan) {
         // Quiet-bus bootstrap: drop anything unconsumed before the TX
         // window opens. The host schedules the bus, so nothing received
         // before its own frame can belong to the reply.
-        if self.tb.is_some() {
-            // tinyboot frames carry no break (link sec 7).
-            self.tb_framer.resync(self.ring.written());
-            self.tx.claim();
-        } else {
-            self.framer.resync(self.ring.written(), self.ring.marked());
-            self.tx.claim();
-            self.tx.send_break();
+        match plan {
+            Plan::Tb(_) => {
+                // tinyboot frames carry no break (link sec 7).
+                self.tb_framer.resync(self.ring.written());
+                self.tx.claim();
+            }
+            Plan::Osc(_) => {
+                self.framer.resync(self.ring.written(), self.ring.marked());
+                self.tx.claim();
+                self.tx.send_break();
+            }
         }
         // A CAL train keeps the wire for its breaks. Every other frame gets
         // the receiver back at TC, before `on_tx_complete` can run.
-        let after = match self.plan {
-            Some(plan) if plan.train.is_some() => AfterSend::Keep,
+        let after = match plan {
+            Plan::Osc(shape) if shape.train.is_some() => AfterSend::Keep,
             _ => AfterSend::Release,
         };
         let f = self.frame;
         self.tx.send(self.store.bytes(f.at..f.end()), after);
-        self.state = State::Transmitting;
+        self.state = State::Transmitting(plan);
     }
 
     /// Close the command: garble evidence arms the protocol sec 3.4 pacing gap, the
@@ -968,8 +1007,6 @@ impl<P: Providers> HostBus<P> {
             evidence: core::mem::take(&mut self.evidence),
         });
         self.state = State::Idle;
-        self.plan = None;
-        self.tb = None;
     }
 
     /// One starve horizon of enforced bus silence at the current rate.
@@ -1032,16 +1069,6 @@ impl<P: Providers> HostBus<P> {
             w += SLOW_OP_EXTRA_US * t;
         }
         w
-    }
-
-    /// A cancelled exchange's quiet re-arm: its await's window, unless the
-    /// window is fixed.
-    fn rearm_for(&self, plan: &Shape) -> u32 {
-        if matches!(plan.replies, Replies::Stream { .. }) {
-            0
-        } else {
-            self.window_for(plan)
-        }
     }
 
     /// Ticks per 10-bit character at the current rate. Exact at the osc

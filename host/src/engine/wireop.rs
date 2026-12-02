@@ -21,7 +21,7 @@ enum Mode {
 
 /// Which instrument op owns the engine while `State::Wire`.
 #[derive(Clone, Copy)]
-enum Phase {
+pub(super) enum Phase {
     /// Raw TX in flight; `on_tx_complete` advances it.
     Tx,
     /// Low pulse held until the deadline.
@@ -41,7 +41,6 @@ pub(super) struct Wire<P: Providers> {
     /// Next burst frame's length byte, an offset in the store.
     cursor: usize,
     mode: Mode,
-    phase: Phase,
     /// Break train staged behind the announce: the announce's TC anchors
     /// the grid, exactly like the engine's own CAL handoff.
     train: Option<(u8, u32)>,
@@ -56,7 +55,6 @@ impl<P: Providers> Wire<P> {
             bytes: Span { at: 0, len: 0 },
             cursor: 0,
             mode: Mode::Single,
-            phase: Phase::Tx,
             train: None,
             pending_done: None,
         }
@@ -85,8 +83,8 @@ impl<P: Providers> HostBus<P> {
     }
 
     /// The op's bytes while a frame of them may still be sent.
-    pub(super) fn wire_held(&self) -> Option<Span> {
-        matches!(self.wire.phase, Phase::Tx).then_some(self.wire.bytes)
+    pub(super) fn wire_held(&self, phase: Phase) -> Option<Span> {
+        matches!(phase, Phase::Tx).then_some(self.wire.bytes)
     }
 
     /// Current engine tick - the drain reply's unwrap reference.
@@ -126,8 +124,7 @@ impl<P: Providers> HostBus<P> {
         self.tx.claim();
         self.tx.send_break();
         self.tx.send(self.store.bytes(b.at..b.end()), after);
-        self.wire.phase = Phase::Tx;
-        self.state = State::Wire;
+        self.state = State::Wire(Phase::Tx);
     }
 
     /// Announce frame + `breaks` bare law breaks spaced `gap_us` apart on
@@ -191,8 +188,7 @@ impl<P: Providers> HostBus<P> {
         self.wire.mode = Mode::Stream;
         self.tx.claim();
         self.wire_next_frame();
-        self.wire.phase = Phase::Tx;
-        self.state = State::Wire;
+        self.state = State::Wire(Phase::Tx);
         Ok(())
     }
 
@@ -206,8 +202,7 @@ impl<P: Providers> HostBus<P> {
         }
         self.tx.claim();
         self.tx.hold_low();
-        self.wire.phase = Phase::Pulse;
-        self.state = State::Wire;
+        self.state = State::Wire(Phase::Pulse);
         self.arm(
             self.deadline
                 .now()
@@ -218,14 +213,14 @@ impl<P: Providers> HostBus<P> {
 
     /// TC while `State::Wire`: chain the next burst frame, hand off to the
     /// break-train grid, or close the op.
-    pub(super) fn wire_tx_complete(&mut self) {
-        if !matches!(self.wire.phase, Phase::Tx) {
+    pub(super) fn wire_tx_complete(&mut self, phase: Phase) {
+        if !matches!(phase, Phase::Tx) {
             return;
         }
         if let Some((left, gap)) = self.wire.train.take() {
             // The wire stays claimed for the whole train (the engine's own
             // CAL discipline).
-            self.wire.phase = Phase::Train { left, gap };
+            self.state = State::Wire(Phase::Train { left, gap });
             self.arm(self.deadline.now().wrapping_add(gap));
             return;
         }
@@ -240,18 +235,18 @@ impl<P: Providers> HostBus<P> {
 
     /// Deadline while `State::Wire`: the train's next break (time-critical
     /// in the ISR, like the engine's own CAL train).
-    pub(super) fn wire_deadline(&mut self) {
-        let Phase::Train { left, gap } = self.wire.phase else {
+    pub(super) fn wire_deadline(&mut self, phase: Phase) {
+        let Phase::Train { left, gap } = phase else {
             return;
         };
         self.tx.send_break();
         if left <= 1 {
             self.wire_finish();
         } else {
-            self.wire.phase = Phase::Train {
+            self.state = State::Wire(Phase::Train {
                 left: left - 1,
                 gap,
-            };
+            });
             self.deadline_at = self.deadline_at.wrapping_add(gap);
             self.deadline.set(self.deadline_at);
         }
@@ -259,8 +254,8 @@ impl<P: Providers> HostBus<P> {
 
     /// `poll` while `State::Wire`: only the pulse advances here (TX and
     /// the train ride their ISRs).
-    pub(super) fn wire_poll(&mut self, now: u32) {
-        if matches!(self.wire.phase, Phase::Pulse) && tick_reached(now, self.deadline_at) {
+    pub(super) fn wire_poll(&mut self, now: u32, phase: Phase) {
+        if matches!(phase, Phase::Pulse) && tick_reached(now, self.deadline_at) {
             self.wire_finish();
         }
     }
