@@ -160,7 +160,9 @@ impl<P: Providers> HostBus<P> {
         if bps < MIN_BPS {
             return Err(SubmitError::Invalid(InvalidReason::BadPayload));
         }
-        self.baud.apply_raw(bps);
+        self.baud
+            .apply_raw(bps)
+            .map_err(|_| SubmitError::Invalid(InvalidReason::BadRate))?;
         self.bps = bps;
         self.pace();
         self.wire.pending_done = Some(self.deadline.now());

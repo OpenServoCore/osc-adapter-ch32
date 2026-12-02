@@ -25,6 +25,8 @@ pub enum InvalidReason {
     BadPayload,
     /// Past the protocol sec 4.1 payload ceiling.
     TooLong,
+    /// A rate the [`UsartBaud`](crate::traits::UsartBaud) provider refuses.
+    BadRate,
 }
 
 /// How many status frames answer the command.

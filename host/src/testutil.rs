@@ -349,9 +349,16 @@ impl traits::TxWire for FakeWire {
 pub struct FakeBaud {
     applied: Rc<RefCell<Vec<BaudRate>>>,
     raw: Rc<RefCell<Vec<u32>>>,
+    refuse_raw: Rc<Cell<bool>>,
 }
 
 impl FakeBaud {
+    /// Refuses every raw rate from now on, as a divider that cannot reach
+    /// them.
+    pub fn refuse_raw(&self) {
+        self.refuse_raw.set(true);
+    }
+
     pub fn applied(&self) -> Vec<BaudRate> {
         self.applied.borrow().clone()
     }
@@ -366,8 +373,12 @@ impl traits::UsartBaud for FakeBaud {
         self.applied.borrow_mut().push(baud);
     }
 
-    fn apply_raw(&mut self, bps: u32) {
+    fn apply_raw(&mut self, bps: u32) -> Result<(), traits::RateRefused> {
+        if self.refuse_raw.get() {
+            return Err(traits::RateRefused);
+        }
         self.raw.borrow_mut().push(bps);
+        Ok(())
     }
 }
 

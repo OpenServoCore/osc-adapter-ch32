@@ -423,7 +423,7 @@ impl<P: Providers> HostBus<P> {
         self.evidence = WireEvidence::default();
         self.wire.cancel();
         if BaudRate::from_hz(self.bps).is_none() {
-            self.set_bps(BaudRate::RESCUE.as_hz());
+            self.set_rate(BaudRate::RESCUE);
         } else if was_busy {
             self.pace();
         }
@@ -436,13 +436,25 @@ impl<P: Providers> HostBus<P> {
     }
 
     /// Rate change: apply, then pace (protocol sec 3.4). An osc rate keeps the
-    /// provider's exact divisor; any other rate rounds one.
-    fn set_bps(&mut self, bps: u32) {
+    /// provider's exact divisor; any other rate rounds one, or is refused
+    /// with the rate in force kept.
+    fn set_bps(&mut self, bps: u32) -> Result<(), SubmitError> {
         match BaudRate::from_hz(bps) {
-            Some(rate) => self.baud.apply(rate),
-            None => self.baud.apply_raw(bps),
+            Some(rate) => self.set_rate(rate),
+            None => {
+                self.baud
+                    .apply_raw(bps)
+                    .map_err(|_| SubmitError::Invalid(InvalidReason::BadRate))?;
+                self.bps = bps;
+                self.pace();
+            }
         }
-        self.bps = bps;
+        Ok(())
+    }
+
+    fn set_rate(&mut self, rate: BaudRate) {
+        self.baud.apply(rate);
+        self.bps = rate.as_hz();
         self.pace();
     }
 
@@ -460,7 +472,7 @@ impl<P: Providers> HostBus<P> {
                 if bps < MIN_BPS {
                     return Err(SubmitError::Invalid(InvalidReason::BadPayload));
                 }
-                self.set_bps(bps);
+                self.set_bps(bps)?;
                 self.finish(Outcome::Complete);
             }
             Request::Rescue => {
@@ -705,7 +717,7 @@ impl<P: Providers> HostBus<P> {
             State::RescueHold => {
                 if tick_reached(now, self.deadline_at) {
                     self.tx.release();
-                    self.set_bps(BaudRate::RESCUE.as_hz());
+                    self.set_rate(BaudRate::RESCUE);
                     self.finish(Outcome::Sent);
                 }
             }
