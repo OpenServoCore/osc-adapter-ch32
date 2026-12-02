@@ -67,8 +67,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust (nightly + clippy + rustfmt)
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-11-19
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
@@ -85,7 +86,8 @@ jobs:
         run: cargo check --locked --no-default-features
 
   # The release image under the IAP loader: the loader's validity words in
-  # the header, tinymem's mem routines only, and the section sizes.
+  # the header, tinymem's mem routines only, and the section sizes. The
+  # full-speed test image is built too, so the feature keeps compiling.
   image:
     name: image (osc-adapter-wchlinke)
     runs-on: ubuntu-latest
@@ -95,8 +97,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust (nightly + target + llvm-tools)
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-11-19
           components: llvm-tools, clippy, rustfmt
           targets: riscv32imc-unknown-none-elf
       - uses: Swatinem/rust-cache@v2
@@ -118,3 +121,5 @@ jobs:
         run: |
           size=$(find "$(rustc --print sysroot)" -name llvm-size | head -1)
           "$size" target/riscv32imc-unknown-none-elf/release/osc-adapter-wchlinke
+      - name: cargo build --release --features full-speed
+        run: cargo build --locked --release --features full-speed

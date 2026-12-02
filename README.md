@@ -50,11 +50,11 @@ cargo test
 cargo test --features bench
 ```
 
-The chip crate and the image need nightly Rust, which their `rust-toolchain.toml` files select. The image is built for `riscv32imc-unknown-none-elf`:
+The chip crate and the image need nightly Rust. Their `rust-toolchain.toml` files select a dated nightly, `nightly-2026-11-19`, so every checkout builds with the same compiler. The image is built for `riscv32imc-unknown-none-elf`:
 
 ```sh
-rustup target add --toolchain nightly riscv32imc-unknown-none-elf
-rustup component add --toolchain nightly llvm-tools
+rustup target add --toolchain nightly-2026-11-19 riscv32imc-unknown-none-elf
+rustup component add --toolchain nightly-2026-11-19 llvm-tools
 cd boards/osc-adapter-wchlinke
 cargo build --release
 ```
@@ -74,6 +74,7 @@ cargo test --workspace --features bench
 (cd boards/osc-adapter-wchlinke && cargo build --release)
 bash ci/check-iap-header.sh
 bash ci/check-mem.sh
+(cd boards/osc-adapter-wchlinke && cargo build --release --features full-speed)
 ```
 
 - `ci/check-iap-header.sh` checks that the image carries the IAP loader's validity words, and `ci/check-mem.sh` checks that the image links tinymem's mem routines and no others.
