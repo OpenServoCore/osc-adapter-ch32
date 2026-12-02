@@ -3,6 +3,7 @@
 //! `providers::pins`.
 
 use ch32_metapac::gpio::Gpio;
+use ch32_metapac::gpio::regs::{Bcr, Bshr};
 use ch32_metapac::gpio::vals::{Cnf, Mode};
 
 #[derive(Copy, Clone)]
@@ -45,7 +46,16 @@ pub fn configure(port: Gpio, pin: usize, m: PinMode) {
     }
 }
 
+/// Sets or clears the pin's OUTDR bit with one store to BSHR or BCR and no
+/// read, so a main-loop write and a vector's write to other pins of the
+/// port cannot undo each other. In input pull mode the bit picks the pull
+/// direction.
 #[inline(always)]
 pub fn set_level(port: Gpio, pin: usize, high: bool) {
-    port.outdr().modify(|w| w.set_odr(pin, high));
+    let bit = 1 << pin;
+    if high {
+        port.bshr().write_value(Bshr(bit));
+    } else {
+        port.bcr().write_value(Bcr(bit));
+    }
 }
