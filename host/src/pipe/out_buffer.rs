@@ -6,9 +6,7 @@
 
 use core::ops::Range;
 
-/// Bytes of request buffer the [`Endpoints`](crate::traits::Endpoints)
-/// provider owns.
-pub const REQUEST_BUFFER_LEN: usize = 2048;
+use crate::records::REQUEST_BUFFER_LEN;
 
 const CAP: usize = REQUEST_BUFFER_LEN;
 

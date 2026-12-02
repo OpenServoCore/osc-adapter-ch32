@@ -17,24 +17,10 @@ use crate::engine::shape::InvalidReason;
 use crate::engine::{
     Event, HostBus, MAX_TB_PAYLOAD, Request, Span, SubmitError, Terminal, window_fits,
 };
-use crate::pipe::REQUEST_BUFFER_LEN;
+use crate::records::{MAX_REQUEST, MAX_RESPONSE, REQUEST_BUFFER_LEN, RecordSink};
 use crate::traits::{Deadline, Providers};
 
-use super::{MAX_REQUEST, MAX_RESPONSE, wire};
-
-/// Where outbound records go (the USB IN queue, a test log, a simulated
-/// pipe). The server asks for a slot before it takes a request or an
-/// engine event, builds at most one record in it, and commits the record's
-/// length. A sink without a slot holds the server back, so no record is
-/// ever dropped.
-pub trait RecordSink {
-    /// Returns room for one record, at least [`MAX_RESPONSE`] bytes, or
-    /// `None` while the sink is full.
-    fn slot(&mut self) -> Option<&mut [u8]>;
-    /// Queues the first `len` bytes of the slot last returned as one
-    /// record.
-    fn commit(&mut self, len: usize);
-}
+use super::wire;
 
 /// An adapter-level action a request asked for: nothing the engine serves,
 /// everything the chip must. The server queues it (answering on the pipe);

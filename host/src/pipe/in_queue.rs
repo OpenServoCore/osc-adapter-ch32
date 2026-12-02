@@ -3,7 +3,7 @@
 //! slot of the storage, and the controller sends each packet straight from
 //! it.
 
-use crate::link::{MAX_RESPONSE, RecordSink};
+use crate::records::{MAX_RESPONSE, RecordSink};
 
 /// Bytes of IN storage the [`Endpoints`](crate::traits::Endpoints)
 /// provider owns. Sized so a whole RX ring of statuses fits.
