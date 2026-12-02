@@ -37,3 +37,6 @@ rt      = ["ch32-metapac/rt"]
 tinymem = ["dep:tinymem"]
 # The flashed adapter is the bench instrument: edge capture + raw wire ops.
 bench   = ["osc-host/bench"]
+# The controller offers full speed only (12 Mbit/s, 64-byte bulk packets):
+# a test image for host behavior at full speed.
+full-speed = []

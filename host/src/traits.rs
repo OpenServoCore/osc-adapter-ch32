@@ -8,6 +8,8 @@
 //! spare), and a separate monotonic (`Deadline::now` covers it, and the
 //! main-loop drivers take the tick count as an argument).
 
+use core::ops::Range;
+
 use osc_servo_abi::baud::BaudRate;
 
 /// Counted circular RX DMA ring, armed once, plus the break marks: every
@@ -72,7 +74,16 @@ pub trait TxWire {
 /// provider binds the same memory the [`Endpoints`] provider writes OUT
 /// packets into.
 pub trait FrameStore {
-    fn bytes(&mut self) -> &mut [u8];
+    /// Returns the store's bytes at `range`, and no byte outside it. The
+    /// engine asks only for bytes it owns: a request the server handed it,
+    /// or the frame it still sends from. A slice the engine holds in an
+    /// interrupt and one the pipe holds in the main loop thus never share a
+    /// byte.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range` reaches past the store.
+    fn bytes(&mut self, range: Range<usize>) -> &mut [u8];
 }
 
 /// Host-side UART rate: the four operational rates; `BaudRate::RESCUE` is
@@ -138,16 +149,24 @@ pub enum UsbEvent {
 
 /// The USB device controller as the pipe driver uses it: endpoint 0 for
 /// control transfers and one bulk pair on endpoint 1. The provider owns
-/// every buffer the controller reads or writes. While an event is taken
-/// and not yet finished, the controller answers the host with NAK, so the
-/// driver arms its answer before the host can see the endpoint again.
+/// every buffer the controller reads or writes. While a transfer event is
+/// taken and not yet finished, the controller answers the host with NAK
+/// (RM sec 22.2.1.1), so the driver arms its answer before the host can see
+/// the endpoint again. The manual does not say whether the controller also
+/// answers NAK on endpoint 1 while only a SETUP's flag is set. On a
+/// CH32V305, 200 streamed bursts all arrived whole with control requests
+/// sent in a loop beside them.
 pub trait Endpoints {
     /// Takes the next controller event. A flag that needs no driver action
     /// (a suspend, a token the device does not use) is cleared here and
-    /// gives `None`.
+    /// gives `None`. A transfer flag set beside a SETUP's flag is given
+    /// first: its transaction ended before the SETUP's, so it belongs to the
+    /// session the SETUP may close.
     fn next_event(&mut self) -> Option<UsbEvent>;
-    /// Clears the flag behind `event`. Called once the driver has armed its
-    /// answer to it.
+    /// Clears the flag behind `event`, and no other. Called once the driver
+    /// has armed its answer to it. A SETUP's flag set beside a transfer flag
+    /// stays set, and [`next_event`](Self::next_event) gives it once the
+    /// transfer is finished.
     fn finish(&mut self, event: UsbEvent);
     /// Returns true when the link runs at high speed.
     fn high_speed(&self) -> bool;
@@ -177,27 +196,63 @@ pub trait Endpoints {
     /// bytes, word-aligned. The bytes of an armed IN packet are not written
     /// until its IN completes or the endpoint is parked.
     fn in_storage(&mut self) -> &mut [u8];
-    /// Returns the request buffer of
-    /// [`REQUEST_BUFFER_LEN`](crate::pipe::REQUEST_BUFFER_LEN) bytes,
-    /// word-aligned, the same memory the bus's
-    /// [`FrameStore`] sends frames from. The bytes behind the OUT endpoint's
-    /// address are not touched while it may accept.
-    fn requests(&mut self) -> &mut [u8];
+    /// Copies the bytes at `from` of the request buffer to `to`, as
+    /// `slice::copy_within` does, and makes no reference to the buffer. The
+    /// buffer is [`REQUEST_BUFFER_LEN`](crate::pipe::REQUEST_BUFFER_LEN)
+    /// bytes, word-aligned, the same memory the bus's [`FrameStore`] sends
+    /// frames from. The driver moves only bytes it owns, while the OUT
+    /// endpoint is parked, and never over a frame the bus sends from.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either span reaches past the buffer.
+    fn move_request(&mut self, from: Range<usize>, to: usize);
     /// Arms the `len` bytes of the IN storage at `offset` on the given
     /// toggle: the endpoint's DMA address, then the length, then ACK.
     /// `offset` is a multiple of 4 (RM sec 22.2.2.5).
     fn in_send(&mut self, offset: usize, len: usize, data1: bool);
     /// Parks the bulk IN endpoint on NAK.
     fn in_nak(&mut self);
+    /// Sets the bulk IN endpoint's toggle to DATA0 and leaves its response
+    /// as it is, so an armed packet goes out on DATA0.
+    fn in_reset_toggle(&mut self);
     /// Points the bulk OUT endpoint at `offset` of the request buffer, then
     /// lets it accept the next packet there. `offset` is a multiple of 4
-    /// (RM sec 22.2.2.6) with room for one packet behind it.
+    /// (RM sec 22.2.2.6) with room for one packet behind it. The endpoint
+    /// is parked when this is called. The address is written from the main
+    /// loop with no flag pending, so a packet the endpoint refuses may be on
+    /// its way meanwhile (see [`out_park`](Self::out_park)).
     fn out_accept(&mut self, offset: usize);
     /// Parks the bulk OUT endpoint on NAK, points it at `offset` of the
     /// request buffer and sets the toggle the next packet must carry.
     /// `offset` is as for [`out_accept`](Self::out_accept), and the room
-    /// behind it holds no byte in use.
+    /// behind it holds no byte in use, so a packet the endpoint refuses
+    /// changes nothing even if the controller writes it.
+    ///
+    /// Three windows rely on the controller not writing a packet it refuses
+    /// with NAK at all, and on it taking a new address at once. The manual
+    /// states neither. A CH32V305 was seen to keep to both: a host wrote
+    /// transfers of 40 KB without reading until the endpoint parked for
+    /// good, 600 times at full speed and 600 at high speed, which opens
+    /// all three windows, and every request was answered whole. A port to
+    /// another controller has to show the same of it, or keep every byte
+    /// in use out of the parked room in these windows too.
+    ///
+    /// - Between an OUT completion and its service the endpoint still
+    ///   points at the packet just received, so a refused packet lands on
+    ///   that packet.
+    /// - With the buffer run to its end the endpoint parks at the base, and
+    ///   the driver may move the start of a request to the base before the
+    ///   accept. The moved bytes then lie under the parked address until
+    ///   [`out_accept`](Self::out_accept) rewrites it, and a refused packet
+    ///   written in between overwrites the request start.
+    /// - [`out_accept`](Self::out_accept) rewrites the address with no flag
+    ///   pending. A refused packet in flight at that moment may be written
+    ///   at the old address, the new one or across both.
     fn out_park(&mut self, offset: usize, data1: bool);
+    /// Sets the toggle the bulk OUT endpoint expects to DATA0 and leaves its
+    /// response and address as they are.
+    fn out_reset_toggle(&mut self);
 }
 
 /// Two-state level of a digital line.

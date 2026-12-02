@@ -121,7 +121,7 @@ impl<P: Providers> HostBus<P> {
         let b = self.wire.bytes;
         self.tx.claim();
         self.tx.send_break();
-        self.tx.send(&self.store.bytes()[b.at..b.end()]);
+        self.tx.send(self.store.bytes(b.at..b.end()));
         self.wire.phase = Phase::Tx;
         self.state = State::Wire;
     }
@@ -168,7 +168,7 @@ impl<P: Providers> HostBus<P> {
     /// time at every operational baud.
     pub fn wire_burst(&mut self, stream: Span) -> Result<(), SubmitError> {
         self.wire_ready()?;
-        let b = &self.store.bytes()[stream.at..stream.end()];
+        let b = self.store.bytes(stream.at..stream.end());
         let mut at = 0usize;
         while at < b.len() {
             let flen = b[at] as usize;
@@ -261,10 +261,10 @@ impl<P: Providers> HostBus<P> {
 
     fn wire_next_frame(&mut self) {
         let at = self.wire.cursor;
-        let flen = self.store.bytes()[at] as usize;
+        let flen = self.store.bytes(at..at + 1)[0] as usize;
         self.wire.cursor = at + 1 + flen;
         self.tx.send_break();
-        self.tx.send(&self.store.bytes()[at + 1..at + 1 + flen]);
+        self.tx.send(self.store.bytes(at + 1..at + 1 + flen));
     }
 
     fn wire_finish(&mut self) {

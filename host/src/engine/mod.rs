@@ -25,6 +25,9 @@ use osc_protocol::wire::{self, Id, Inst};
 use osc_servo_abi::baud::BaudRate;
 use osc_servo_abi::table::config::DEFAULT_RESPONSE_DEADLINE_US;
 
+use core::ops::Range;
+
+use crate::pipe::REQUEST_BUFFER_LEN;
 use crate::traits::{Deadline, FrameStore, Providers, RxRing, TxWire, UsartBaud, tick_reached};
 
 /// The instrument side door; a same-shaped no-op without `bench`.
@@ -85,15 +88,14 @@ pub const OSC_HEAD: usize = 3;
 /// Bytes a tinyboot frame's header takes ahead of its data (link sec 7).
 pub const TB_HEAD: usize = tb_framer::HEADER;
 
-/// Copies the payload of `cmd` into `store` at `at` and returns the command
-/// as the engine takes it. For a caller whose payload is not in the store
-/// yet (a simulation, a test). `store` is the engine's frame store, `at` is
-/// [`TB_HEAD`] or more, and the bytes from [`TB_HEAD`] ahead of the payload
-/// to 2 behind it hold no frame the engine still sends from
-/// ([`HostBus::held`]).
-pub fn stage(cmd: Command<'_>, store: &mut [u8], at: usize) -> Request {
+/// Copies the payload of `cmd` into the frame store of `bus` at `at` and
+/// returns the command as the engine takes it. For a caller whose payload
+/// is not in the store yet (a simulation, a test). `at` is [`TB_HEAD`] or
+/// more, and the bytes from [`TB_HEAD`] ahead of the payload to 2 behind it
+/// hold no frame the engine still sends from ([`HostBus::held`]).
+pub fn stage<P: Providers>(cmd: Command<'_>, bus: &mut HostBus<P>, at: usize) -> Request {
     let mut put = |bytes: &[u8]| {
-        store[at..at + bytes.len()].copy_from_slice(bytes);
+        bus.store(at..at + bytes.len()).copy_from_slice(bytes);
         Span {
             at,
             len: bytes.len(),
@@ -231,8 +233,9 @@ const RESCUE_HOLD_US: u32 = 1_000;
 /// Await-window slack beyond deadline + reply frame time, in byte-times -
 /// covers the reply gap and scheduling fuzz at any baud.
 const WINDOW_MARGIN_BYTES: u32 = 16;
-/// SAVE/FACTORY flash-stall allowance (protocol sec 8.4): the V006's
-/// erase + program run 5-10 ms, and 50 ms leaves room.
+/// SAVE/FACTORY flash-stall allowance (protocol sec 8.4). Measured on a
+/// servo, a SAVE acks 25.7 to 25.9 ms after its request ends and a FACTORY
+/// 30.4 ms, and 50 ms covers both.
 const SLOW_OP_EXTRA_US: u32 = 50_000;
 /// How late after a GREAD's end its slots can be ready: every servo on the
 /// chain works through the same bus backlog, stretched by its control
@@ -354,9 +357,15 @@ impl<P: Providers> HostBus<P> {
         self.response_deadline_us
     }
 
-    /// The frame store, for the caller that parses requests where they are.
-    pub fn store(&mut self) -> &mut [u8] {
-        self.store.bytes()
+    /// The bytes at `range` of the frame store, for the caller that parses
+    /// requests where they are. The caller asks only for bytes it owns,
+    /// never for bytes of [`held`](Self::held).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range` reaches past the store.
+    pub fn store(&mut self, range: Range<usize>) -> &mut [u8] {
+        self.store.bytes(range)
     }
 
     /// The bytes of the frame store the engine still sends from: a frame
@@ -493,29 +502,30 @@ impl<P: Providers> HostBus<P> {
         payload: Span,
         stream_window_us: Option<u32>,
     ) -> Result<(), SubmitError> {
-        let b = self.store.bytes();
-        if payload.at < OSC_HEAD || payload.end() + 2 > b.len() {
+        if payload.at < OSC_HEAD || payload.end() + 2 > REQUEST_BUFFER_LEN {
             return Err(SubmitError::Invalid(InvalidReason::TooLong));
         }
-        let mut plan =
-            Shape::derive(id, inst, &b[payload.at..payload.end()]).map_err(SubmitError::Invalid)?;
+        let at = payload.at - OSC_HEAD;
+        let frame = Span {
+            at,
+            len: payload.end() + 2 - at,
+        };
+        let b = self.store.bytes(at..frame.end());
+        let end = OSC_HEAD + payload.len;
+        let mut plan = Shape::derive(id, inst, &b[OSC_HEAD..end]).map_err(SubmitError::Invalid)?;
         if let Some(us) = stream_window_us {
             Self::window_ticks(us)?;
             plan = plan.stream(us).map_err(SubmitError::Invalid)?;
         }
         // `derive` refuses a payload over `wire::MAX_PAYLOAD`.
-        let at = payload.at - OSC_HEAD;
-        b[at..payload.at].copy_from_slice(&[
+        b[..OSC_HEAD].copy_from_slice(&[
             id.as_byte(),
             wire::len_for(payload.len as u8),
             inst.as_byte(),
         ]);
-        let crc = osc_protocol::crc::checksum(&b[at..payload.end()]);
-        tinyslice::put_le_bytes(&mut b[payload.end()..payload.end() + 2], crc.into());
-        self.frame = Span {
-            at,
-            len: payload.end() + 2 - at,
-        };
+        let crc = osc_protocol::crc::checksum(&b[..end]);
+        tinyslice::put_le_bytes(&mut b[end..end + 2], crc.into());
+        self.frame = frame;
         self.plan = Some(plan);
         self.gate_tx();
         Ok(())
@@ -539,15 +549,20 @@ impl<P: Providers> HostBus<P> {
             return Err(SubmitError::Invalid(InvalidReason::BadPayload));
         }
         let window = Self::window_ticks(window_us)?;
-        let b = self.store.bytes();
-        if data.at < TB_HEAD || data.end() + 2 > b.len() {
+        if data.at < TB_HEAD || data.end() + 2 > REQUEST_BUFFER_LEN {
             return Err(SubmitError::Invalid(InvalidReason::TooLong));
         }
         let at = data.at - TB_HEAD;
+        let frame = Span {
+            at,
+            len: data.end() + 2 - at,
+        };
+        let b = self.store.bytes(at..frame.end());
+        let end = TB_HEAD + data.len;
         let [a0, a1, a2, _] = addr.to_le_bytes();
         let [n0, n1] = (data.len as u16).to_le_bytes();
         let [s0, s1] = tb_framer::SYNC;
-        b[at..data.at].copy_from_slice(&[
+        b[..TB_HEAD].copy_from_slice(&[
             s0,
             s1,
             cmd,
@@ -559,12 +574,9 @@ impl<P: Providers> HostBus<P> {
             n0,
             n1,
         ]);
-        let crc = tb_framer::tb_crc(0xFFFF, &b[at..data.end()]);
-        tinyslice::put_le_bytes(&mut b[data.end()..data.end() + 2], crc.into());
-        self.frame = Span {
-            at,
-            len: data.end() + 2 - at,
-        };
+        let crc = tb_framer::tb_crc(0xFFFF, &b[..end]);
+        tinyslice::put_le_bytes(&mut b[end..end + 2], crc.into());
+        self.frame = frame;
         self.tb = Some(TbPlan { expect, window });
         self.gate_tx();
         Ok(())
@@ -921,7 +933,7 @@ impl<P: Providers> HostBus<P> {
             self.tx.send_break();
         }
         let f = self.frame;
-        self.tx.send(&self.store.bytes()[f.at..f.end()]);
+        self.tx.send(self.store.bytes(f.at..f.end()));
         self.state = State::Transmitting;
     }
 

@@ -28,6 +28,8 @@ The CH32V305's factory ISP cannot be reached on this package. WCH's LinkE firmwa
 
   `llvm-objcopy` comes with the Rust `llvm-tools` component. The image is linked at `0x2000`, under the loader (see `memory.x`).
 
+  `cargo build --release --features full-speed` builds a test image that offers full speed only (12 Mbit/s, 64-byte bulk packets), for host behavior at full speed. The release image offers high speed.
+
 ## Stock LinkE to adapter
 
 ```sh

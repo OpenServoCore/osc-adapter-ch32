@@ -1,6 +1,7 @@
 //! The pipe against the fake endpoints: the test plays the host.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::vec;
 use std::vec::Vec;
 
@@ -177,6 +178,7 @@ fn take_out(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) -> Option<Vec<u8>> 
     p.receive(|bytes, _| {
         let n = bytes.len();
         got = Some(ep.store().read(bytes));
+        ep.store().report_held(None);
         (n, None)
     });
     got
@@ -186,7 +188,9 @@ fn take_out(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) -> Option<Vec<u8>> 
 fn serve(p: &mut Pipe<FakeEndpoints>, r: &mut Rig) -> bool {
     p.receive(|bytes, sink| {
         let n = r.server.on_pipe(bytes, &mut r.bus, sink);
-        (n, r.bus.held().map(|h| h.at..h.end()))
+        let held = r.bus.held().map(|h| h.at..h.end());
+        r.store.report_held(held.clone());
+        (n, held)
     })
 }
 
@@ -338,6 +342,35 @@ fn a_setup_in_the_middle_of_a_transfer_starts_over() {
     assert_eq!(ops, [EpOp::Finish(EP0_IN)], "the old transfer is gone");
 }
 
+/// An endpoint 0 IN completion set beside a new SETUP ends the transfer the
+/// SETUP aborts: no chunk of the old transfer is armed, and the new request
+/// is answered.
+#[test]
+fn an_ep0_completion_latched_beside_a_setup_arms_nothing_of_the_old_transfer() {
+    let (mut p, ep) = enumerated(true);
+    let first = step(&mut p, &ep, setup(0xC0, 0x20, 0, 7, 0xFFFF));
+    assert!(first.iter().any(|op| matches!(op, EpOp::Ep0Send { .. })));
+    ep.latch_with_next_event();
+    ep.event(EP0_IN);
+    ep.clear();
+    ep.event(setup(0x80, 0, 0, 0, 2));
+    p.poll();
+    let ops = ep.log();
+    let sends: Vec<&EpOp> = ops
+        .iter()
+        .filter(|op| matches!(op, EpOp::Ep0Send { .. }))
+        .collect();
+    assert_eq!(
+        sends,
+        [&EpOp::Ep0Send {
+            bytes: vec![0, 0],
+            data1: true
+        }],
+        "{ops:?}"
+    );
+    assert!(step(&mut p, &ep, EP0_IN).contains(&EpOp::Ep0ExpectStatus));
+}
+
 #[test]
 fn get_configuration_reports_the_configuration() {
     let (mut p, ep) = pipe(true);
@@ -477,6 +510,184 @@ fn clear_feature_resets_the_named_toggle() {
     p.poll();
     assert_eq!(parked_on(&ep), Some(true), "OUT back on DATA0");
     assert_eq!(send(&mut p, &ep, &[6]), [(vec![6], true)], "IN untouched");
+}
+
+/// The host's toggle and the register's both go back to DATA0, so after an
+/// odd number of packets no packet is taken for a retry.
+#[test]
+fn clear_halt_on_the_out_endpoint_resets_the_register_toggle_too() {
+    let (mut p, ep) = enumerated(true);
+    assert!(ep.host_out_on(&request(1, 5), false));
+    p.poll();
+    assert_eq!(take_out(&mut p, &ep), Some(request(1, 5)));
+    let ops = control_write(&mut p, &ep, setup(0x02, 1, 0, 0x01, 0));
+    assert!(ops.contains(&EpOp::OutResetToggle), "{ops:?}");
+    let mut host_tog = false;
+    for seq in 2..10u16 {
+        assert!(
+            ep.host_out_on(&request(seq, 5), host_tog),
+            "request {seq} taken for a retry"
+        );
+        host_tog = !host_tog;
+        p.poll();
+        assert_eq!(take_out(&mut p, &ep), Some(request(seq, 5)));
+    }
+}
+
+/// A packet armed when the host clears the halt goes out on DATA0, the
+/// toggle the host now expects, and the next one on DATA1.
+#[test]
+fn clear_halt_on_the_in_endpoint_moves_an_armed_packet_to_data0() {
+    let (mut p, ep) = enumerated(true);
+    toggles_at_data1(&mut p, &ep);
+    arm(&mut p, &[7]);
+    let ops = control_write(&mut p, &ep, setup(0x02, 1, 0, 0x81, 0));
+    assert!(ops.contains(&EpOp::InResetToggle), "{ops:?}");
+    host_takes(&mut p, &ep);
+    assert_eq!(send(&mut p, &ep, &[8]), [(vec![8], true)]);
+    let toggles = ep.host_in_toggles();
+    assert_eq!(toggles[toggles.len() - 2..], [false, true]);
+}
+
+/// A no-data control request whose SETUP flag is set beside a transfer
+/// flag: the transfer is served, the SETUP on the next poll, then the status
+/// stage. Returns the calls of the first two polls.
+fn control_write_beside(
+    p: &mut Pipe<FakeEndpoints>,
+    ep: &FakeEndpoints,
+    setup: UsbEvent,
+) -> Vec<EpOp> {
+    ep.clear();
+    ep.event(setup);
+    p.poll();
+    p.poll();
+    let ops = ep.log();
+    assert!(
+        ops.contains(&EpOp::Ep0Send {
+            bytes: vec![],
+            data1: true
+        }),
+        "{ops:?}"
+    );
+    step(p, ep, EP0_IN);
+    ops
+}
+
+/// GET_STATUS whose SETUP flag is set beside a transfer flag: the
+/// transfer is served, the SETUP on the next poll, then the stages.
+fn get_status_beside(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) {
+    ep.clear();
+    ep.event(setup(0x80, 0, 0, 0, 2));
+    p.poll();
+    p.poll();
+    let ops = ep.log();
+    assert!(
+        ops.contains(&EpOp::Ep0Send {
+            bytes: vec![0, 0],
+            data1: true
+        }),
+        "{ops:?}"
+    );
+    assert!(step(p, ep, EP0_IN).contains(&EpOp::Ep0ExpectStatus));
+    step(p, ep, EP0_OUT);
+}
+
+#[test]
+fn an_in_completion_set_beside_open_session_moves_the_toggle() {
+    let (mut p, ep) = enumerated(true);
+    arm(&mut p, &[0xA1; 10]);
+    ep.latch_with_next_event();
+    ep.event(EP1_IN);
+    let ops = control_write_beside(&mut p, &ep, setup(0x41, USB_REQ_OPEN_SESSION, 0, 0, 0));
+    let finished: Vec<&EpOp> = ops
+        .iter()
+        .filter(|op| matches!(op, EpOp::Finish(_)))
+        .collect();
+    assert!(
+        matches!(
+            finished[..],
+            [EpOp::Finish(EP1_IN), EpOp::Finish(UsbEvent::Setup(_))]
+        ),
+        "the completion first, the SETUP after: {finished:?}"
+    );
+    assert!(p.take_new_session());
+    assert_eq!(
+        send(&mut p, &ep, &[0xB2; 10]),
+        [(vec![0xB2; 10], true)],
+        "the host took DATA0, so the new session starts on DATA1"
+    );
+}
+
+#[test]
+fn an_in_completion_set_beside_another_setup_frees_the_endpoint() {
+    let (mut p, ep) = enumerated(true);
+    arm(&mut p, &[0xA1; 10]);
+    ep.latch_with_next_event();
+    ep.event(EP1_IN);
+    get_status_beside(&mut p, &ep);
+    assert!(!ep.in_armed());
+    assert_eq!(send(&mut p, &ep, &[0xB2; 10]), [(vec![0xB2; 10], true)]);
+}
+
+#[test]
+fn an_out_completion_set_beside_a_setup_is_taken() {
+    let (mut p, ep) = enumerated(true);
+    ep.latch_with_next_event();
+    ep.host_out(&request(1, 5), true);
+    get_status_beside(&mut p, &ep);
+    assert_eq!(take_out(&mut p, &ep), Some(request(1, 5)));
+    assert!(ep.host_out_on(&request(2, 5), true), "the toggles agree");
+    p.poll();
+    assert_eq!(take_out(&mut p, &ep), Some(request(2, 5)));
+}
+
+/// The last request of a session, whose OUT completion is set beside the
+/// event that opens the next session (`open_a_session`'s `how`). Returns
+/// the seqs answered in the new session, which sends one GET_INFO.
+fn answered_after_an_opener_beside_a_packet(how: usize) -> Vec<u16> {
+    let (mut p, ep) = enumerated(true);
+    let mut r = rig_on(ep.store());
+    host_sends(&mut p, &ep, &mut r, &request(1, 5));
+    drain(&mut p, &ep);
+    let before = answered(&ep).len();
+    ep.latch_with_next_event();
+    ep.host_out(&request(2, 5), true);
+    match how {
+        0 => {
+            // The bus reset is served first, the packet on the next poll.
+            step(&mut p, &ep, UsbEvent::BusReset);
+            p.poll();
+            control_write(&mut p, &ep, setup(0x00, 9, 1, 0, 0));
+        }
+        1 => {
+            control_write_beside(&mut p, &ep, setup(0x00, 9, 1, 0, 0));
+        }
+        _ => {
+            control_write_beside(&mut p, &ep, setup(0x41, USB_REQ_OPEN_SESSION, 0, 0, 0));
+        }
+    }
+    assert!(p.take_new_session());
+    r.reset_session();
+    serve(&mut p, &mut r);
+    drain(&mut p, &ep);
+    host_sends(&mut p, &ep, &mut r, &request(3, 5));
+    drain(&mut p, &ep);
+    answered(&ep)[before..].to_vec()
+}
+
+#[test]
+fn an_out_packet_latched_beside_open_session_is_not_answered_in_the_new_session() {
+    assert_eq!(answered_after_an_opener_beside_a_packet(2), [3]);
+}
+
+#[test]
+fn an_out_packet_latched_beside_set_configuration_is_not_answered_in_the_new_session() {
+    assert_eq!(answered_after_an_opener_beside_a_packet(1), [3]);
+}
+
+#[test]
+fn an_out_packet_latched_beside_a_bus_reset_is_not_answered_in_the_new_session() {
+    assert_eq!(answered_after_an_opener_beside_a_packet(0), [3]);
 }
 
 // --- the IN queue ----------------------------------------------------------
@@ -704,6 +915,18 @@ fn a_record_start_with_no_packet_of_room_behind_it_moves_to_the_base() {
     }
 }
 
+/// A packet the endpoint refuses, written where the parked endpoint points,
+/// changes no byte in use. This covers the endpoint parked with nothing
+/// moving. Three windows rely instead on the controller not writing a
+/// refused packet, which the manual does not state and a CH32V305 was
+/// seen to keep to (`Endpoints::out_park`). A
+/// packet refused before its predecessor is served lands on the
+/// predecessor. A request start moved to the base can lie under the parked
+/// room until the accept
+/// (`a_move_to_the_base_can_land_under_the_parked_room`), and a refused
+/// packet written right before that accept overwrites it, which the fake's
+/// check of the request start catches at both packet sizes. The accept
+/// rewrites the address with no flag pending.
 #[test]
 fn bytes_behind_the_write_address_survive_a_refused_packet() {
     for (hs, mps) in SPEEDS {
@@ -727,6 +950,75 @@ fn bytes_behind_the_write_address_survive_a_refused_packet() {
         ep.clear();
         drain(&mut p, &ep);
         assert_eq!(answered(&ep), [1, 2], "mps {mps}");
+    }
+}
+
+/// Requests just longer than a full-speed packet, enough to run the buffer
+/// to its end twice, so request starts move to the base. Returns the stream
+/// and the request count.
+fn straddling_requests(mps: usize) -> (Vec<u8>, usize) {
+    let size = (mps + 1).min(MAX_REQUEST - 3);
+    let count = 2 * REQUEST_BUFFER_LEN / size;
+    let stream = (0..count as u16)
+        .flat_map(|seq| request(seq, size))
+        .collect();
+    (stream, count)
+}
+
+/// Sends `stream` in full packets, the host reading every answer.
+fn send_reading(
+    p: &mut Pipe<FakeEndpoints>,
+    ep: &FakeEndpoints,
+    r: &mut Rig,
+    stream: &[u8],
+    mps: usize,
+) {
+    for packet in stream.chunks(mps) {
+        host_sends(p, ep, r, packet);
+        drain(p, ep);
+    }
+}
+
+/// With the buffer run to its end the endpoint parks at the base, and the
+/// start of a request then moves to the base under the parked room before
+/// the accept points the endpoint behind it.
+#[test]
+fn a_move_to_the_base_can_land_under_the_parked_room() {
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        let mut r = rig_on(ep.store());
+        let (stream, count) = straddling_requests(mps);
+        send_reading(&mut p, &ep, &mut r, &stream, mps);
+        assert_eq!(answered(&ep), (0..count as u16).collect::<Vec<_>>());
+        assert!(ep.park_over_partial() > 0, "mps {mps}");
+    }
+}
+
+/// A refused packet written where the endpoint is parked, right before each
+/// accept, changes no request while the request start stays in place or
+/// moves up to a word.
+#[test]
+fn a_refused_packet_before_an_accept_is_harmless_without_a_move_to_the_base() {
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        let mut r = rig_on(ep.store());
+        ep.set_refuse_before_accept(true);
+        let stream = [request(1, 9), request(2, MAX_REQUEST.min(mps * 7 / 2))].concat();
+        for packet in stream.chunks(mps) {
+            host_sends(&mut p, &ep, &mut r, packet);
+        }
+        drain(&mut p, &ep);
+        assert_eq!(answered(&ep), [1, 2], "mps {mps}");
+        for cut in 1..40 {
+            let (mut p, ep) = enumerated(hs);
+            let mut r = rig_on(ep.store());
+            ep.set_refuse_before_accept(true);
+            let stream = [request(1, 7), request(2, 40)].concat();
+            host_sends(&mut p, &ep, &mut r, &stream[..cut]);
+            host_sends(&mut p, &ep, &mut r, &stream[cut..]);
+            drain(&mut p, &ep);
+            assert_eq!(answered(&ep), [1, 2], "mps {mps} cut {cut}");
+        }
     }
 }
 
@@ -833,18 +1125,75 @@ fn the_wire_reads_the_request_unchanged_until_release() {
             let mut r = rig_on(ep.store());
             frame_at_the_base(&mut p, &ep, &mut r, mps);
             // A new session drops the requests, not the frame: the endpoint
-            // waits until the cancel lets go of it.
+            // accepts right behind the frame, and a packet written there
+            // leaves the frame's bytes as they were sent.
             open_a_session(&mut p, &ep, how);
             assert!(p.take_new_session());
-            assert!(!ep.out_accepting(), "parked clear of the frame");
+            assert!(ep.out_accepting(), "session opener {how}");
+            let request = request(77, 9);
+            ep.host_out(&request, true);
+            p.poll();
             r.reset_session();
             assert!(ep.store().in_flight().is_none(), "the cancel released it");
             serve(&mut p, &mut r);
-            assert!(ep.out_accepting(), "session opener {how}");
-            host_sends(&mut p, &ep, &mut r, &request(77, 9));
             drain(&mut p, &ep);
             assert_eq!(answered(&ep).last(), Some(&77));
         }
+    }
+}
+
+/// Makes the bus pace with a cancelled exchange, then sends a request whose
+/// frame the bus holds until the quiet ends. Returns the frame.
+fn a_paced_frame(
+    p: &mut Pipe<FakeEndpoints>,
+    ep: &FakeEndpoints,
+    r: &mut Rig,
+    data: &[u8],
+) -> Vec<u8> {
+    let (first, _) = noreply_write(1, &[0x11; 8]);
+    host_sends(p, ep, r, &first);
+    open_a_session(p, ep, 2);
+    assert!(p.take_new_session());
+    r.reset_session();
+    serve(p, r);
+    drain(p, ep);
+    r.wire.clear();
+    let (request, frame) = noreply_write(2, data);
+    host_sends(p, ep, r, &request);
+    assert!(r.bus.held().is_some(), "the frame is held");
+    assert!(
+        !r.wire.log().iter().any(|op| matches!(op, WireOp::Send(_))),
+        "paced: not on the wire yet"
+    );
+    frame
+}
+
+#[test]
+fn immediate_requests_are_taken_while_the_bus_holds_a_frame() {
+    let count = if cfg!(miri) { 300 } else { 5000 };
+    for (hs, mps) in SPEEDS {
+        let (mut p, ep) = enumerated(hs);
+        let mut r = rig_on(ep.store());
+        let frame = a_paced_frame(&mut p, &ep, &mut r, &[0x3C; 8]);
+        for n in 0..count {
+            assert!(ep.out_accepting(), "mps {mps}: parked after {n} GET_INFO");
+            host_sends(&mut p, &ep, &mut r, &req(rec::GET_INFO, 100 + n, &[]));
+            drain(&mut p, &ep);
+        }
+        assert_eq!(answered(&ep), (100..100 + count).collect::<Vec<u16>>());
+        // The quiet ends and the frame goes out as it was sealed.
+        r.clock.advance(10_000_000);
+        r.server.pump(&mut r.bus, &mut p.sink());
+        let sends: Vec<Vec<u8>> = r
+            .wire
+            .log()
+            .into_iter()
+            .filter_map(|op| match op {
+                WireOp::Send(b) => Some(b),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sends, [frame], "mps {mps}");
     }
 }
 
@@ -1478,4 +1827,174 @@ fn a_host_that_stops_reading_holds_the_flush_only_to_its_bound() {
     let bound = FLUSH_BOUND_US * ticks_per_us;
     assert!(t.get() >= bound && t.get() <= bound + 2000, "{}", t.get());
     assert_eq!(ep.in_packets().len(), 1, "one packet armed, never read");
+}
+
+// --- a host that writes without reading ----------------------------------------
+
+/// Requests of a full-speed packet and one byte, so request starts straddle
+/// packets, continue in place and move to the base.
+const STALL_REQUEST_LEN: usize = 65;
+
+/// A NOREPLY WRITE of zeros to id 0, which is no target, as a request of
+/// [`STALL_REQUEST_LEN`] bytes. The engine refuses it before the wire, so
+/// the server answers it at once with an ERROR BAD_ID and no frame is ever
+/// held in the request buffer.
+fn stall_request(seq: u16) -> Vec<u8> {
+    let inst = Inst::instruction(Opcode::Write, Inst::FLAG_NOREPLY);
+    let data = [0; STALL_REQUEST_LEN - HEADER - 7 - 2];
+    let mut payload = [0u8; STALL_REQUEST_LEN];
+    let n = build::write(&mut payload, 0, &data).unwrap();
+    let mut body = vec![0, 0, inst.as_byte(), 0, 0, 0, 0];
+    body.extend_from_slice(&payload[..n]);
+    let request = req(rec::OSC_EXCHANGE, seq, &body);
+    assert_eq!(request.len(), STALL_REQUEST_LEN);
+    request
+}
+
+/// Requests in one transfer that leave the OUT endpoint parked with twice
+/// the request buffer unsent. The server takes a request only while the
+/// queue has a slot, and the smallest answer is an ERROR of 7 bytes, so the
+/// queue is full after at most `(IN_QUEUE_LEN - MAX_RESPONSE) / 7 + 1`
+/// answers. One more request is counted for a stream of bus requests,
+/// whose last request taken may still be on the bus. Behind the requests
+/// taken, the endpoint holds the start of one request and one packet.
+fn stall_requests() -> usize {
+    let answers = (IN_QUEUE_LEN - MAX_RESPONSE) / (HEADER + 2) + 1;
+    let accepted = (answers + 1) * STALL_REQUEST_LEN + STALL_REQUEST_LEN - 1 + BULK_MPS_HS;
+    (accepted + 2 * REQUEST_BUFFER_LEN).div_ceil(STALL_REQUEST_LEN)
+}
+
+/// What a host that wrote without reading saw.
+#[derive(Debug)]
+struct Stalled {
+    /// Bytes of the first transfer the endpoint had not taken when it
+    /// stopped taking packets.
+    unsent: usize,
+    /// Moves of a request start to the base made while the host had a
+    /// packet waiting.
+    to_base: usize,
+    /// Accepts whose parked room lay over the request start moved to the
+    /// base.
+    over_partial: usize,
+}
+
+/// Runs the main loop over a host that writes `transfers` of
+/// [`stall_requests`] requests in full packets without reading until the
+/// endpoint stops taking packets, and then reads every answer.
+fn stall_then_read(hs: bool, mps: usize, transfers: usize) -> Stalled {
+    let (mut p, ep) = enumerated(hs);
+    let mut r = rig_on(ep.store());
+    let mut packets: VecDeque<(usize, Vec<u8>)> = VecDeque::new();
+    let mut seqs = Vec::new();
+    for t in 0..transfers {
+        let mut stream = Vec::new();
+        for _ in 0..stall_requests() {
+            let seq = seqs.len() as u16;
+            stream.extend(stall_request(seq));
+            seqs.push(seq);
+        }
+        for packet in stream.chunks(mps) {
+            packets.push_back((t, packet.to_vec()));
+        }
+    }
+    let mut unsent = None;
+    let mut to_base = 0;
+    let mut last_sent = 0;
+    let mut pass = 0;
+    loop {
+        pass += 1;
+        assert!(pass < 1_000_000, "the loop never settles");
+        if ep.out_accepting()
+            && let Some((_, packet)) = packets.pop_front()
+        {
+            ep.host_out(&packet, true);
+            last_sent = pass;
+        }
+        p.poll();
+        let before = p.out.unparsed();
+        ep.clear();
+        serve(&mut p, &mut r);
+        for op in ep.log() {
+            if let EpOp::OutAccept { offset } = op
+                && !p.out.unparsed().is_empty()
+                && offset < before.end
+                && !packets.is_empty()
+            {
+                to_base += 1;
+            }
+        }
+        r.server.pump(&mut r.bus, &mut p.sink());
+        if p.can_send() {
+            p.send_packet();
+        }
+        if unsent.is_none() && pass - last_sent > 100 {
+            assert!(!ep.out_accepting(), "the endpoint parked");
+            assert!(!p.queue.has_slot(), "parked on a full queue");
+            unsent = Some(
+                packets
+                    .iter()
+                    .filter(|(t, _)| *t == 0)
+                    .map(|(_, b)| b.len())
+                    .sum(),
+            );
+            if ep.in_armed() {
+                ep.event(EP1_IN);
+            }
+            ep.set_host_reads(true);
+        }
+        if unsent.is_some()
+            && packets.is_empty()
+            && ep.out_accepting()
+            && !p.out.busy()
+            && !p.can_send()
+            && !ep.in_armed()
+        {
+            break;
+        }
+    }
+    assert!(r.wire.log().is_empty(), "no frame on the bus");
+    let answers: Vec<Resp> = records(&ep.host_in().concat())
+        .iter()
+        .map(|r| Resp::parse(r))
+        .collect();
+    let want: Vec<Resp> = seqs
+        .iter()
+        .map(|&seq| Resp::Error {
+            seq,
+            kind: rec::OSC_EXCHANGE,
+            code: rec::ERR_BAD_ID,
+        })
+        .collect();
+    assert_eq!(
+        answers, want,
+        "mps {mps}: each request answered once, in order"
+    );
+    Stalled {
+        unsent: unsent.unwrap(),
+        to_base,
+        over_partial: ep.park_over_partial(),
+    }
+}
+
+/// A host that writes requests without reading, as the hardware tests of
+/// refused OUT packets do, parks the OUT endpoint on a full queue with
+/// twice the request buffer of its transfer unsent. Before that, request
+/// starts moved to the base under the parked room while the host kept
+/// sending. Once it reads, every request is answered once, in order. At
+/// high speed a second transfer is queued behind the first.
+#[test]
+fn a_host_that_writes_without_reading_parks_the_endpoint_until_it_reads() {
+    // Under Miri the full-speed case checks the memory model, and the native
+    // run carries both.
+    let speeds = if cfg!(miri) {
+        &SPEEDS[1..]
+    } else {
+        &SPEEDS[..]
+    };
+    for &(hs, mps) in speeds {
+        let transfers = if hs { 2 } else { 1 };
+        let s = stall_then_read(hs, mps, transfers);
+        assert!(s.unsent >= 2 * REQUEST_BUFFER_LEN, "mps {mps}: {s:?}");
+        assert!(s.to_base > 0 && s.over_partial > 0, "mps {mps}: {s:?}");
+    }
 }

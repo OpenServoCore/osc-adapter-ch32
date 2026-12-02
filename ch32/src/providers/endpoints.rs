@@ -7,6 +7,7 @@
 //! holds the host off while a flag waits for service.
 
 use core::cell::SyncUnsafeCell;
+use core::ops::Range;
 
 use ch32_metapac::usbhs::regs::EpConfig;
 use ch32_metapac::usbhs::vals::{EpRxResponse, EpTog, EpTxResponse, SpeedType, UsbToken};
@@ -21,6 +22,10 @@ const EP0_MPS: usize = 64;
 const UID_BASE: *const u32 = 0x1FFF_F7E8 as *const u32;
 
 // Endpoint DMA addresses must be word-aligned (RM sec 22.2.2.5).
+//
+// The statics end below the crash record, which the adapter image places
+// 16 KB into RAM (`osc-crash.x` asserts `_ebss <= ORIGIN(CRASH)`). The
+// request buffer and the IN queue take 6 KB of the 16.
 #[repr(align(4))]
 struct DmaBuf<const N: usize>([u8; N]);
 
@@ -32,21 +37,43 @@ static EP0_BUF: SyncUnsafeCell<DmaBuf<EP0_MPS>> = SyncUnsafeCell::new(DmaBuf([0;
 static EP1_REQUESTS: SyncUnsafeCell<DmaBuf<REQUEST_BUFFER_LEN>> =
     SyncUnsafeCell::new(DmaBuf([0; REQUEST_BUFFER_LEN]));
 
-/// The request buffer, for the pipe in the main loop and for the bus.
-pub(crate) fn requests() -> &'static mut [u8] {
-    // SAFETY: no reference outlives the call that takes it, and the users
-    // touch disjoint bytes. The pipe touches no byte behind the OUT
-    // endpoint's address while it may accept, and no byte of the frame the
-    // bus still sends from (the server tells it which). The bus writes a
-    // frame's header and CRC only inside `Drivers::with_bus`, around a
-    // request the server has handed over, and its engine-level vector reads
-    // only the bytes of that frame.
-    unsafe { &mut (*EP1_REQUESTS.get()).0 }
+/// The first byte of the request buffer. No reference to the whole buffer
+/// is ever made: the main loop and the engine's vectors hold slices of it
+/// at once.
+fn requests_base() -> *mut u8 {
+    // SAFETY: the static's pointer is always valid, and `&raw` makes no
+    // reference.
+    unsafe { (&raw mut (*EP1_REQUESTS.get()).0).cast() }
 }
+
+/// The request buffer's bytes at `range`, for the bus's frame store.
+pub(crate) fn requests(range: Range<usize>) -> &'static mut [u8] {
+    assert!(range.start <= range.end && range.end <= REQUEST_BUFFER_LEN);
+    // SAFETY: in bounds by the assert. The slice covers `range` only, and
+    // each caller asks only for bytes it owns at that moment, so no two
+    // live slices share a byte whichever context holds them. The server
+    // owns the requests the pipe hands it, from the hand-over until it
+    // reports what it took. The engine owns a request's frame, up to the
+    // CRC 2 bytes behind the request, from its submit until the wire lets
+    // go of it, and its vectors touch no other byte. The pipe moves only
+    // bytes outside both (`move_request`) and makes no slice. The
+    // controller writes only the packet of room behind the RX address,
+    // which no owner holds while the endpoint accepts, and nothing while
+    // the endpoint is parked, provided a refused packet is not written
+    // (`out_park`).
+    unsafe { core::slice::from_raw_parts_mut(requests_base().add(range.start), range.len()) }
+}
+
 /// The pipe's IN queue: the endpoint's TX DMA address points into it for
 /// every packet.
 static EP1_IN_QUEUE: SyncUnsafeCell<DmaBuf<IN_QUEUE_LEN>> =
     SyncUnsafeCell::new(DmaBuf([0; IN_QUEUE_LEN]));
+
+/// The first byte of the IN queue's storage, the field the DMA reads.
+fn in_queue_base() -> *mut u8 {
+    // SAFETY: as `requests_base`.
+    unsafe { (&raw mut (*EP1_IN_QUEUE.get()).0).cast() }
+}
 
 fn tog(data1: bool) -> EpTog {
     if data1 { EpTog::DATA1 } else { EpTog::DATA0 }
@@ -85,17 +112,18 @@ impl traits::Endpoints for Endpoints {
         if flag.bus_rst() {
             return Some(UsbEvent::BusReset);
         }
-        if flag.setup_act() {
-            let mut setup = [0u8; 8];
-            setup.copy_from_slice(&Self::ep0_buf()[..8]);
-            return Some(UsbEvent::Setup(setup));
-        }
+        // A transfer flag set beside the SETUP flag is served first: its
+        // transaction ended on the bus before the SETUP's, so it belongs to
+        // the session the SETUP may close.
         if flag.transfer() {
             let st = r.int_st().read();
             let ep = st.endp();
+            // An endpoint 0 transfer beside a SETUP ends the control
+            // transfer that SETUP aborts, so it is retired unserved.
+            let aborted = ep == 0 && flag.setup_act();
             match st.token() {
-                UsbToken::IN => return Some(UsbEvent::InComplete { ep }),
-                UsbToken::OUT => {
+                UsbToken::IN if !aborted => return Some(UsbEvent::InComplete { ep }),
+                UsbToken::OUT if !aborted => {
                     return Some(UsbEvent::OutComplete {
                         ep,
                         len: r.rx_len().read() as usize,
@@ -106,6 +134,11 @@ impl traits::Endpoints for Endpoints {
             }
             return None;
         }
+        if flag.setup_act() {
+            let mut setup = [0u8; 8];
+            setup.copy_from_slice(&Self::ep0_buf()[..8]);
+            return Some(UsbEvent::Setup(setup));
+        }
         if flag.suspend() {
             r.int_fg().write(|w| w.set_suspend(true));
         }
@@ -114,12 +147,10 @@ impl traits::Endpoints for Endpoints {
 
     fn finish(&mut self, event: UsbEvent) {
         let r = regs();
+        // Each flag alone: another set beside it is served on a later poll.
         match event {
             UsbEvent::BusReset => r.int_fg().write(|w| w.set_bus_rst(true)),
-            UsbEvent::Setup(_) => r.int_fg().write(|w| {
-                w.set_setup_act(true);
-                w.set_transfer(true);
-            }),
+            UsbEvent::Setup(_) => r.int_fg().write(|w| w.set_setup_act(true)),
             UsbEvent::InComplete { .. } | UsbEvent::OutComplete { .. } => {
                 r.int_fg().write(|w| w.set_transfer(true))
             }
@@ -214,20 +245,38 @@ impl traits::Endpoints for Endpoints {
     }
 
     fn in_storage(&mut self) -> &mut [u8] {
-        // SAFETY: the driver writes no byte of an armed IN packet (trait
-        // contract), so no write overlaps a DMA access. Main-loop-only
-        // access: the controller has no vector.
-        unsafe { &mut (*EP1_IN_QUEUE.get()).0 }
+        // SAFETY: the main loop is the one software owner of the IN queue:
+        // no vector touches it, and the slice is dropped before the pipe
+        // takes it again, so no two slices are live at once. The controller
+        // only reads, and only the bytes of an armed IN packet, which the
+        // driver does not write until its IN completes or the endpoint is
+        // parked (trait contract).
+        unsafe { core::slice::from_raw_parts_mut(in_queue_base(), IN_QUEUE_LEN) }
     }
 
-    fn requests(&mut self) -> &mut [u8] {
-        requests()
+    fn move_request(&mut self, from: Range<usize>, to: usize) {
+        assert!(
+            from.start <= from.end
+                && from.end <= REQUEST_BUFFER_LEN
+                && to + from.len() <= REQUEST_BUFFER_LEN
+        );
+        // SAFETY: both spans in bounds by the asserts, and `copy` takes
+        // overlapping spans. No reference is made, so no slice another
+        // context holds is aliased. The pipe owns both spans: the start of
+        // a request the server has not taken, and the room `settle` chose
+        // for it clear of the bus's frame. The endpoint is parked, so the
+        // controller writes neither span unless it writes a refused packet
+        // (`out_park`).
+        unsafe {
+            let base = requests_base();
+            core::ptr::copy(base.add(from.start), base.add(to), from.len());
+        }
     }
 
     fn in_send(&mut self, offset: usize, len: usize, data1: bool) {
         let d = dregs();
         d.ep_tx_dma(0)
-            .write_value(EP1_IN_QUEUE.get() as u32 + offset as u32);
+            .write_value(in_queue_base() as u32 + offset as u32);
         d.ep_t_len(1).write(|w| w.set_len(len as u16));
         d.ep_tx_ctrl(1).modify(|w| {
             w.set_mask_uep_t_tog(tog(data1));
@@ -241,10 +290,16 @@ impl traits::Endpoints for Endpoints {
             .modify(|w| w.set_mask_uep_t_res(EpTxResponse::NAK));
     }
 
+    fn in_reset_toggle(&mut self) {
+        dregs()
+            .ep_tx_ctrl(1)
+            .modify(|w| w.set_mask_uep_t_tog(EpTog::DATA0));
+    }
+
     fn out_accept(&mut self, offset: usize) {
         let d = dregs();
         d.ep_rx_dma(0)
-            .write_value(EP1_REQUESTS.get() as u32 + offset as u32);
+            .write_value(requests_base() as u32 + offset as u32);
         d.ep_rx_ctrl(1)
             .modify(|w| w.set_mask_uep_r_res(EpRxResponse::ACK));
     }
@@ -256,6 +311,12 @@ impl traits::Endpoints for Endpoints {
             w.set_mask_uep_r_res(EpRxResponse::NAK);
         });
         d.ep_rx_dma(0)
-            .write_value(EP1_REQUESTS.get() as u32 + offset as u32);
+            .write_value(requests_base() as u32 + offset as u32);
+    }
+
+    fn out_reset_toggle(&mut self) {
+        dregs()
+            .ep_rx_ctrl(1)
+            .modify(|w| w.set_mask_uep_r_tog(EpTog::DATA0));
     }
 }

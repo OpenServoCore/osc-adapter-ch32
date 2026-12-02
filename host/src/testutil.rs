@@ -157,6 +157,8 @@ struct StoreState {
     /// The span the wire reads, as a store offset, and its bytes when it
     /// was sent.
     in_flight: RefCell<Option<(usize, Vec<u8>)>>,
+    /// The bytes the engine still sends from, as last reported to the pipe.
+    held: RefCell<Option<Range<usize>>>,
 }
 
 /// The request buffer the fake endpoints write OUT packets into, the
@@ -170,24 +172,34 @@ impl FakeStore {
         FakeStore(Rc::new(StoreState {
             bytes: UnsafeCell::new(RequestBuffer([0; REQUEST_BUFFER_LEN])),
             in_flight: RefCell::new(None),
+            held: RefCell::new(None),
         }))
     }
 
-    fn base(&self) -> usize {
-        self.0.bytes.get() as usize
+    fn base(&self) -> *mut u8 {
+        // SAFETY: the cell's pointer is valid while `self` is, and `&raw`
+        // makes no reference.
+        unsafe { (&raw mut (*self.0.bytes.get()).0).cast() }
+    }
+
+    /// The bytes at `range`, built from the raw pointer as the chip's
+    /// provider builds them, so a slice covers only the bytes asked for.
+    #[allow(clippy::mut_from_ref)]
+    fn slice(&self, range: Range<usize>) -> &mut [u8] {
+        assert!(range.start <= range.end && range.end <= REQUEST_BUFFER_LEN);
+        // SAFETY: in bounds by the assert. Test-only, single-threaded: each
+        // caller asks for bytes no other live slice covers.
+        unsafe { std::slice::from_raw_parts_mut(self.base().add(range.start), range.len()) }
     }
 
     /// A copy of the bytes at `range`.
     pub fn read(&self, range: Range<usize>) -> Vec<u8> {
-        // SAFETY: test-only, single-threaded; no store slice handed out is
-        // live while the test or a fake reads or writes through here.
-        unsafe { (&(*self.0.bytes.get()).0)[range].to_vec() }
+        self.slice(range).to_vec()
     }
 
     /// Writes `bytes` at `at`, as the controller or a test does.
     pub fn write(&self, at: usize, bytes: &[u8]) {
-        // SAFETY: as `read`.
-        unsafe { (&mut (*self.0.bytes.get()).0)[at..at + bytes.len()].copy_from_slice(bytes) };
+        self.slice(at..at + bytes.len()).copy_from_slice(bytes);
     }
 
     /// The store span the wire still reads, if any.
@@ -197,6 +209,28 @@ impl FakeStore {
             .borrow()
             .as_ref()
             .map(|(at, b)| *at..at + b.len())
+    }
+
+    /// The bytes the engine still sends from, as the test reported them to
+    /// the pipe last ([`HostBus::held`]). A frame sealed and still pacing
+    /// is held before the wire reads it, and a burst holds its whole stream.
+    pub fn report_held(&self, held: Option<Range<usize>>) {
+        *self.0.held.borrow_mut() = held;
+    }
+
+    /// Panics if `span` reaches the frame on the wire or the bytes last
+    /// reported held.
+    fn check_clear(&self, span: Range<usize>, what: &str) {
+        let wire = self.in_flight();
+        let held = self.0.held.borrow().clone();
+        for (name, busy) in [("on the wire", wire), ("held", held)] {
+            if let Some(busy) = busy {
+                assert!(
+                    !overlaps(span.clone(), busy.clone()),
+                    "{what} {span:?} over the frame {name} at {busy:?}"
+                );
+            }
+        }
     }
 
     /// The wire has read its span to the end: its bytes are as they were
@@ -213,10 +247,8 @@ impl FakeStore {
 }
 
 impl traits::FrameStore for FakeStore {
-    fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: as `read`; the engine's slice ends before the test or a
-        // fake touches the store again.
-        unsafe { &mut (*self.0.bytes.get()).0 }
+    fn bytes(&mut self, range: Range<usize>) -> &mut [u8] {
+        self.slice(range)
     }
 }
 
@@ -262,7 +294,7 @@ impl traits::TxWire for FakeWire {
     }
     fn send(&mut self, span: &[u8]) {
         self.store.check_in_flight();
-        let at = (span.as_ptr() as usize).wrapping_sub(self.store.base());
+        let at = (span.as_ptr() as usize).wrapping_sub(self.store.base() as usize);
         assert!(
             at + span.len() <= REQUEST_BUFFER_LEN,
             "a span outside the frame store"
@@ -339,6 +371,7 @@ pub enum EpOp {
         data1: bool,
     },
     InNak,
+    InResetToggle,
     OutAccept {
         offset: usize,
     },
@@ -346,6 +379,7 @@ pub enum EpOp {
         offset: usize,
         data1: bool,
     },
+    OutResetToggle,
 }
 
 /// The IN storage, word-aligned as the controller's DMA requires.
@@ -414,10 +448,25 @@ struct EpState {
     in_storage: UnsafeCell<InStorage>,
     store: FakeStore,
     out: RefCell<OutState>,
-    /// The armed IN packet: its storage offset and its bytes when armed.
-    armed: RefCell<Option<(usize, Vec<u8>)>>,
-    /// Every IN packet the host took, as it read it at the IN's completion.
-    host_in: RefCell<Vec<Vec<u8>>>,
+    /// The armed IN packet: its storage offset, its bytes when armed and
+    /// the toggle in the endpoint's register (DATA1 true).
+    armed: RefCell<Option<(usize, Vec<u8>, bool)>>,
+    /// Every IN packet the host took, as it read it at the IN's completion,
+    /// and the toggle it came on.
+    host_in: RefCell<Vec<(Vec<u8>, bool)>>,
+    /// The toggle the OUT endpoint's register expects (DATA1 true).
+    rx_expect: Cell<bool>,
+    /// A refused packet is written at the parked address right before each
+    /// accept: the retry in flight while the address moves.
+    refuse_before_accept: Cell<bool>,
+    /// Accepts whose parked room overlapped the request start right ahead
+    /// of the new address.
+    park_over_partial: Cell<usize>,
+    /// A transfer flag set together with the flag of the event at the front
+    /// of the queue.
+    latched: Cell<Option<UsbEvent>>,
+    /// The next transfer latches its flag with the event that follows.
+    latch_next: Cell<bool>,
 }
 
 /// USB controller the test plays the host on: it queues the events, the
@@ -437,10 +486,31 @@ impl FakeEndpoints {
             out: RefCell::new(OutState::default()),
             armed: RefCell::new(None),
             host_in: RefCell::new(Vec::new()),
+            rx_expect: Cell::new(false),
+            refuse_before_accept: Cell::new(false),
+            park_over_partial: Cell::new(0),
+            latched: Cell::new(None),
+            latch_next: Cell::new(false),
         }))
     }
 
     pub fn event(&self, event: UsbEvent) {
+        if matches!(
+            event,
+            UsbEvent::InComplete { .. } | UsbEvent::OutComplete { .. }
+        ) {
+            assert!(
+                self.0.latched.get().is_none(),
+                "a transfer while a transfer flag is pending: the controller answers NAK"
+            );
+            if self.0.latch_next.take() {
+                if event == (UsbEvent::InComplete { ep: 1 }) {
+                    self.host_takes_armed();
+                }
+                self.0.latched.set(Some(event));
+                return;
+            }
+        }
         let opens = match event {
             UsbEvent::BusReset => true,
             UsbEvent::Setup(p) => p[..2] == [0x41, USB_REQ_OPEN_SESSION],
@@ -450,6 +520,28 @@ impl FakeEndpoints {
             self.0.out.borrow_mut().new_session();
         }
         self.0.events.borrow_mut().push_back(event);
+    }
+
+    /// The next transfer event sets its flag together with the event that
+    /// follows it, as when the host completes a transfer and then sends a
+    /// SETUP or resets the bus before the driver polls. A bus reset is
+    /// served first. Otherwise the transfer is served first, and the SETUP
+    /// on the next poll once [`finish`](traits::Endpoints::finish) cleared
+    /// the transfer flag alone.
+    pub fn latch_with_next_event(&self) {
+        self.0.latch_next.set(true);
+    }
+
+    /// The host takes the armed IN packet, if any.
+    fn host_takes_armed(&self) {
+        if let Some((at, bytes, data1)) = self.0.armed.borrow_mut().take() {
+            assert_eq!(
+                self.in_bytes()[at..at + bytes.len()],
+                bytes[..],
+                "the bytes of the packet in flight changed"
+            );
+            self.0.host_in.borrow_mut().push((bytes, data1));
+        }
     }
 
     fn mps(&self) -> usize {
@@ -490,6 +582,15 @@ impl FakeEndpoints {
         });
     }
 
+    /// The host sends `bytes` on the toggle `data1`, and the endpoint's
+    /// register decides whether it is a new packet or a retry. Returns true
+    /// for a new packet.
+    pub fn host_out_on(&self, bytes: &[u8], data1: bool) -> bool {
+        let ok = data1 == self.0.rx_expect.get();
+        self.host_out(bytes, ok);
+        ok
+    }
+
     /// The host sends `bytes` while the OUT endpoint answers NAK, and the
     /// controller writes them where the endpoint points all the same. No
     /// event follows.
@@ -502,13 +603,27 @@ impl FakeEndpoints {
         self.write_out(at, bytes);
     }
 
+    /// A refused packet of 0xFF is written where the parked endpoint points
+    /// right before each accept, as when the controller writes the host's
+    /// retry while the driver moves the address. Off by default.
+    pub fn set_refuse_before_accept(&self, on: bool) {
+        self.0.refuse_before_accept.set(on);
+    }
+
+    /// The accepts so far whose parked room overlapped the request start
+    /// that sits right ahead of the new address.
+    pub fn park_over_partial(&self) -> usize {
+        self.0.park_over_partial.get()
+    }
+
     /// Returns true while the OUT endpoint takes a packet.
     pub fn out_accepting(&self) -> bool {
         self.0.out.borrow().accepting
     }
 
     /// An OUT address is a word (RM sec 22.2.2.6) with a packet of room
-    /// behind it inside the buffer, clear of the frame on the wire.
+    /// behind it inside the buffer, clear of the frame on the wire and of
+    /// the bytes last reported held.
     fn check_out_offset(&self, offset: usize) {
         assert_eq!(offset % 4, 0, "an OUT address off a word: {offset}");
         let room = offset..offset + self.mps();
@@ -516,12 +631,7 @@ impl FakeEndpoints {
             room.end <= REQUEST_BUFFER_LEN,
             "no packet of room at {offset}"
         );
-        if let Some(wire) = self.0.store.in_flight() {
-            assert!(
-                !overlaps(room.clone(), wire.clone()),
-                "OUT room {room:?} over the frame on the wire at {wire:?}"
-            );
-        }
+        self.0.store.check_clear(room, "OUT room");
     }
 
     pub fn set_host_reads(&self, on: bool) {
@@ -539,7 +649,17 @@ impl FakeEndpoints {
     /// The bulk IN packets the host took, in order, as read when each IN
     /// completed.
     pub fn host_in(&self) -> Vec<Vec<u8>> {
-        self.0.host_in.borrow().clone()
+        self.0
+            .host_in
+            .borrow()
+            .iter()
+            .map(|(b, _)| b.clone())
+            .collect()
+    }
+
+    /// The toggle of each bulk IN packet the host took, in order.
+    pub fn host_in_toggles(&self) -> Vec<bool> {
+        self.0.host_in.borrow().iter().map(|&(_, t)| t).collect()
     }
 
     /// Returns true while an IN packet is armed.
@@ -583,20 +703,33 @@ impl FakeEndpoints {
 
 impl traits::Endpoints for FakeEndpoints {
     fn next_event(&mut self) -> Option<UsbEvent> {
-        let event = self.0.events.borrow_mut().pop_front();
-        if event == Some(UsbEvent::InComplete { ep: 1 })
-            && let Some((at, bytes)) = self.0.armed.borrow_mut().take()
+        // A transfer flag set beside another is served first, unless the
+        // other is a bus reset, and stays set until its own finish.
+        let front = self.0.events.borrow().front().copied();
+        if let Some(t) = self.0.latched.get()
+            && front != Some(UsbEvent::BusReset)
         {
-            assert_eq!(
-                self.in_bytes()[at..at + bytes.len()],
-                bytes[..],
-                "the bytes of the packet in flight changed"
+            let ep0 = matches!(
+                t,
+                UsbEvent::InComplete { ep: 0 } | UsbEvent::OutComplete { ep: 0, .. }
             );
-            self.0.host_in.borrow_mut().push(bytes);
+            if !(ep0 && matches!(front, Some(UsbEvent::Setup(_)))) {
+                return Some(t);
+            }
+            // An endpoint 0 transfer beside a SETUP is retired unserved, as
+            // the provider does.
+            self.0.latched.set(None);
+        }
+        let event = self.0.events.borrow_mut().pop_front();
+        if event == Some(UsbEvent::InComplete { ep: 1 }) {
+            self.host_takes_armed();
         }
         event
     }
     fn finish(&mut self, event: UsbEvent) {
+        if self.0.latched.get() == Some(event) {
+            self.0.latched.set(None);
+        }
         self.push(EpOp::Finish(event));
     }
     fn high_speed(&self) -> bool {
@@ -633,6 +766,7 @@ impl traits::Endpoints for FakeEndpoints {
         out.new_session();
         out.accepting = false;
         drop(out);
+        self.0.rx_expect.set(false);
         self.push(EpOp::OpenBulk(mps));
     }
     fn close_bulk(&mut self) {
@@ -645,9 +779,16 @@ impl traits::Endpoints for FakeEndpoints {
         // while no returned slice is live.
         unsafe { &mut (*self.0.in_storage.get()).0 }
     }
-    fn requests(&mut self) -> &mut [u8] {
-        // SAFETY: as `FakeStore::read`.
-        unsafe { &mut (*self.0.store.0.bytes.get()).0 }
+    fn move_request(&mut self, from: Range<usize>, to: usize) {
+        assert!(
+            !self.0.out.borrow().accepting,
+            "a move while the OUT endpoint accepts"
+        );
+        let dest = to..to + from.len();
+        self.0.store.check_clear(from.clone(), "a move from");
+        self.0.store.check_clear(dest, "a move to");
+        let bytes = self.0.store.read(from);
+        self.0.store.write(to, &bytes);
     }
     fn in_send(&mut self, offset: usize, len: usize, data1: bool) {
         let mps = if self.0.high_speed.get() { 512 } else { 64 };
@@ -658,7 +799,7 @@ impl traits::Endpoints for FakeEndpoints {
             "a packet already in flight"
         );
         let bytes = self.in_bytes()[offset..offset + len].to_vec();
-        *self.0.armed.borrow_mut() = Some((offset, bytes.clone()));
+        *self.0.armed.borrow_mut() = Some((offset, bytes.clone(), data1));
         self.push(EpOp::InSend {
             offset,
             bytes,
@@ -673,7 +814,27 @@ impl traits::Endpoints for FakeEndpoints {
         self.0.armed.borrow_mut().take();
         self.push(EpOp::InNak);
     }
+    fn in_reset_toggle(&mut self) {
+        if let Some((_, _, data1)) = self.0.armed.borrow_mut().as_mut() {
+            *data1 = false;
+        }
+        self.push(EpOp::InResetToggle);
+    }
     fn out_accept(&mut self, offset: usize) {
+        let (accepting, parked_at, n) = {
+            let out = self.0.out.borrow();
+            (out.accepting, out.at, out.partial.len())
+        };
+        assert!(!accepting, "an accept while the OUT endpoint accepts");
+        let park = parked_at..parked_at + self.mps();
+        if n > 0 && overlaps(park.clone(), offset.saturating_sub(n)..offset) {
+            self.0
+                .park_over_partial
+                .set(self.0.park_over_partial.get() + 1);
+        }
+        if self.0.refuse_before_accept.get() && park.end <= REQUEST_BUFFER_LEN {
+            self.write_out(parked_at, &std::vec![0xFF; self.mps()]);
+        }
         self.check_out_offset(offset);
         let mut out = self.0.out.borrow_mut();
         // The start of a request the stream ends inside sits right ahead
@@ -703,7 +864,12 @@ impl traits::Endpoints for FakeEndpoints {
         out.at = offset;
         out.accepting = false;
         drop(out);
+        self.0.rx_expect.set(data1);
         self.push(EpOp::OutPark { offset, data1 });
+    }
+    fn out_reset_toggle(&mut self) {
+        self.0.rx_expect.set(false);
+        self.push(EpOp::OutResetToggle);
     }
 }
 
@@ -722,7 +888,7 @@ impl HostBus<TestProviders> {
     /// Submits a client command, its payload staged in the store first.
     pub fn submit_cmd(&mut self, cmd: Command<'_>) -> Result<(), SubmitError> {
         let at = stage_at(self);
-        let req = stage(cmd, self.store(), at);
+        let req = stage(cmd, self, at);
         self.submit(req)
     }
 
@@ -730,7 +896,7 @@ impl HostBus<TestProviders> {
     #[cfg(feature = "bench")]
     fn put(&mut self, bytes: &[u8]) -> Span {
         let at = stage_at(self);
-        self.store()[at..at + bytes.len()].copy_from_slice(bytes);
+        self.store(at..at + bytes.len()).copy_from_slice(bytes);
         Span {
             at,
             len: bytes.len(),

@@ -17,6 +17,7 @@ use crate::engine::shape::InvalidReason;
 use crate::engine::{
     Event, HostBus, MAX_TB_PAYLOAD, Request, Span, SubmitError, Terminal, window_fits,
 };
+use crate::pipe::REQUEST_BUFFER_LEN;
 use crate::traits::{Deadline, Providers};
 
 use super::{MAX_REQUEST, MAX_RESPONSE, wire};
@@ -252,7 +253,8 @@ impl LinkServer {
         bus: &mut HostBus<P>,
         out: &mut [u8],
     ) -> (usize, usize) {
-        let b = &bus.store()[bytes.clone()];
+        let avail = bytes.len();
+        let b = bus.store(bytes.clone());
         let Some(len) = b.get(..2) else {
             return (0, 0);
         };
@@ -271,7 +273,7 @@ impl LinkServer {
         };
         // With nothing behind the request the CRC goes behind it, so the
         // store needs the room.
-        let followed = len < b.len() || bytes.start + len + 2 > bus.store().len();
+        let followed = len < avail || bytes.start + len + 2 > REQUEST_BUFFER_LEN;
         let record = self.core.request(kind, seq, body, followed, bus, out);
         (len, record)
     }
@@ -417,7 +419,7 @@ fn parse<D: Deadline>(kind: u8, body: &[u8], at: usize, features: u16) -> Result
 /// lands on the request's last two bytes and not on the request behind it.
 fn make_room<P: Providers>(req: Request, bus: &mut HostBus<P>) -> Request {
     let down = |p: Span, bus: &mut HostBus<P>| {
-        bus.store().copy_within(p.at..p.end(), p.at - 2);
+        bus.store(p.at - 2..p.end()).copy_within(2.., 0);
         Span {
             at: p.at - 2,
             len: p.len,
@@ -490,7 +492,7 @@ impl Core {
             }
             return record;
         }
-        let bytes = &bus.store()[body.at..body.end()];
+        let bytes = bus.store(body.at..body.end());
         let req = match parse::<P::Deadline>(kind, bytes, body.at, self.features) {
             Ok(req) => req,
             Err(code) => return error(out, seq, kind, code),

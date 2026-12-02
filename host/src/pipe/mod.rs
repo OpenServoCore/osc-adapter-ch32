@@ -10,8 +10,8 @@
 //!
 //! The pipe is polled. [`Pipe::poll`] takes one controller event from the
 //! [`Endpoints`] provider and routes it to the matching `on_*` handler. The
-//! controller answers NAK until the provider finishes the event, so a
-//! handler's answer is armed before the host sees the endpoint again.
+//! controller answers NAK until the provider finishes a transfer event, so
+//! a handler's answer is armed before the host sees the endpoint again.
 
 mod control;
 mod in_queue;
@@ -124,10 +124,12 @@ impl<E: Endpoints> Pipe<E> {
     /// Lets the OUT endpoint accept once there is room clear of the frame
     /// the bus sends from.
     fn try_accept(&mut self) -> bool {
-        let mps = self.mps();
-        let Some(at) = self.out.settle(self.ep.requests(), mps) else {
+        let Some((at, moved)) = self.out.settle(self.mps()) else {
             return false;
         };
+        if let Some(m) = moved {
+            self.ep.move_request(m.from, m.to);
+        }
         self.ep.out_accept(at);
         true
     }
@@ -266,11 +268,20 @@ impl<E: Endpoints> Pipe<E> {
                 Some(1)
             }
             (0x01, 11) if value == 0 => Some(0),
-            // CLEAR_FEATURE(ENDPOINT_HALT): reset the named EP1 toggle.
+            // CLEAR_FEATURE(ENDPOINT_HALT): the named EP1 toggle goes back
+            // to DATA0 in the pipe and in the endpoint's register both. The
+            // register is not rewritten until the next packet otherwise,
+            // and the packets in between are taken for duplicates.
             (0x02, 1) if value == 0 => {
                 match index as u8 {
-                    0x01 => self.rx_tog = false,
-                    0x81 => self.tx_tog = false,
+                    0x01 => {
+                        self.rx_tog = false;
+                        self.ep.out_reset_toggle();
+                    }
+                    0x81 => {
+                        self.tx_tog = false;
+                        self.ep.in_reset_toggle();
+                    }
                     _ => {}
                 }
                 Some(0)
@@ -385,13 +396,20 @@ impl<E: Endpoints> Pipe<E> {
     fn open_session(&mut self) {
         self.ep.in_nak();
         self.start_session();
-        self.accept_or_park();
+        // The OUT endpoint may be accepting: it parks before its address
+        // moves.
+        let at = self.out.park_room(self.mps());
+        self.ep.out_park(at, self.rx_tog);
+        self.try_accept();
     }
 
     /// Accepts at once if room clear of the frame last reported is there,
-    /// else parks where a refused packet hits no byte in use. The
-    /// controller answers NAK until the event in hand is finished, so the
-    /// OUT endpoint moves with no packet on its way.
+    /// else parks where a refused packet hits no byte in use. The event in
+    /// hand is a SETUP. The manual does not say whether the controller
+    /// answers NAK on endpoint 1 until it is finished, so that the OUT
+    /// endpoint moves with no packet on its way. On a CH32V305, 200 new
+    /// sessions opened into a running stream each answered their first
+    /// request.
     fn accept_or_park(&mut self) {
         if !self.try_accept() {
             let at = self.out.park_room(self.mps());
