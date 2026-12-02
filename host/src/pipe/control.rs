@@ -119,12 +119,17 @@ pub(super) fn ms_os_desc(dst: &mut [u8]) -> usize {
 const STR_MANUFACTURER: &str = "OpenServoCore";
 const STR_INTERFACE: &str = "osc-host";
 
+/// The longest serial number [`Identity`] takes, in bytes.
+pub const SERIAL_MAX: usize = 16;
+
 /// What the device descriptors say about the board the pipe runs on.
-pub struct Identity {
+pub struct Identity<'a> {
     /// The product string.
     pub product: &'static str,
-    /// The chip's 96-bit unique ID. The serial number string is its hex.
-    pub uid: [u32; 3],
+    /// The serial number, at most [`SERIAL_MAX`] bytes, such as the chip's
+    /// unique ID. The serial number string is its bytes in lowercase hex,
+    /// two digits each, in order.
+    pub serial: &'a [u8],
     /// The largest current the board draws from the bus, in mA, at most
     /// 500.
     /// It counts what the board feeds its target, such as a powered rail.
@@ -153,7 +158,8 @@ pub(super) struct Control {
     pub(super) address_pending: Option<u8>,
     /// The data stage of the request in progress.
     pub(super) stage: [u8; 256],
-    serial: [u8; 24],
+    serial: [u8; SERIAL_MAX],
+    serial_len: usize,
     product: &'static str,
     /// bMaxPower, in units of 2 mA.
     max_power: u8,
@@ -165,19 +171,19 @@ impl Control {
             identity.max_power_ma <= 500,
             "USB 2.0 caps bMaxPower at 500 mA"
         );
-        let mut serial = [0u8; 24];
-        for (w, word) in identity.uid.iter().enumerate() {
-            for (i, item) in serial[w * 8..w * 8 + 8].iter_mut().enumerate() {
-                let nibble = (word >> (28 - 4 * i)) & 0xF;
-                *item = b"0123456789abcdef"[nibble as usize];
-            }
-        }
+        assert!(
+            identity.serial.len() <= SERIAL_MAX,
+            "a serial number past SERIAL_MAX"
+        );
+        let mut serial = [0u8; SERIAL_MAX];
+        serial[..identity.serial.len()].copy_from_slice(identity.serial);
         Self {
             state: Ep0::Idle,
             tog: true,
             address_pending: None,
             stage: [0; 256],
             serial,
+            serial_len: identity.serial.len(),
             product: identity.product,
             max_power: (identity.max_power_ma / 2) as u8,
         }
@@ -211,10 +217,7 @@ impl Control {
                     }
                     1 => self.utf16_string(STR_MANUFACTURER.as_bytes()),
                     2 => self.utf16_string(self.product.as_bytes()),
-                    3 => {
-                        let serial = self.serial;
-                        self.utf16_string(&serial)
-                    }
+                    3 => self.serial_string(),
                     4 => self.utf16_string(STR_INTERFACE.as_bytes()),
                     _ => return None,
                 };
@@ -224,6 +227,21 @@ impl Control {
             }
             _ => None,
         }
+    }
+
+    /// The serial number in hex as a string descriptor body; returns the
+    /// total length.
+    fn serial_string(&mut self) -> usize {
+        let digits = b"0123456789abcdef";
+        let mut at = 2;
+        for &b in &self.serial[..self.serial_len] {
+            for nibble in [b >> 4, b & 0xF] {
+                self.stage[at] = digits[nibble as usize];
+                self.stage[at + 1] = 0;
+                at += 2;
+            }
+        }
+        at
     }
 
     /// ASCII -> UTF-16LE string descriptor body; returns the total length.
