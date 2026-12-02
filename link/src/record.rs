@@ -45,6 +45,9 @@ pub const EDGE_DRAIN: u8 = 0x65;
 /// CAPTURE_RESET: clears the edge capture and its overflow flag (link sec
 /// 9). An immediate request.
 pub const CAPTURE_RESET: u8 = 0x66;
+/// ADAPTER_PANIC: makes the adapter panic, and the panic resets it (link
+/// sec 9). No response answers it.
+pub const ADAPTER_PANIC: u8 = 0x67;
 
 /// FRAME: one clean frame received from the bus (link sec 3.2).
 pub const FRAME: u8 = 0x80;
@@ -767,7 +770,7 @@ mod tests {
 
     #[test]
     fn every_request_kind_round_trips() {
-        let kinds: [(u8, &[u8]); 15] = [
+        let kinds: [(u8, &[u8]); 16] = [
             (GET_INFO, &[]),
             (RAILS, &[0b01, 0b11]),
             (ADAPTER_IAP, &[]),
@@ -789,6 +792,7 @@ mod tests {
             (WIRE_BAUD, &[0x40, 0x42, 0x0F, 0x00]),
             (EDGE_DRAIN, &[64]),
             (CAPTURE_RESET, &[]),
+            (ADAPTER_PANIC, &[]),
         ];
         let mut buf = [0u8; 32];
         for (i, (kind, body)) in kinds.into_iter().enumerate() {

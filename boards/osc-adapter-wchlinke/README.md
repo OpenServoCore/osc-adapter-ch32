@@ -3,7 +3,7 @@
 The osc adapter image for a stock WCH-LinkE (CH32V305FBP6, board revision R0-1v3). One dongle has two roles and switches between them over USB alone. Neither direction needs a second probe, a button or a soldering iron.
 
 - **Stock WCH-LinkE probe** (`1a86:8010`, RV mode). It flashes and debugs targets with `wlink`, gives SDI print and powers the target's rails.
-- **osc adapter** (`1209:0001`). The image this crate builds. It runs the servo bus, switches the rails and serves the bench instrument requests of the link (wire operations and edge capture).
+- **osc adapter** (`1209:0001`). The image this crate builds. It runs the servo bus, switches the rails and serves the bench instrument requests of the link (wire operations, edge capture and a request that makes the adapter panic).
 
 ## How the switch works
 

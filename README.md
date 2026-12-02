@@ -17,13 +17,13 @@ The adapter runs on a stock WCH-LinkE debug probe (CH32V305FBP6, board revision 
 | `osc-host-ch32` | [`ch32`](ch32) | The CH32V305 runtime. It holds the HAL, the providers that implement `osc-host`'s interfaces (the USB endpoints among them), the crash record and the hand-off to the IAP loader. |
 | `osc-adapter-wchlinke` | [`boards/osc-adapter-wchlinke`](boards/osc-adapter-wchlinke) | The image for the WCH-LinkE, with its memory layout and its [README](boards/osc-adapter-wchlinke/README.md). |
 
-`osc-host` has one feature, `bench`. It turns on the instrument requests of the link (raw wire operations and edge capture). Without it the crate is the basic adapter. `osc-host-ch32` turns `bench` on by default, together with `tinymem`, which links the [tinymem](https://github.com/OpenServoCore/tinymem) mem routines into the image.
+`osc-host` has one feature, `bench`. It turns on the instrument requests of the link (raw wire operations, edge capture and a request that makes the adapter panic). Without it the crate is the basic adapter. `osc-host-ch32` turns `bench` on by default, together with `tinymem`, which links the [tinymem](https://github.com/OpenServoCore/tinymem) mem routines into the image.
 
 The frames on the bus come from [osc-protocol](https://github.com/OpenServoCore/osc-protocol), and the bus rates from [osc-servo-abi](https://github.com/OpenServoCore/osc-servo-abi). All dependencies of the OpenServoCore organization are taken from the `main` branch of their repositories. The chip crate and the image have tracked `Cargo.lock` files that pin those revisions.
 
 ## The link
 
-A client talks to the adapter over USB bulk endpoints with length-prefixed records. Every request draws exactly one final record. The link is specified in [`docs/osc-adapter-link.md`](docs/osc-adapter-link.md). It covers sessions, the record envelope, the requests of each bus mode, the tinyboot exchange, the USB carrier and the instrument requests.
+A client talks to the adapter over USB bulk endpoints with length-prefixed records. Every request draws exactly one final record, except the bench request that makes the adapter panic. The link is specified in [`docs/osc-adapter-link.md`](docs/osc-adapter-link.md). It covers sessions, the record envelope, the requests of each bus mode, the tinyboot exchange, the USB carrier and the instrument requests.
 
 A client written in Rust takes the records from `osc-adapter-link`:
 

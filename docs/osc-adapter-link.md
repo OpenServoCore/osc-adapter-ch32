@@ -71,7 +71,8 @@ The largest request and the largest response are reported in INFO
 ### 3.1 Request classes
 
 - **Immediate requests** are answered at once, whether or not the bus is
-  busy: `GET_INFO`, `RAILS`, `EDGE_DRAIN`, `CAPTURE_RESET`.
+  busy: `GET_INFO`, `RAILS`, `EDGE_DRAIN`, `CAPTURE_RESET`. `ADAPTER_PANIC`
+  also acts at once, and the adapter resets in place of an answer (sec 9).
 - **Bus requests** own the bus until their `DONE`. One is outstanding at a
   time. Another bus request sent meanwhile answers `ERROR BUSY`. Every other
   kind is a bus request.
@@ -89,7 +90,8 @@ the responses interleave, told apart by `seq`.
 
 The correlation rule: every request draws exactly one `DONE` or one
 `ERROR`, and nothing for that `seq` follows it. A bus exchange may stream
-`FRAME`s first.
+`FRAME`s first. The one exception is an `ADAPTER_PANIC` the adapter
+accepts, which draws nothing (sec 9).
 
 - **`FRAME`** carries one clean frame received from the bus: CRC checked,
   framing stripped. `slot` is the reply's position: 0 for a single reply,
@@ -416,6 +418,7 @@ are bus requests; edge capture requests are immediate.
 | `0x64` | `WIRE_BAUD` | `bps(4)` | - |
 | `0x65` | `EDGE_DRAIN` | `max(1)` | edges |
 | `0x66` | `CAPTURE_RESET` | - | - |
+| `0x67` | `ADAPTER_PANIC` | - | none, the adapter resets |
 
 - **`WIRE_SEND`**: one break, then the bytes as given. No shape check.
 - **`WIRE_BURST`**: frames back to back, each after its own break.
@@ -432,6 +435,13 @@ are bus requests; edge capture requests are immediate.
   included, to detune the host. The adapter's own timing stays on the
   nearest catalog rate. A rate the adapter's divider cannot produce answers
   `BAD_RATE`, and the rate in force stays.
+- **`ADAPTER_PANIC`**: the adapter's firmware panics, as it would on a
+  fault of its own, so a client can test the crash record without a debug
+  probe. The panic resets the adapter, which leaves USB and comes back
+  without answering the request. The session ends with the reset. A
+  client opens a new one and reads the panic's crash fields in INFO
+  (sec 4.1). An adapter built for the bench serves it. Any other adapter
+  answers `UNSUPPORTED`, as it does for every request of this section.
 - **`tick`**: the moment the adapter released the wire.
 
 `EDGE_DRAIN`'s result is `flags(1) now(4) fall_n(1) rise_n(1)
