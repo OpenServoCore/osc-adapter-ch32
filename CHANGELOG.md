@@ -18,3 +18,4 @@ The first release.
 - `osc-host`, `osc-host-ch32`: the receiver comes back on in the USART3 vector at transmit-complete, so a reply that starts while the main loop serves other requests is received in full. `TxWire::send` takes an `AfterSend` that asks for this, and a CAL train keeps the receiver off between its breaks.
 - `osc-adapter-wchlinke`: the image for the WCH-LinkE, linked under WCH's IAP loader.
 - The link specification and the driver pattern, in the `docs` folder.
+- `osc-adapter-link`: the crash fields of `Diag` are named `cause`, `pc` and `addr` in place of `mcause`, `mepc` and `mtval`. Their bytes on the wire and their values are unchanged. `cause` is the chip's code for the last trapped exception, `pc` the address of the instruction that trapped and `addr` the faulting address.

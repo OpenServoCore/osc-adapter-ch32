@@ -189,9 +189,9 @@ pub fn diag() -> Diag {
             reset: BOOT_RESET.load(Ordering::Relaxed),
             phase: BOOT_PHASE.load(Ordering::Relaxed),
             crash_seq: field!(seq).read_volatile(),
-            mcause: field!(mcause).read_volatile(),
-            mepc: field!(mepc).read_volatile(),
-            mtval: field!(mtval).read_volatile(),
+            cause: field!(mcause).read_volatile(),
+            pc: field!(mepc).read_volatile(),
+            addr: field!(mtval).read_volatile(),
             hse_fail: field!(hse_fail).read_volatile(),
             resets: field!(resets).read_volatile(),
             uptime_ms: 0,
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(adopt(false), record::PHASE_NONE, "record kept, not blanked");
         let d = diag();
         assert_eq!(d.crash_seq, 2);
-        assert_eq!((d.mcause, d.mepc, d.mtval), (7, 0x3000, 0));
+        assert_eq!((d.cause, d.pc, d.addr), (7, 0x3000, 0));
     }
 
     #[test]
