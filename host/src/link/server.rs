@@ -982,7 +982,7 @@ mod tests {
 
     #[test]
     fn stream_window_past_the_tick_horizon_is_malformed() {
-        let max = u32::MAX / 2 / FakeDeadline::TICKS_PER_US;
+        let max = u32::MAX / 2 / <FakeDeadline>::TICKS_PER_US;
         let mut r = rig();
         r.send(&stream_arm(1, max + 1));
         r.send(&stream_arm(2, max));
@@ -1903,7 +1903,7 @@ mod tests {
 
     #[test]
     fn tb_exchange_body_rules() {
-        let max = u32::MAX / 2 / FakeDeadline::TICKS_PER_US;
+        let max = u32::MAX / 2 / <FakeDeadline>::TICKS_PER_US;
         let cases: [(Vec<u8>, u8); 9] = [
             // Short of the fixed fields.
             (
