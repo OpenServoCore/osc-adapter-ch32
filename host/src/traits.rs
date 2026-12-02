@@ -192,14 +192,39 @@ pub enum UsbEvent {
 }
 
 /// The USB device controller as the pipe driver uses it: endpoint 0 for
-/// control transfers and one bulk pair on endpoint 1. The provider owns
-/// every buffer the controller reads or writes. While a transfer event is
-/// taken and not yet finished, the controller answers the host with NAK
-/// (RM sec 22.2.1.1), so the driver arms its answer before the host can see
-/// the endpoint again. The manual does not say whether the controller also
-/// answers NAK on endpoint 1 while only a SETUP's flag is set. On a
-/// CH32V305, 200 streamed bursts all arrived whole with control requests
-/// sent in a loop beside them.
+/// control transfers and one bulk pair on endpoint 1.
+///
+/// The driver is written for a controller that moves packets to and from
+/// RAM by DMA and leaves the data toggles and the NAK timing to software.
+/// A port meets these requirements:
+///
+/// - Data toggles. The driver keeps the toggle of every endpoint. Each
+///   packet goes out on the toggle the driver passes (`data1`), and a
+///   received packet on the wrong toggle is given with `toggle_ok` false. A
+///   controller that keeps its toggles in hardware sets them to the toggle
+///   passed, and [`in_reset_toggle`](Endpoints::in_reset_toggle),
+///   [`out_reset_toggle`](Endpoints::out_reset_toggle) and
+///   [`open_bulk`](Endpoints::open_bulk) put them back to DATA0.
+/// - Events taken and finished. While a transfer event is taken and not
+///   yet finished, the host gets NAK on that endpoint, so the driver arms
+///   its answer before the host can see the endpoint again. A controller
+///   that does not hold the host off by itself is held off by its provider
+///   from [`next_event`](Endpoints::next_event) to
+///   [`finish`](Endpoints::finish).
+/// - Buffers. The provider owns every buffer the controller reads or
+///   writes: endpoint 0's, the IN storage and the request buffer. The
+///   driver names a bulk packet by its offset in the IN storage or the
+///   request buffer, a multiple of [`PACKET_ALIGN`](Endpoints::PACKET_ALIGN).
+/// - Packet memory. A controller that sends and receives only from memory
+///   of its own still works on the driver's buffers in RAM, so its provider
+///   copies each way. It copies an OUT packet into the request buffer at
+///   the accepted offset before it gives the `OutComplete`, and an IN
+///   packet out of the IN storage in [`in_send`](Endpoints::in_send). A
+///   packet the controller refuses then never reaches the request buffer,
+///   which is what [`out_park`](Endpoints::out_park) asks for.
+/// - The device address, as [`set_address`](Endpoints::set_address) says.
+/// - The speed, as [`HIGH_SPEED_CAPABLE`](Endpoints::HIGH_SPEED_CAPABLE)
+///   and [`high_speed`](Endpoints::high_speed) say.
 pub trait Endpoints {
     /// True for a controller that can run at high speed, also when the link
     /// runs at full speed. A controller that cannot has DEVICE_QUALIFIER

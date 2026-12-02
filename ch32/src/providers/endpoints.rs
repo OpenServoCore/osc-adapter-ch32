@@ -4,7 +4,11 @@
 //! bulk OUT packet is written into and the IN storage every bulk IN packet
 //! is sent from. No interrupt vector: the
 //! main loop polls the flags, and the controller's `int_busy` auto-NAK
-//! holds the host off while a flag waits for service.
+//! holds the host off while a transfer flag waits for service (RM sec
+//! 22.2.1.1). The manual does not say whether the controller also answers
+//! NAK on endpoint 1 while only a SETUP's flag is set. On a CH32V305, 200
+//! streamed bursts all arrived whole with control requests sent in a loop
+//! beside them.
 
 use core::cell::SyncUnsafeCell;
 use core::ops::Range;
