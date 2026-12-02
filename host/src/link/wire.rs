@@ -100,6 +100,7 @@ pub(super) fn handle<P: Providers>(
         Ok(()) => return 0,
         Err(SubmitError::Busy) => record::ERR_BUSY,
         Err(SubmitError::Invalid(InvalidReason::TooLong)) => record::ERR_TOO_LONG,
+        Err(SubmitError::Invalid(InvalidReason::BadRate)) => record::ERR_BAD_RATE,
         Err(SubmitError::Invalid(_)) => record::ERR_MALFORMED,
     };
     record::error(out, seq, kind, code).len()
@@ -390,5 +391,13 @@ mod tests {
             }]
         );
         assert_eq!(r.baud.applied_raw(), vec![0x000F_26AF]);
+    }
+
+    #[test]
+    fn wire_baud_to_a_rate_the_adapter_cannot_produce_is_a_bad_rate() {
+        let mut r = rig();
+        r.baud.refuse_raw();
+        r.send(&req(WIRE_BAUD, 9, &115_200u32.to_le_bytes()));
+        assert_eq!(r.take(), [error(9, WIRE_BAUD, ERR_BAD_RATE)]);
     }
 }

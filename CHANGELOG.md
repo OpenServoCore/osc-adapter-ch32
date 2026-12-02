@@ -19,3 +19,4 @@ The first release.
 - `osc-adapter-wchlinke`: the image for the WCH-LinkE, linked under WCH's IAP loader.
 - The link specification and the driver pattern, in the `docs` folder.
 - `osc-adapter-link`: the crash fields of `Diag` are named `cause`, `pc` and `addr` in place of `mcause`, `mepc` and `mtval`. Their bytes on the wire and their values are unchanged. `cause` is the chip's code for the last trapped exception, `pc` the address of the instruction that trapped and `addr` the faulting address.
+- `osc-host`: `UsartBaud::apply_raw` returns a `Result`, so a provider can refuse a rate its divider cannot produce. A refused SET_BUS or WIRE_BAUD rate is answered with `BAD_RATE`, and the rate in force stays. The CH32V305 provider refuses a rate over PCLK1 / 16, which is 9 Mbit/s at its 144 MHz clock.

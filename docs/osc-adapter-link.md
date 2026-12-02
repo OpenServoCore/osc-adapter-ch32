@@ -425,7 +425,8 @@ are bus requests; edge capture requests are immediate.
   is injected.
 - **`WIRE_BAUD`**: the adapter's UART at any rate, off the catalog
   included, to detune the host. The adapter's own timing stays on the
-  nearest catalog rate.
+  nearest catalog rate. A rate the adapter's divider cannot produce answers
+  `BAD_RATE`, and the rate in force stays.
 - **`tick`**: the moment the adapter released the wire.
 
 `EDGE_DRAIN`'s result is `flags(1) now(4) fall_n(1) rise_n(1)

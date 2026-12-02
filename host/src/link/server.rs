@@ -345,6 +345,7 @@ pub(super) fn invalid_code(r: InvalidReason) -> u8 {
         InvalidReason::BadInst => rec::ERR_BAD_INST,
         InvalidReason::BadPayload => rec::ERR_BAD_PAYLOAD,
         InvalidReason::TooLong => rec::ERR_TOO_LONG,
+        InvalidReason::BadRate => rec::ERR_BAD_RATE,
     }
 }
 
@@ -1730,6 +1731,15 @@ mod tests {
         assert_eq!(errors(&mut plain), [(4, SET_BUS, ERR_UNSUPPORTED)]);
         assert_eq!(r.baud.applied_raw(), [115_200], "refusals move nothing");
         assert!(plain.baud.applied_raw().is_empty());
+    }
+
+    #[test]
+    fn set_bus_to_a_rate_the_adapter_cannot_produce_is_a_bad_rate() {
+        let mut r = tb_rig();
+        r.baud.refuse_raw();
+        r.send(&set_bus(1, MODE_TINYBOOT, 115_200));
+        assert_eq!(errors(&mut r), [(1, SET_BUS, ERR_BAD_RATE)]);
+        assert_eq!(info(&mut r).mode, MODE_OSC, "the mode stays");
     }
 
     #[test]

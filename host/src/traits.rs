@@ -121,10 +121,17 @@ pub trait FrameStore {
 /// the protocol sec 8.1 floor the rescue verb drops to.
 pub trait UsartBaud {
     fn apply(&mut self, baud: BaudRate);
-    /// Any rate; the provider rounds its divisor. Carries the tinyboot
-    /// catalog rates and the instrument's off-catalog detunes alike.
-    fn apply_raw(&mut self, bps: u32);
+    /// Any rate from [`MIN_BPS`](crate::engine::MIN_BPS) up. The provider
+    /// rounds its divisor. Carries the tinyboot catalog rates and the
+    /// instrument's off-catalog detunes alike. A rate the divider cannot
+    /// produce is refused and the rate in force stays. The link answers the
+    /// request that asked for it with `BAD_RATE` (link sec 3.2).
+    fn apply_raw(&mut self, bps: u32) -> Result<(), RateRefused>;
 }
+
+/// A UART rate the provider's divider cannot produce.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct RateRefused;
 
 /// Timestamped wire-edge capture, the adapter-as-instrument organ: both
 /// polarities of every wire transition, hardware-stamped on the `Deadline`

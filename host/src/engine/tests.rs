@@ -726,6 +726,21 @@ fn host_baud_below_the_floor_is_refused() {
 }
 
 #[test]
+fn a_raw_rate_the_provider_refuses_is_invalid_and_keeps_the_rate() {
+    let mut r = rig();
+    let before = r.bus.bps();
+    r.baud.refuse_raw();
+    assert_eq!(
+        r.bus.submit_cmd(Command::HostBaud { bps: 115_200 }),
+        Err(SubmitError::Invalid(InvalidReason::BadRate))
+    );
+    assert_eq!(r.bus.bps(), before);
+    assert!(r.bus.poll().is_none(), "no terminal for a refused request");
+    host_baud(&mut r, BaudRate::B3000000.as_hz());
+    assert_eq!(r.baud.applied(), vec![BaudRate::B3000000], "osc rates stay");
+}
+
+#[test]
 fn byte_ticks_round_up_off_the_osc_rates() {
     let mut r = rig();
     // 1e7 / 921600 = 10.85 ticks at 1 tick/us.
@@ -1620,5 +1635,17 @@ mod wire {
         assert!(r.baud.applied_raw().is_empty());
         r.bus.wire_baud(MIN_BPS).unwrap();
         assert_eq!(r.baud.applied_raw(), vec![MIN_BPS]);
+    }
+
+    #[test]
+    fn wire_baud_to_a_rate_the_provider_refuses_is_invalid() {
+        let mut r = rig();
+        let before = r.bus.bps();
+        r.baud.refuse_raw();
+        assert_eq!(
+            r.bus.wire_baud(115_200),
+            Err(SubmitError::Invalid(InvalidReason::BadRate))
+        );
+        assert_eq!(r.bus.bps(), before);
     }
 }
