@@ -55,11 +55,14 @@ struct Active {
     kind: u8,
 }
 
-/// Adapter-level state the server owns: the queued chip request plus the
-/// rails mirror (the server is the rails' only writer after boot, so masked
-/// sets compose against it).
+/// Adapter-level state the server owns: the chip requests not yet taken
+/// plus the rails mirror (the server is the rails' only writer after boot,
+/// so masked sets compose against it). Each request is a flag of its own,
+/// because one delivery may answer both before the chip takes either.
 struct AdapterState {
-    req: Option<AdapterRequest>,
+    /// The mirror changed since the chip last took a `SetRails`.
+    rails_dirty: bool,
+    enter_loader: bool,
     rails: u8,
     diag: rec::Diag,
     uptime_ticks: u64,
@@ -101,7 +104,8 @@ impl LinkServer {
                 mode: rec::MODE_OSC,
                 active: None,
                 adapter: AdapterState {
-                    req: None,
+                    rails_dirty: false,
+                    enter_loader: false,
                     rails: rec::RAILS_BOOT_STATE,
                     diag: rec::Diag::default(),
                     uptime_ticks: 0,
@@ -122,10 +126,21 @@ impl LinkServer {
         self.core.adapter.uptime_ticks = ticks;
     }
 
-    /// Drain the pending adapter-level request, if any. The chip polls this
-    /// after `on_pipe`; the matching response is already in the sink.
+    /// Drain a pending adapter-level request, if any. The chip polls this
+    /// after `on_pipe`; the matching response is already in the sink. The
+    /// rails come before the loader, which does not return.
     pub fn take_adapter_request(&mut self) -> Option<AdapterRequest> {
-        self.core.adapter.req.take()
+        let a = &mut self.core.adapter;
+        if core::mem::take(&mut a.rails_dirty) {
+            Some(AdapterRequest::SetRails {
+                v3v3: a.rails & 1 != 0,
+                v5: a.rails & 2 != 0,
+            })
+        } else if core::mem::take(&mut a.enter_loader) {
+            Some(AdapterRequest::EnterBootloader)
+        } else {
+            None
+        }
     }
 
     /// A new host session opened on the pipe (link sec 2): cancel the
@@ -526,12 +541,7 @@ impl Core {
             Req::Rails { state, mask } => {
                 let a = &mut self.adapter;
                 a.rails = (a.rails & !mask) | (state & mask);
-                if mask != 0 {
-                    a.req = Some(AdapterRequest::SetRails {
-                        v3v3: a.rails & 1 != 0,
-                        v5: a.rails & 2 != 0,
-                    });
-                }
+                a.rails_dirty |= mask != 0;
                 let rails = a.rails;
                 rec::done(out, seq, kind, |r| {
                     r[0] = rails;
@@ -540,7 +550,7 @@ impl Core {
                 .len()
             }
             Req::AdapterIap => {
-                self.adapter.req = Some(AdapterRequest::EnterBootloader);
+                self.adapter.enter_loader = true;
                 rec::done(out, seq, kind, |_| 0).len()
             }
             Req::SetBus { mode, bps } => {
@@ -1227,7 +1237,8 @@ mod tests {
             })
         );
 
-        // Absolute state + single slot: back-to-back sets last-win.
+        // The mirror holds the absolute state: back-to-back sets give the
+        // last one.
         r.send(&req(RAILS, 2, &[0b10, 0b11]));
         r.send(&req(RAILS, 3, &[0b11, 0b11]));
         assert_eq!(
@@ -1289,6 +1300,51 @@ mod tests {
         );
         assert_eq!(r.server.take_adapter_request(), None, "drained");
         assert!(r.wire.log().is_empty(), "nothing reaches the bus");
+    }
+
+    #[test]
+    fn a_rails_request_behind_adapter_iap_gives_both_rails_first() {
+        let mut r = rig();
+        let mut bytes = req(ADAPTER_IAP, 1, &[]);
+        bytes.extend(req(RAILS, 2, &[0b00, 0b01]));
+        r.send(&bytes);
+        let got = r.take();
+        assert_eq!(got.len(), 2, "both answered DONE: {got:?}");
+        assert_eq!(
+            r.server.take_adapter_request(),
+            Some(AdapterRequest::SetRails {
+                v3v3: false,
+                v5: true
+            })
+        );
+        assert_eq!(
+            r.server.take_adapter_request(),
+            Some(AdapterRequest::EnterBootloader),
+            "the DONE of ADAPTER_IAP was sent, so the loader request survives"
+        );
+        assert_eq!(r.server.take_adapter_request(), None, "drained");
+    }
+
+    #[test]
+    fn rails_then_adapter_iap_in_one_delivery_gives_both_rails_first() {
+        let mut r = rig();
+        let mut bytes = req(RAILS, 1, &[0b01, 0b11]);
+        bytes.extend(req(ADAPTER_IAP, 2, &[]));
+        r.send(&bytes);
+        let got = r.take();
+        assert_eq!(got.len(), 2, "both answered DONE: {got:?}");
+        assert_eq!(
+            r.server.take_adapter_request(),
+            Some(AdapterRequest::SetRails {
+                v3v3: true,
+                v5: false
+            })
+        );
+        assert_eq!(
+            r.server.take_adapter_request(),
+            Some(AdapterRequest::EnterBootloader)
+        );
+        assert_eq!(r.server.take_adapter_request(), None, "drained");
     }
 
     #[test]
