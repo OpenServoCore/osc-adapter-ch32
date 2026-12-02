@@ -467,6 +467,8 @@ struct EpState {
     latched: Cell<Option<UsbEvent>>,
     /// The next transfer latches its flag with the event that follows.
     latch_next: Cell<bool>,
+    /// The bulk pair is enabled: between `open_bulk` and `close_bulk`.
+    bulk_open: Cell<bool>,
 }
 
 /// USB controller the test plays the host on: it queues the events, the
@@ -491,6 +493,7 @@ impl FakeEndpoints {
             park_over_partial: Cell::new(0),
             latched: Cell::new(None),
             latch_next: Cell::new(false),
+            bulk_open: Cell::new(false),
         }))
     }
 
@@ -614,6 +617,11 @@ impl FakeEndpoints {
     /// that sits right ahead of the new address.
     pub fn park_over_partial(&self) -> usize {
         self.0.park_over_partial.get()
+    }
+
+    /// Returns true while the bulk pair is enabled.
+    pub fn bulk_open(&self) -> bool {
+        self.0.bulk_open.get()
     }
 
     /// Returns true while the OUT endpoint takes a packet.
@@ -767,11 +775,13 @@ impl traits::Endpoints for FakeEndpoints {
         out.accepting = false;
         drop(out);
         self.0.rx_expect.set(false);
+        self.0.bulk_open.set(true);
         self.push(EpOp::OpenBulk(mps));
     }
     fn close_bulk(&mut self) {
         self.0.armed.borrow_mut().take();
         self.0.out.borrow_mut().accepting = false;
+        self.0.bulk_open.set(false);
         self.push(EpOp::CloseBulk);
     }
     fn in_storage(&mut self) -> &mut [u8] {
@@ -792,6 +802,7 @@ impl traits::Endpoints for FakeEndpoints {
     }
     fn in_send(&mut self, offset: usize, len: usize, data1: bool) {
         let mps = if self.0.high_speed.get() { 512 } else { 64 };
+        assert!(self.0.bulk_open.get(), "an IN packet on a closed bulk pair");
         assert!(len <= mps, "a packet of {len} bytes at {mps}");
         assert_eq!(offset % 4, 0, "a packet starts on a word (RM sec 22.2.2.5)");
         assert!(
@@ -826,6 +837,7 @@ impl traits::Endpoints for FakeEndpoints {
             (out.accepting, out.at, out.partial.len())
         };
         assert!(!accepting, "an accept while the OUT endpoint accepts");
+        assert!(self.0.bulk_open.get(), "an accept on a closed bulk pair");
         let park = parked_at..parked_at + self.mps();
         if n > 0 && overlaps(park.clone(), offset.saturating_sub(n)..offset) {
             self.0
