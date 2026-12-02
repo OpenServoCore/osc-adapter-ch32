@@ -685,6 +685,9 @@ impl<P: Providers> HostBus<P> {
                 left: gaps + 1,
                 gap,
             };
+            // The grid starts here, at the engine level, so masked main-loop
+            // work served with the announce moves the whole train and keeps
+            // its spacing. A section opened mid-train delays the break it covers.
             self.arm(self.deadline.now().wrapping_add(gap));
             return;
         }

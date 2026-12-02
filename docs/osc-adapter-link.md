@@ -269,6 +269,18 @@ and collects what the shape owes:
 - **one reply**, or **a chain** of them for a group read (protocol sec 5);
 - **collect until quiet** for a broadcast ENUM (protocol sec 8.2).
 
+A CAL broadcast (protocol sec 8.3) is followed by its train of `gaps + 1`
+bare breaks. The adapter sends the first break `gap_us` after the announce
+frame has left the wire, or after it has served the rest of the OUT packet
+that carried the request, when that ends later. Each later break follows
+`gap_us` after the time set for the one before it. The adapter serves the
+requests of an OUT packet with its train timing held off. Requests in the
+packet of the CAL request therefore move the whole train and leave its
+spacing as announced. A packet that arrives while the train runs delays
+each break that falls due while the adapter serves it, and the breaks after
+it keep their times. A client that needs the announced spacing sends
+nothing after the CAL request until its `DONE` arrives.
+
 `flags` bit 0 is `STREAM`: the exchange arms a servo telemetry burst. After
 its own reply, the adapter keeps collecting status frames until one is
 marked last, inside one window of `window_us`. Without `STREAM`,
@@ -430,7 +442,7 @@ are bus requests; edge capture requests are immediate.
   change.
 - **`WIRE_TRAIN`**: an announce frame, then `breaks` bare breaks every
   `gap_us`. The gap need not match the announce: that is how a lying train
-  is injected.
+  is injected. The breaks are timed as a CAL train's are (sec 6.1).
 - **`WIRE_BAUD`**: the adapter's UART at any rate, off the catalog
   included, to detune the host. The adapter's own timing stays on the
   nearest catalog rate. A rate the adapter's divider cannot produce answers
