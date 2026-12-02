@@ -11,7 +11,11 @@ use osc_protocol::buf::FrameBuf;
 use osc_protocol::wire::{Id, Inst, ResultCode};
 use osc_servo_abi::baud::BaudRate;
 
-use crate::pipe::IN_QUEUE_LEN;
+use osc_adapter_link::record::HEADER;
+use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
+
+use crate::link::MAX_REQUEST;
+use crate::pipe::{IN_QUEUE_LEN, REQUEST_BUFFER_LEN};
 use crate::traits::{self, UsbEvent};
 
 pub const RING_LEN: usize = 512;
@@ -227,17 +231,74 @@ pub enum EpOp {
         data1: bool,
     },
     InNak,
-    OutAccept,
+    OutAccept {
+        offset: usize,
+    },
     OutPark {
+        offset: usize,
         data1: bool,
     },
 }
 
-pub const EP_BUF: usize = 512;
-
 /// The IN storage, word-aligned as the controller's DMA requires.
 #[repr(align(4))]
 struct InStorage([u8; IN_QUEUE_LEN]);
+
+/// The request buffer, word-aligned as the controller's DMA requires.
+#[repr(align(4))]
+struct RequestBuffer([u8; REQUEST_BUFFER_LEN]);
+
+/// The bulk OUT endpoint as the host sees it, and the host's own ledger of
+/// the request stream it sent.
+#[derive(Default)]
+struct OutState {
+    /// Where the controller writes the next packet.
+    at: usize,
+    /// The endpoint takes a packet.
+    accepting: bool,
+    /// The bytes of the requests the server may not have taken, as a span
+    /// of the request buffer.
+    in_use: (usize, usize),
+    /// The start of the request the stream ends inside.
+    partial: Vec<u8>,
+    /// The stream broke its framing: the server ignores the rest.
+    breached: bool,
+}
+
+impl OutState {
+    /// Follows the stream past `bytes` the way the server frames it.
+    fn extend(&mut self, bytes: &[u8]) {
+        if self.breached {
+            return;
+        }
+        self.partial.extend_from_slice(bytes);
+        loop {
+            let Some(len) = self.partial.get(..2) else {
+                return;
+            };
+            let len = u16::from_le_bytes([len[0], len[1]]) as usize;
+            if len < HEADER - 2 || 2 + len > MAX_REQUEST {
+                self.breached = true;
+                self.partial.clear();
+                return;
+            }
+            if self.partial.len() < 2 + len {
+                return;
+            }
+            self.partial.drain(..2 + len);
+        }
+    }
+
+    fn new_session(&mut self) {
+        self.partial.clear();
+        self.breached = false;
+        self.in_use = (0, 0);
+    }
+}
+
+fn overlaps(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
 
 struct EpState {
     events: RefCell<VecDeque<UsbEvent>>,
@@ -247,7 +308,8 @@ struct EpState {
     /// `InComplete`.
     host_reads: Cell<bool>,
     in_storage: UnsafeCell<InStorage>,
-    out_buf: UnsafeCell<[u8; EP_BUF]>,
+    requests: UnsafeCell<RequestBuffer>,
+    out: RefCell<OutState>,
     /// The armed IN packet: its storage offset and its bytes when armed.
     armed: RefCell<Option<(usize, Vec<u8>)>>,
     /// Every IN packet the host took, as it read it at the IN's completion.
@@ -267,27 +329,86 @@ impl FakeEndpoints {
             high_speed: Cell::new(high_speed),
             host_reads: Cell::new(false),
             in_storage: UnsafeCell::new(InStorage([0; IN_QUEUE_LEN])),
-            out_buf: UnsafeCell::new([0; EP_BUF]),
+            requests: UnsafeCell::new(RequestBuffer([0; REQUEST_BUFFER_LEN])),
+            out: RefCell::new(OutState::default()),
             armed: RefCell::new(None),
             host_in: RefCell::new(Vec::new()),
         }))
     }
 
     pub fn event(&self, event: UsbEvent) {
+        let opens = match event {
+            UsbEvent::BusReset => true,
+            UsbEvent::Setup(p) => p[..2] == [0x41, USB_REQ_OPEN_SESSION],
+            _ => false,
+        };
+        if opens {
+            self.0.out.borrow_mut().new_session();
+        }
         self.0.events.borrow_mut().push_back(event);
     }
 
-    /// The host sends `bytes` on the bulk OUT endpoint.
-    pub fn host_out(&self, bytes: &[u8], toggle_ok: bool) {
+    fn mps(&self) -> usize {
+        if self.0.high_speed.get() { 512 } else { 64 }
+    }
+
+    /// Writes `bytes` where the OUT endpoint points, as the controller
+    /// does.
+    fn write_out(&self, at: usize, bytes: &[u8]) {
+        assert!(bytes.len() <= self.mps(), "a packet past the endpoint size");
         // SAFETY: test-only, single-threaded; never called while a
         // `storage()` slice is live.
-        let buf = unsafe { &mut *self.0.out_buf.get() };
-        buf[..bytes.len()].copy_from_slice(bytes);
+        let buf = unsafe { &mut (*self.0.requests.get()).0 };
+        buf[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// The host sends `bytes` on the bulk OUT endpoint, which must accept.
+    /// A packet on the wrong toggle (`toggle_ok` false) is a retry of one
+    /// already taken: the controller writes it, and it is no new request.
+    pub fn host_out(&self, bytes: &[u8], toggle_ok: bool) {
+        let at = {
+            let mut out = self.0.out.borrow_mut();
+            assert!(out.accepting, "the host sends to an endpoint on NAK");
+            if toggle_ok {
+                out.accepting = false;
+                out.in_use = (out.at - out.partial.len(), out.at + bytes.len());
+                out.extend(bytes);
+            }
+            out.at
+        };
+        self.write_out(at, bytes);
         self.event(UsbEvent::OutComplete {
             ep: 1,
             len: bytes.len(),
             toggle_ok,
         });
+    }
+
+    /// The host sends `bytes` while the OUT endpoint answers NAK, and the
+    /// controller writes them where the endpoint points all the same. No
+    /// event follows.
+    pub fn host_out_refused(&self, bytes: &[u8]) {
+        let at = {
+            let out = self.0.out.borrow();
+            assert!(!out.accepting, "the endpoint would take the packet");
+            out.at
+        };
+        self.write_out(at, bytes);
+    }
+
+    /// Returns true while the OUT endpoint takes a packet.
+    pub fn out_accepting(&self) -> bool {
+        self.0.out.borrow().accepting
+    }
+
+    /// An OUT address is a word (RM sec 22.2.2.6) with a packet of room
+    /// behind it inside the buffer.
+    fn check_out_offset(&self, offset: usize) {
+        assert_eq!(offset % 4, 0, "an OUT address off a word: {offset}");
+        assert!(
+            offset + self.mps() <= REQUEST_BUFFER_LEN,
+            "no packet of room at {offset}"
+        );
     }
 
     pub fn set_host_reads(&self, on: bool) {
@@ -395,19 +516,25 @@ impl traits::Endpoints for FakeEndpoints {
     }
     fn open_bulk(&mut self, mps: usize) {
         self.0.armed.borrow_mut().take();
+        let mut out = self.0.out.borrow_mut();
+        out.new_session();
+        out.at = 0;
+        out.accepting = true;
+        drop(out);
         self.push(EpOp::OpenBulk(mps));
     }
     fn close_bulk(&mut self) {
         self.0.armed.borrow_mut().take();
+        self.0.out.borrow_mut().accepting = false;
         self.push(EpOp::CloseBulk);
     }
-    fn storage(&mut self) -> (&[u8], &mut [u8]) {
-        // SAFETY: test-only aliasing; the fake reads the IN storage and
-        // `host_out` writes the OUT buffer only while no returned slice is
-        // live.
-        let out: &[u8; EP_BUF] = unsafe { &*self.0.out_buf.get() };
+    fn storage(&mut self) -> (&mut [u8], &mut [u8]) {
+        // SAFETY: test-only aliasing; the fake reads the storages and
+        // `host_out` writes the request buffer only while no returned slice
+        // is live.
+        let requests = unsafe { &mut (*self.0.requests.get()).0 };
         let storage = unsafe { &mut (*self.0.in_storage.get()).0 };
-        (&out[..], &mut storage[..])
+        (&mut requests[..], &mut storage[..])
     }
     fn in_send(&mut self, offset: usize, len: usize, data1: bool) {
         let mps = if self.0.high_speed.get() { 512 } else { 64 };
@@ -433,11 +560,39 @@ impl traits::Endpoints for FakeEndpoints {
         self.0.armed.borrow_mut().take();
         self.push(EpOp::InNak);
     }
-    fn out_accept(&mut self) {
-        self.push(EpOp::OutAccept);
+    fn out_accept(&mut self, offset: usize) {
+        self.check_out_offset(offset);
+        let mut out = self.0.out.borrow_mut();
+        // The start of a request the stream ends inside sits right ahead
+        // of the packet that continues it.
+        let n = out.partial.len();
+        assert!(offset >= n, "no room ahead of {offset} for {n} bytes");
+        // SAFETY: as `write_out`.
+        let buf = unsafe { &(*self.0.requests.get()).0 };
+        assert_eq!(
+            buf[offset - n..offset],
+            out.partial[..],
+            "the request start is not right ahead of {offset}"
+        );
+        out.in_use = (offset - n, offset);
+        out.at = offset;
+        out.accepting = true;
+        drop(out);
+        self.push(EpOp::OutAccept { offset });
     }
-    fn out_park(&mut self, data1: bool) {
-        self.push(EpOp::OutPark { data1 });
+    fn out_park(&mut self, offset: usize, data1: bool) {
+        self.check_out_offset(offset);
+        let mut out = self.0.out.borrow_mut();
+        let room = (offset, offset + self.mps());
+        assert!(
+            !overlaps(room, out.in_use),
+            "parked at {room:?} over the requests at {:?}",
+            out.in_use
+        );
+        out.at = offset;
+        out.accepting = false;
+        drop(out);
+        self.push(EpOp::OutPark { offset, data1 });
     }
 }
 
@@ -585,6 +740,8 @@ pub mod link {
 
     pub struct Rig {
         pub server: LinkServer,
+        /// Bytes sent and not yet taken: the start of a request.
+        pub pending: Vec<u8>,
         pub bus: HostBus<TestProviders>,
         pub ring: FakeRing,
         pub clock: FakeDeadline,
@@ -594,9 +751,19 @@ pub mod link {
     }
 
     impl Rig {
+        /// Sends `bytes` behind the ones still held, as the pipe does.
         pub fn send(&mut self, bytes: &[u8]) {
-            let taken = self.server.on_pipe(bytes, &mut self.bus, &mut self.sink);
-            assert_eq!(taken, bytes.len(), "a sink with room takes every byte");
+            self.pending.extend_from_slice(bytes);
+            let taken = self
+                .server
+                .on_pipe(&self.pending, &mut self.bus, &mut self.sink);
+            self.pending.drain(..taken);
+        }
+
+        /// A new session: the server's and the held bytes' both.
+        pub fn reset_session(&mut self) {
+            self.pending.clear();
+            self.server.reset_session(&mut self.bus);
         }
 
         pub fn pump(&mut self) {
@@ -628,6 +795,7 @@ pub mod link {
         );
         Rig {
             server: LinkServer::new(FEATURE_RAILS | FEATURE_ADAPTER_IAP),
+            pending: Vec::new(),
             bus,
             ring,
             clock,

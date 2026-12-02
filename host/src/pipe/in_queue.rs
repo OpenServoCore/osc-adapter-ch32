@@ -54,9 +54,14 @@ impl InQueue {
         self.sent != self.tail
     }
 
-    /// Returns the storage room for the next record, or `None` while that
-    /// room would reach bytes still in use.
-    fn slot<'a>(&mut self, storage: &'a mut [u8]) -> Option<&'a mut [u8]> {
+    /// Returns true when [`slot`](Self::slot) has room to give.
+    pub(super) fn has_slot(&self) -> bool {
+        self.next_slot().is_some()
+    }
+
+    /// Start of the room for the next record, unless it would reach bytes
+    /// still in use.
+    fn next_slot(&self) -> Option<usize> {
         let t = self.tail;
         let left = CAP - t % CAP;
         let at = if left >= SLOT {
@@ -64,9 +69,13 @@ impl InQueue {
         } else {
             t.wrapping_add(left)
         };
-        if at.wrapping_add(SLOT).wrapping_sub(self.head) > CAP {
-            return None;
-        }
+        (at.wrapping_add(SLOT).wrapping_sub(self.head) <= CAP).then_some(at)
+    }
+
+    /// Returns the storage room for the next record, or `None` while that
+    /// room would reach bytes still in use.
+    fn slot<'a>(&mut self, storage: &'a mut [u8]) -> Option<&'a mut [u8]> {
+        let at = self.next_slot()?;
         self.slot = at;
         let p = at % CAP;
         Some(&mut storage[p..p + SLOT])

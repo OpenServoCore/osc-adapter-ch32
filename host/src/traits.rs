@@ -155,28 +155,33 @@ pub trait Endpoints {
     /// Stalls both directions of endpoint 0 until the next SETUP.
     fn ep0_stall(&mut self);
 
-    /// Enables the bulk pair with `mps`-byte packets: OUT accepts on DATA0,
-    /// IN waits on NAK with DATA0.
+    /// Enables the bulk pair with `mps`-byte packets: OUT accepts on DATA0
+    /// at offset 0 of the request buffer, IN waits on NAK with DATA0.
     fn open_bulk(&mut self, mps: usize);
     /// Disables the bulk pair and parks both directions on NAK.
     fn close_bulk(&mut self);
-    /// Returns the OUT packet storage and the IN storage of
-    /// [`IN_QUEUE_LEN`](crate::pipe::IN_QUEUE_LEN) bytes, word-aligned. The
-    /// OUT storage is read only while the OUT endpoint is parked. The bytes
-    /// of an armed IN packet are not written until its IN completes or the
-    /// endpoint is parked.
-    fn storage(&mut self) -> (&[u8], &mut [u8]);
+    /// Returns the request buffer of
+    /// [`REQUEST_BUFFER_LEN`](crate::pipe::REQUEST_BUFFER_LEN) bytes and the
+    /// IN storage of [`IN_QUEUE_LEN`](crate::pipe::IN_QUEUE_LEN) bytes, both
+    /// word-aligned. The bytes of an armed IN packet are not written until
+    /// its IN completes or the endpoint is parked. The bytes behind the OUT
+    /// endpoint's address are not read while it may accept.
+    fn storage(&mut self) -> (&mut [u8], &mut [u8]);
     /// Arms the `len` bytes of the IN storage at `offset` on the given
     /// toggle: the endpoint's DMA address, then the length, then ACK.
     /// `offset` is a multiple of 4 (RM sec 22.2.2.5).
     fn in_send(&mut self, offset: usize, len: usize, data1: bool);
     /// Parks the bulk IN endpoint on NAK.
     fn in_nak(&mut self);
-    /// Lets the bulk OUT endpoint accept the next packet.
-    fn out_accept(&mut self);
-    /// Parks the bulk OUT endpoint on NAK and sets the toggle the next
-    /// packet must carry.
-    fn out_park(&mut self, data1: bool);
+    /// Points the bulk OUT endpoint at `offset` of the request buffer, then
+    /// lets it accept the next packet there. `offset` is a multiple of 4
+    /// (RM sec 22.2.2.6) with room for one packet behind it.
+    fn out_accept(&mut self, offset: usize);
+    /// Parks the bulk OUT endpoint on NAK, points it at `offset` of the
+    /// request buffer and sets the toggle the next packet must carry.
+    /// `offset` is as for [`out_accept`](Self::out_accept), and the room
+    /// behind it holds no byte in use.
+    fn out_park(&mut self, offset: usize, data1: bool);
 }
 
 /// Two-state level of a digital line.
