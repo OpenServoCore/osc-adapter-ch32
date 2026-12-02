@@ -155,15 +155,19 @@ max_tb_payload(2) mode(1) bps(4) deadline_us(2) diag(30)`
 - **`mode`, `bps`, `deadline_us`**: the bus state this session inherited
   (sec 2): the mode and rate (sec 5) and the response deadline (sec 6.4).
   A client that knows the fleet's rate from INFO need not sweep for it.
-- **`diag`**: adapter health, `reset(1) phase(1) crash_seq(4) mcause(4)
-  mepc(4) mtval(4) hse_fail(4) resets(4) uptime_ms(4)`.
+- **`diag`**: adapter health, `reset(1) phase(1) crash_seq(4) cause(4)
+  pc(4) addr(4) hse_fail(4) resets(4) uptime_ms(4)`.
   - `reset`: the reset-cause flags read at the adapter's boot (bit 0 pin,
     1 power-on, 2 software, 3 independent watchdog, 4 window watchdog,
-    5 low power).
-  - `phase`: where the adapter's main loop stood when that reset hit.
-  - `crash_seq`, `mcause`, `mepc`, `mtval`: the last exception the
-    adapter trapped, kept across resets. `crash_seq` 0 means none on
-    record.
+    5 low power). A chip that does not record a cause leaves its bit 0.
+  - `phase`: where the adapter's main loop stood when that reset hit. The
+    values name the steps of the adapter's own loop.
+  - `crash_seq`, `cause`, `pc`, `addr`: the last exception the adapter
+    trapped, kept across resets. `cause` is the chip's code for the
+    exception, `pc` the address of the instruction that trapped and
+    `addr` the faulting address or other value the trap reports. On a
+    RISC-V chip they are `mcause`, `mepc` and `mtval`. `crash_seq` 0 means
+    none on record.
   - `hse_fail`: crystal start failures. `resets`: resets since power-on.
   - `uptime_ms`: live, wraps at about 49 days. Shorter than the time since
     the client last saw the adapter means it restarted.

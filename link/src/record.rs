@@ -137,6 +137,9 @@ pub const FLAG_GARBLE_AFTER_LAST_FRAME: u8 = 1 << 0;
 pub const RAILS_BOOT_STATE: u8 = 0b11;
 
 /// INFO `reset` bit 0: pin reset (link sec 4.1).
+///
+/// The `RESET_*` bits are the reset causes the adapter's chip records. A
+/// chip that does not record a cause leaves its bit 0.
 pub const RESET_PIN: u8 = 1 << 0;
 /// INFO `reset` bit 1: power-on reset (link sec 4.1).
 pub const RESET_POR: u8 = 1 << 1;
@@ -150,6 +153,9 @@ pub const RESET_WWDG: u8 = 1 << 4;
 pub const RESET_LPWR: u8 = 1 << 5;
 
 /// INFO `phase`: no phase on record (link sec 4.1).
+///
+/// The other `PHASE_*` values name the steps of this adapter's main loop.
+/// Another adapter reports the steps of its own loop.
 pub const PHASE_NONE: u8 = 0;
 /// INFO `phase`: the reset hit during bring-up.
 pub const PHASE_BRINGUP: u8 = 1;
@@ -171,13 +177,14 @@ pub const PHASE_USB_TX: u8 = 6;
 pub const PHASE_HSE_FAIL: u8 = 7;
 
 /// Adapter diagnostics, the INFO tail (link sec 4.1): `reset(1) phase(1)
-/// crash_seq(4) mcause(4) mepc(4) mtval(4) hse_fail(4) resets(4)
+/// crash_seq(4) cause(4) pc(4) addr(4) hse_fail(4) resets(4)
 /// uptime_ms(4)`.
 ///
 /// The crash fields describe the last synchronous exception the adapter
 /// trapped. They persist across resets until the next exception
 /// overwrites them. A chip-less server, such as a simulation, reports all
-/// zeros.
+/// zeros. On a RISC-V chip `cause`, `pc` and `addr` are the trap's
+/// `mcause`, `mepc` and `mtval`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Diag {
     /// The reset-cause flags read at the adapter's boot (`RESET_*`). Each
@@ -187,12 +194,13 @@ pub struct Diag {
     pub phase: u8,
     /// The number of exceptions trapped. 0 means none on record.
     pub crash_seq: u32,
-    /// `mcause` of the last trapped exception.
-    pub mcause: u32,
-    /// `mepc` of the last trapped exception.
-    pub mepc: u32,
-    /// `mtval` of the last trapped exception.
-    pub mtval: u32,
+    /// The cause of the last trapped exception, as the chip codes it.
+    pub cause: u32,
+    /// The address of the instruction that trapped.
+    pub pc: u32,
+    /// The faulting address or other value the trap reports, 0 when it
+    /// reports none.
+    pub addr: u32,
     /// Crystal start failures.
     pub hse_fail: u32,
     /// Resets since the last power-on.
@@ -257,9 +265,9 @@ impl Info {
         w.u8(d.phase);
         for v in [
             d.crash_seq,
-            d.mcause,
-            d.mepc,
-            d.mtval,
+            d.cause,
+            d.pc,
+            d.addr,
             d.hse_fail,
             d.resets,
             d.uptime_ms,
@@ -288,9 +296,9 @@ impl Info {
                 reset: r.u8(),
                 phase: r.u8(),
                 crash_seq: r.u32(),
-                mcause: r.u32(),
-                mepc: r.u32(),
-                mtval: r.u32(),
+                cause: r.u32(),
+                pc: r.u32(),
+                addr: r.u32(),
                 hse_fail: r.u32(),
                 resets: r.u32(),
                 uptime_ms: r.u32(),
@@ -680,9 +688,9 @@ mod tests {
                 reset: RESET_IWDG,
                 phase: PHASE_PUMP,
                 crash_seq: 3,
-                mcause: 5,
-                mepc: 0x2a1c,
-                mtval: 0x2000_4000,
+                cause: 5,
+                pc: 0x2a1c,
+                addr: 0x2000_4000,
                 hse_fail: 1,
                 resets: 4,
                 uptime_ms: 3_733_000,
