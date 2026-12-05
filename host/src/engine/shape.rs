@@ -95,15 +95,15 @@ impl Shape {
                 Shape::plain(broadcast, PING_REPLY)
             }
             Opcode::Read if inst.profile() => {
-                ProfileReq::parse(pay).ok_or(InvalidReason::BadPayload)?;
+                ProfileReq::parse(pay).map_err(|_| InvalidReason::BadPayload)?;
                 Shape::plain(broadcast, MAX_REPLY)
             }
             Opcode::Read => {
-                let r = ReadReq::parse(pay).ok_or(InvalidReason::BadPayload)?;
+                let r = ReadReq::parse(pay).map_err(|_| InvalidReason::BadPayload)?;
                 Shape::plain(broadcast, read_reply(r.count))
             }
             Opcode::Write => {
-                WriteReq::parse(pay).ok_or(InvalidReason::BadPayload)?;
+                WriteReq::parse(pay).map_err(|_| InvalidReason::BadPayload)?;
                 Shape::plain(broadcast, ACK_REPLY)
             }
             Opcode::Commit => {
@@ -116,9 +116,9 @@ impl Shape {
             Opcode::Gwrite => {
                 // Parse-gate both forms; replies are never owed (protocol sec 4).
                 if inst.per_target() {
-                    GwritePerTarget::parse(pay).ok_or(InvalidReason::BadPayload)?;
+                    GwritePerTarget::parse(pay).map_err(|_| InvalidReason::BadPayload)?;
                 } else {
-                    GwriteUniform::parse(pay).ok_or(InvalidReason::BadPayload)?;
+                    GwriteUniform::parse(pay).map_err(|_| InvalidReason::BadPayload)?;
                 }
                 Shape::silent()
             }
@@ -179,20 +179,20 @@ fn read_reply(count: u16) -> u16 {
 fn gread(inst: Inst, pay: FrameBytes<'_>) -> Result<Shape, InvalidReason> {
     let (slots, reply_footprint) = match (inst.profile(), inst.per_target()) {
         (false, false) => {
-            let g = GreadUniform::parse(pay).ok_or(InvalidReason::BadPayload)?;
+            let g = GreadUniform::parse(pay).map_err(|_| InvalidReason::BadPayload)?;
             (g.ids().count(), read_reply(g.count))
         }
         (false, true) => {
-            let g = GreadPerTarget::parse(pay).ok_or(InvalidReason::BadPayload)?;
+            let g = GreadPerTarget::parse(pay).map_err(|_| InvalidReason::BadPayload)?;
             let widest = g.iter().map(|t| read_reply(t.count)).max().unwrap_or(0);
             (g.iter().count(), widest)
         }
         (true, false) => {
-            let g = GreadProfileUniform::parse(pay).ok_or(InvalidReason::BadPayload)?;
+            let g = GreadProfileUniform::parse(pay).map_err(|_| InvalidReason::BadPayload)?;
             (g.ids().count(), MAX_REPLY)
         }
         (true, true) => {
-            let g = GreadProfilePerTarget::parse(pay).ok_or(InvalidReason::BadPayload)?;
+            let g = GreadProfilePerTarget::parse(pay).map_err(|_| InvalidReason::BadPayload)?;
             (g.iter().count(), MAX_REPLY)
         }
     };
@@ -205,10 +205,10 @@ fn gread(inst: Inst, pay: FrameBytes<'_>) -> Result<Shape, InvalidReason> {
 }
 
 fn mgmt(pay: FrameBytes<'_>, broadcast: bool) -> Result<Shape, InvalidReason> {
-    let m = MgmtReq::parse(pay).ok_or(InvalidReason::BadPayload)?;
+    let m = MgmtReq::parse(pay).map_err(|_| InvalidReason::BadPayload)?;
     Ok(match m.op {
         MgmtOp::Enum => {
-            EnumReq::parse(m.args).ok_or(InvalidReason::BadPayload)?;
+            EnumReq::parse(m.args).map_err(|_| InvalidReason::BadPayload)?;
             Shape {
                 replies: if broadcast {
                     Replies::Collect
@@ -221,7 +221,7 @@ fn mgmt(pay: FrameBytes<'_>, broadcast: bool) -> Result<Shape, InvalidReason> {
             }
         }
         MgmtOp::Assign => {
-            AssignReq::parse(m.args).ok_or(InvalidReason::BadPayload)?;
+            AssignReq::parse(m.args).map_err(|_| InvalidReason::BadPayload)?;
             // The sole matcher acks even under broadcast (protocol sec 8.2).
             Shape {
                 replies: Replies::Single,
@@ -231,7 +231,7 @@ fn mgmt(pay: FrameBytes<'_>, broadcast: bool) -> Result<Shape, InvalidReason> {
             }
         }
         MgmtOp::Cal => {
-            let c = CalReq::parse(m.args).ok_or(InvalidReason::BadPayload)?;
+            let c = CalReq::parse(m.args).map_err(|_| InvalidReason::BadPayload)?;
             // Broadcast-only (protocol sec 8.3): a unicast CAL's ack would land where
             // the train starts. Refused here, not discovered on the wire.
             if !broadcast {
