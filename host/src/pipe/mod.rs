@@ -89,8 +89,8 @@ impl<E: Endpoints> Pipe<E> {
             // ahead of it and one high-speed packet fit from the base.
             assert!(MAX_REQUEST - 1 + (E::PACKET_ALIGN - 1) + BULK_MPS_HS <= REQUEST_BUFFER_LEN);
         }
-        // SAFETY: a pipe makes this one call and keeps the storage, and a
-        // program makes one pipe.
+        // SAFETY: the pipe owns `ep`, makes this one call on it and keeps
+        // the storage.
         let queue = InQueue::new(unsafe { ep.in_storage() });
         Self {
             ep,

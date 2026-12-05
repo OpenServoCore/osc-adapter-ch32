@@ -304,8 +304,10 @@ pub trait Endpoints {
     ///
     /// # Safety
     ///
-    /// The caller calls it at most once for the program. A second call
-    /// gives a second `&mut` to the same storage.
+    /// The caller calls it at most once on a provider. A second call gives
+    /// a second `&mut` to the same storage. A provider whose storage is a
+    /// static makes its constructor `unsafe`, so a program holds one
+    /// provider.
     unsafe fn in_storage(&mut self) -> &'static mut [u8; IN_QUEUE_LEN];
     /// Copies the bytes at `from` of the request buffer to `to`, as
     /// `slice::copy_within` does, and makes no reference to the buffer. The
