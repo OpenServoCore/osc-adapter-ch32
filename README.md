@@ -73,11 +73,10 @@ cargo test --workspace --features bench
 (cd ch32 && cargo clippy --tests -- -D warnings && cargo test --lib)
 (cd boards/osc-adapter-wchlinke && cargo build --release)
 bash ci/check-iap-header.sh
-bash ci/check-mem.sh
 (cd boards/osc-adapter-wchlinke && cargo build --release --features full-speed)
 ```
 
-- `ci/check-iap-header.sh` checks that the image carries the IAP loader's validity words, and `ci/check-mem.sh` checks that the image links tinymem's mem routines and no others.
+- `ci/check-iap-header.sh` checks that the image carries the IAP loader's validity words. Without them the loader does not start the program.
 - CI also runs the `osc-adapter-link` and `osc-host` tests on Rust 1.92 and under Miri.
 - Source comments cite documents by section: `link sec N` is the link document, `driver-pattern sec N` is [`docs/driver-pattern.md`](docs/driver-pattern.md), `protocol sec N` is the [osc-native specification](https://github.com/OpenServoCore/osc-protocol/blob/main/docs/specification.md), and `RM sec N` is WCH's CH32FV2x_V3x reference manual.
 - Docs are written in the third person and the present tense.
