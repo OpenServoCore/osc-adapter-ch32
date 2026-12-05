@@ -1035,6 +1035,7 @@ pub mod bench {
     use std::vec::Vec;
 
     use super::traits;
+    use crate::link::DRAIN_MAX;
 
     /// Preloadable edge-capture fake, reached through `HostBus::edges`:
     /// tests stage ticks, drains pop in order.
@@ -1061,19 +1062,20 @@ pub mod bench {
         }
     }
 
+    fn pop(staged: &mut Vec<u16>, out: &mut heapless::Vec<u16, DRAIN_MAX>, max: usize) {
+        let n = max.min(out.capacity() - out.len()).min(staged.len());
+        if out.extend_from_slice(&staged[..n]).is_ok() {
+            staged.drain(..n);
+        }
+    }
+
     impl traits::EdgeCapture for FakeEdges {
-        fn drain_falls(&mut self, buf: &mut [u16]) -> usize {
-            let n = buf.len().min(self.falls.len());
-            buf[..n].copy_from_slice(&self.falls[..n]);
-            self.falls.drain(..n);
-            n
+        fn drain_falls(&mut self, out: &mut heapless::Vec<u16, DRAIN_MAX>, max: usize) {
+            pop(&mut self.falls, out, max);
         }
 
-        fn drain_rises(&mut self, buf: &mut [u16]) -> usize {
-            let n = buf.len().min(self.rises.len());
-            buf[..n].copy_from_slice(&self.rises[..n]);
-            self.rises.drain(..n);
-            n
+        fn drain_rises(&mut self, out: &mut heapless::Vec<u16, DRAIN_MAX>, max: usize) {
+            pop(&mut self.rises, out, max);
         }
 
         fn overflow(&self) -> bool {

@@ -156,8 +156,7 @@ pub(super) struct Control {
     pub(super) tog: bool,
     /// The data stage of the request in progress.
     pub(super) stage: [u8; 256],
-    serial: [u8; SERIAL_MAX],
-    serial_len: usize,
+    serial: heapless::Vec<u8, SERIAL_MAX>,
     product: &'static str,
     /// bMaxPower, in units of 2 mA.
     max_power: u8,
@@ -169,18 +168,14 @@ impl Control {
             identity.max_power_ma <= 500,
             "USB 2.0 caps bMaxPower at 500 mA"
         );
-        assert!(
-            identity.serial.len() <= SERIAL_MAX,
-            "a serial number past SERIAL_MAX"
-        );
-        let mut serial = [0u8; SERIAL_MAX];
-        serial[..identity.serial.len()].copy_from_slice(identity.serial);
+        let Ok(serial) = heapless::Vec::from_slice(identity.serial) else {
+            panic!("a serial number past SERIAL_MAX");
+        };
         Self {
             state: Ep0::Idle,
             tog: true,
             stage: [0; 256],
             serial,
-            serial_len: identity.serial.len(),
             product: identity.product,
             max_power: (identity.max_power_ma / 2) as u8,
         }
@@ -238,7 +233,7 @@ impl Control {
     fn serial_string(&mut self) -> usize {
         let digits = b"0123456789abcdef";
         let mut at = 2;
-        for &b in &self.serial[..self.serial_len] {
+        for &b in &self.serial {
             for nibble in [b >> 4, b & 0xF] {
                 self.stage[at] = digits[nibble as usize];
                 self.stage[at + 1] = 0;

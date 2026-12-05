@@ -12,6 +12,9 @@ use core::ops::Range;
 
 use osc_servo_abi::baud::BaudRate;
 
+#[cfg(feature = "bench")]
+use crate::link::DRAIN_MAX;
+
 /// Counted circular RX DMA ring, armed once, plus the break marks: every
 /// received break, at the `written` count of its `0x00` ring byte, in a
 /// second counted circular buffer. Contract: neither ever contains the
@@ -152,10 +155,12 @@ pub struct RateRefused;
 /// anchor on their byte-0 start fall and break geometry is law-derived.
 #[cfg(feature = "bench")]
 pub trait EdgeCapture {
-    /// Pop up to `buf.len()` falling-edge ticks in capture order.
-    fn drain_falls(&mut self, buf: &mut [u16]) -> usize;
-    /// Pop up to `buf.len()` rising-edge ticks in capture order.
-    fn drain_rises(&mut self, buf: &mut [u16]) -> usize;
+    /// Pop up to `max` falling-edge ticks in capture order and append them
+    /// to `out`. The drain stops early when `out` is full.
+    fn drain_falls(&mut self, out: &mut heapless::Vec<u16, DRAIN_MAX>, max: usize);
+    /// Pop up to `max` rising-edge ticks in capture order and append them
+    /// to `out`. The drain stops early when `out` is full.
+    fn drain_rises(&mut self, out: &mut heapless::Vec<u16, DRAIN_MAX>, max: usize);
     /// A ring lapped undrained captures since the last reset - sticky.
     fn overflow(&self) -> bool;
     /// Drop unread captures and the overflow flag.
