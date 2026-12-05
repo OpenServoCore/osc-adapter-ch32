@@ -87,7 +87,6 @@ fn tog(data1: bool) -> EpTog {
 }
 
 /// Production binding to the USBHS device controller.
-#[derive(Default)]
 pub struct Endpoints {
     /// The address of a SET_ADDRESS whose status stage is still to come.
     /// The controller takes a new address at once, so it is written after
@@ -97,7 +96,13 @@ pub struct Endpoints {
 
 impl Endpoints {
     /// The binding, with no address held.
-    pub const fn new() -> Self {
+    ///
+    /// # Safety
+    ///
+    /// A program makes at most one. The binding hands out the static
+    /// endpoint 0 buffer, request buffer and IN storage, so a second one
+    /// aliases them.
+    pub const unsafe fn new() -> Self {
         Self { address: None }
     }
 
@@ -282,12 +287,13 @@ impl traits::Endpoints for Endpoints {
     }
 
     unsafe fn in_storage(&mut self) -> &'static mut [u8; IN_QUEUE_LEN] {
-        // SAFETY: the caller takes the IN storage at most once (trait
-        // contract) and is its one software owner from then on: no vector
-        // touches it. The
-        // controller only reads, and only the bytes of an armed IN packet,
-        // which the pipe does not write until its IN completes or the
-        // endpoint is parked (trait contract).
+        // SAFETY: the caller takes the IN storage at most once on this
+        // provider (trait contract), and the program holds one provider
+        // (`Endpoints::new`), so the caller is its one software owner from
+        // then on: no vector touches it. The controller only reads, and
+        // only the bytes of an armed IN packet, which the pipe does not
+        // write until its IN completes or the endpoint is parked (trait
+        // contract).
         unsafe { &mut (*EP1_IN_QUEUE.get()).0 }
     }
 
