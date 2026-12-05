@@ -273,6 +273,33 @@ fn the_serial_number_is_its_bytes_in_hex() {
 }
 
 #[test]
+fn a_serial_number_of_serial_max_bytes_is_taken_whole() {
+    let ep = FakeEndpoints::new(false);
+    let identity = Identity {
+        product: "osc-test",
+        serial: &[0xAB; SERIAL_MAX],
+        max_power_ma: 100,
+    };
+    let mut p = Pipe::new(ep.clone(), &identity);
+    step(&mut p, &ep, UsbEvent::BusReset);
+    let serial = control_read(&mut p, &ep, get_descriptor(3, 3, 255));
+    assert_eq!(serial[..2], [2 + 4 * SERIAL_MAX as u8, 3]);
+    let text: Vec<u8> = serial[2..].iter().step_by(2).copied().collect();
+    assert_eq!(text, b"ab".repeat(SERIAL_MAX));
+}
+
+#[test]
+#[should_panic(expected = "a serial number past SERIAL_MAX")]
+fn a_serial_number_past_serial_max_is_refused() {
+    let identity = Identity {
+        product: "osc-test",
+        serial: &[0; SERIAL_MAX + 1],
+        max_power_ma: 100,
+    };
+    let _ = Pipe::<FakeEndpoints>::new(FakeEndpoints::new(false), &identity);
+}
+
+#[test]
 fn a_full_speed_only_controller_stalls_the_qualifier() {
     let ep = FakeEndpoints::<false>::new(false);
     let identity = Identity {
