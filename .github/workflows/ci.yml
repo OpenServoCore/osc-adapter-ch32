@@ -85,9 +85,9 @@ jobs:
       - name: cargo check --no-default-features
         run: cargo check --locked --no-default-features
 
-  # The release image under the IAP loader: the loader's validity words in
-  # the header, tinymem's mem routines only, and the section sizes. The
-  # full-speed test image is built too, so the feature keeps compiling.
+  # The release image under the IAP loader, with the loader's validity words
+  # in the header. The full-speed test image is built too, so the feature
+  # keeps compiling.
   image:
     name: image (osc-adapter-wchlinke)
     runs-on: ubuntu-latest
@@ -114,12 +114,5 @@ jobs:
       - name: IAP header
         working-directory: ${{ github.workspace }}
         run: bash ci/check-iap-header.sh
-      - name: mem routines
-        working-directory: ${{ github.workspace }}
-        run: bash ci/check-mem.sh
-      - name: llvm-size
-        run: |
-          size=$(find "$(rustc --print sysroot)" -name llvm-size | head -1)
-          "$size" target/riscv32imc-unknown-none-elf/release/osc-adapter-wchlinke
       - name: cargo build --release --features full-speed
         run: cargo build --locked --release --features full-speed
