@@ -587,7 +587,7 @@ impl<P: Providers> HostBus<P> {
             inst.as_byte(),
         ]);
         let crc = osc_protocol::crc::checksum(&b[..end]);
-        tinyslice::put_le_bytes(&mut b[end..end + 2], crc.into());
+        b[end..end + 2].copy_from_slice(&crc.to_le_bytes());
         self.frame = frame;
         self.gate_tx(Plan::Osc(plan));
         Ok(())
@@ -637,7 +637,7 @@ impl<P: Providers> HostBus<P> {
             n1,
         ]);
         let crc = tb_framer::tb_crc(0xFFFF, &b[..end]);
-        tinyslice::put_le_bytes(&mut b[end..end + 2], crc.into());
+        b[end..end + 2].copy_from_slice(&crc.to_le_bytes());
         self.frame = frame;
         self.gate_tx(Plan::Tb(TbPlan { expect, window }));
         Ok(())

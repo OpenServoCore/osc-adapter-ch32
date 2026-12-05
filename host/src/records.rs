@@ -13,15 +13,13 @@ pub const MAX_RESPONSE: usize = 300;
 pub const REQUEST_BUFFER_LEN: usize = 2048;
 
 /// Where outbound records go (the USB IN queue, a test log, a simulated
-/// pipe). The server asks for a slot before it takes a request or an
-/// engine event, builds at most one record in it, and commits the record's
-/// length. A sink without a slot holds the server back, so no record is
-/// ever dropped.
+/// pipe). The server asks for room before it takes a request or an engine
+/// event and builds at most one record in it. A full sink holds the server
+/// back, so no record is ever dropped.
 pub trait RecordSink {
-    /// Returns room for one record, at least [`MAX_RESPONSE`] bytes, or
-    /// `None` while the sink is full.
-    fn slot(&mut self) -> Option<&mut [u8]>;
-    /// Queues the first `len` bytes of the slot last returned as one
-    /// record.
-    fn commit(&mut self, len: usize);
+    /// Hands room for one record, at least [`MAX_RESPONSE`] bytes, to
+    /// `build` and queues the first bytes of it, as many as `build` returns.
+    /// A return of 0 queues nothing. Returns false, without calling
+    /// `build`, while the sink is full.
+    fn record(&mut self, build: impl FnOnce(&mut [u8]) -> usize) -> bool;
 }

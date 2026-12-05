@@ -266,10 +266,11 @@ impl Info {
     /// Writes the INFO result to the front of `dst` and returns its length,
     /// [`INFO_LEN`].
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics when `dst` is shorter than [`INFO_LEN`].
-    pub fn write(&self, dst: &mut [u8]) -> usize {
+    /// [`Error::DoesNotFit`] when `dst` is shorter than [`INFO_LEN`].
+    pub fn write(&self, dst: &mut [u8]) -> Result<usize, Error> {
+        let dst = dst.first_chunk_mut::<INFO_LEN>().ok_or(Error::DoesNotFit)?;
         let mut w = Writer(dst, 0);
         w.u16(self.features);
         w.u32(self.ticks_per_us);
@@ -293,15 +294,12 @@ impl Info {
         ] {
             w.u32(v);
         }
-        w.1
+        Ok(w.1)
     }
 
     /// Reads an INFO result. Returns `None` unless `src` is exactly one.
     pub fn parse(src: &[u8]) -> Option<Self> {
-        if src.len() != INFO_LEN {
-            return None;
-        }
-        let mut r = Reader(src, 0);
+        let mut r = Reader(<&[u8; INFO_LEN]>::try_from(src).ok()?, 0);
         Some(Self {
             features: r.u16(),
             ticks_per_us: r.u32(),
@@ -353,10 +351,13 @@ impl ExchangeResult {
     /// Writes the exchange result to the front of `dst` and returns its
     /// length, [`EXCHANGE_LEN`].
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics when `dst` is shorter than [`EXCHANGE_LEN`].
-    pub fn write(&self, dst: &mut [u8]) -> usize {
+    /// [`Error::DoesNotFit`] when `dst` is shorter than [`EXCHANGE_LEN`].
+    pub fn write(&self, dst: &mut [u8]) -> Result<usize, Error> {
+        let dst = dst
+            .first_chunk_mut::<EXCHANGE_LEN>()
+            .ok_or(Error::DoesNotFit)?;
         let (outcome, slot) = match self.outcome {
             Outcome::Sent => (OUTCOME_SENT, 0),
             Outcome::Complete => (OUTCOME_COMPLETE, 0),
@@ -374,16 +375,13 @@ impl ExchangeResult {
             0
         });
         w.u16(self.laps);
-        w.1
+        Ok(w.1)
     }
 
     /// Reads an exchange result. Returns `None` unless `src` is exactly one
     /// with a defined outcome.
     pub fn parse(src: &[u8]) -> Option<Self> {
-        if src.len() != EXCHANGE_LEN {
-            return None;
-        }
-        let mut r = Reader(src, 0);
+        let mut r = Reader(<&[u8; EXCHANGE_LEN]>::try_from(src).ok()?, 0);
         let outcome = r.u8();
         let slot = r.u8();
         let outcome = match outcome {
@@ -403,13 +401,30 @@ impl ExchangeResult {
     }
 }
 
-/// Seal a record whose body (after the header) is `body_len` bytes.
-fn sealed(dst: &mut [u8], kind: u8, seq: u16, body_len: usize) -> &[u8] {
-    let len = HEADER - 2 + body_len;
-    tinyslice::put_le_bytes(&mut dst[..2], len as u32);
-    dst[2] = kind;
-    tinyslice::put_le_bytes(&mut dst[3..5], seq.into());
-    &dst[..2 + len]
+/// A record or a result that does not fit in the room it is built in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// The record or the result is longer than its room.
+    DoesNotFit,
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Error::DoesNotFit => f.write_str("the record does not fit in its room"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+/// Writes the header of a record whose body (after the header) is
+/// `body_len` bytes.
+#[inline(always)]
+fn seal(head: &mut [u8; HEADER], kind: u8, seq: u16, body_len: usize) {
+    let [l0, l1] = ((HEADER - 2 + body_len) as u16).to_le_bytes();
+    let [s0, s1] = seq.to_le_bytes();
+    *head = [l0, l1, kind, s0, s1];
 }
 
 /// Builds a request record of `kind` on `seq` with `body` (link sec 3) at
@@ -417,12 +432,19 @@ fn sealed(dst: &mut [u8], kind: u8, seq: u16, body_len: usize) -> &[u8] {
 ///
 /// The body's layout per kind is in link sec 4 to 9.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics when `dst` is shorter than `HEADER + body.len()`.
-pub fn request<'a>(dst: &'a mut [u8], kind: u8, seq: u16, body: &[u8]) -> &'a [u8] {
-    dst[HEADER..HEADER + body.len()].copy_from_slice(body);
-    sealed(dst, kind, seq, body.len())
+/// [`Error::DoesNotFit`] when `dst` is shorter than `HEADER + body.len()`.
+pub fn request<'a>(dst: &'a mut [u8], kind: u8, seq: u16, body: &[u8]) -> Result<&'a [u8], Error> {
+    let rec = dst
+        .get_mut(..HEADER + body.len())
+        .ok_or(Error::DoesNotFit)?;
+    let (head, tail) = rec
+        .split_first_chunk_mut::<HEADER>()
+        .ok_or(Error::DoesNotFit)?;
+    tail.copy_from_slice(body);
+    seal(head, kind, seq, body.len());
+    Ok(rec)
 }
 
 /// Builds a DONE record on `seq` that echoes the request kind `req` (link
@@ -431,25 +453,68 @@ pub fn request<'a>(dst: &'a mut [u8], kind: u8, seq: u16, body: &[u8]) -> &'a [u
 /// `result` writes the kind's result into the slice it is handed and
 /// returns the result's length.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics when `dst` is too short for the record.
-pub fn done(dst: &mut [u8], seq: u16, req: u8, result: impl FnOnce(&mut [u8]) -> usize) -> &[u8] {
-    dst[HEADER] = req;
-    let n = result(&mut dst[HEADER + 1..]);
-    sealed(dst, DONE, seq, 1 + n)
+/// [`Error::DoesNotFit`] when `dst` is too short for the record, when
+/// `result` fails, or when it returns a length past its slice.
+pub fn done(
+    dst: &mut [u8],
+    seq: u16,
+    req: u8,
+    result: impl FnOnce(&mut [u8]) -> Result<usize, Error>,
+) -> Result<&[u8], Error> {
+    let (head, rest) = dst
+        .split_first_chunk_mut::<{ HEADER + 1 }>()
+        .ok_or(Error::DoesNotFit)?;
+    let n = result(rest)?;
+    if n > rest.len() {
+        return Err(Error::DoesNotFit);
+    }
+    let (h, k) = head
+        .split_first_chunk_mut::<HEADER>()
+        .ok_or(Error::DoesNotFit)?;
+    k[0] = req;
+    seal(h, DONE, seq, 1 + n);
+    dst.get(..HEADER + 1 + n).ok_or(Error::DoesNotFit)
 }
 
 /// Builds an ERROR record on `seq` that echoes the request kind `req` with
 /// `code` (link sec 3.2) and returns it, `len` included.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics when `dst` is shorter than 7 bytes.
-pub fn error(dst: &mut [u8], seq: u16, req: u8, code: u8) -> &[u8] {
-    dst[HEADER] = req;
-    dst[HEADER + 1] = code;
-    sealed(dst, ERROR, seq, 2)
+/// [`Error::DoesNotFit`] when `dst` is shorter than 7 bytes.
+pub fn error(dst: &mut [u8], seq: u16, req: u8, code: u8) -> Result<&[u8], Error> {
+    let rec = dst
+        .first_chunk_mut::<{ HEADER + 2 }>()
+        .ok_or(Error::DoesNotFit)?;
+    let (h, body) = rec
+        .split_first_chunk_mut::<HEADER>()
+        .ok_or(Error::DoesNotFit)?;
+    *body.first_chunk_mut::<2>().ok_or(Error::DoesNotFit)? = [req, code];
+    seal(h, ERROR, seq, 2);
+    Ok(&rec[..])
+}
+
+/// Builds a FRAME record of `F` fixed body bytes followed by `tail`.
+#[inline(always)]
+fn frame_of<'a, const F: usize>(
+    dst: &'a mut [u8],
+    seq: u16,
+    fields: [u8; F],
+    tail: (&[u8], &[u8]),
+) -> Result<&'a [u8], Error> {
+    let (a, b) = tail;
+    let n = a.len() + b.len();
+    let rec = dst.get_mut(..HEADER + F + n).ok_or(Error::DoesNotFit)?;
+    let (head, body) = rec
+        .split_first_chunk_mut::<HEADER>()
+        .ok_or(Error::DoesNotFit)?;
+    let (f, rest) = body.split_first_chunk_mut::<F>().ok_or(Error::DoesNotFit)?;
+    *f = fields;
+    tinyslice::copy_from_split(rest, a, b);
+    seal(head, FRAME, seq, F + n);
+    Ok(rec)
 }
 
 /// Builds a FRAME record, `slot(1) frame` (link sec 3.2), and returns it,
@@ -458,16 +523,16 @@ pub fn error(dst: &mut [u8], seq: u16, req: u8, code: u8) -> &[u8] {
 /// The frame arrives as two segments, such as the two halves of a ring
 /// buffer view, and the record holds them in order.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics when `dst` is too short for the record.
-pub fn frame<'a>(dst: &'a mut [u8], seq: u16, slot: u8, frame: (&[u8], &[u8])) -> &'a [u8] {
-    dst[HEADER] = slot;
-    let at = HEADER + 1;
-    let (a, b) = frame;
-    let n = a.len() + b.len();
-    tinyslice::copy_from_split(&mut dst[at..at + n], a, b);
-    sealed(dst, FRAME, seq, 1 + n)
+/// [`Error::DoesNotFit`] when `dst` is too short for the record.
+pub fn frame<'a>(
+    dst: &'a mut [u8],
+    seq: u16,
+    slot: u8,
+    frame: (&[u8], &[u8]),
+) -> Result<&'a [u8], Error> {
+    frame_of(dst, seq, [slot], frame)
 }
 
 /// Builds an osc FRAME record, `slot(1) id(1) inst(1) payload` (link sec
@@ -475,9 +540,9 @@ pub fn frame<'a>(dst: &'a mut [u8], seq: u16, slot: u8, frame: (&[u8], &[u8])) -
 ///
 /// The payload arrives as two segments, as in [`frame`].
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics when `dst` is too short for the record.
+/// [`Error::DoesNotFit`] when `dst` is too short for the record.
 pub fn osc_frame<'a>(
     dst: &'a mut [u8],
     seq: u16,
@@ -485,15 +550,8 @@ pub fn osc_frame<'a>(
     id: u8,
     inst: u8,
     payload: (&[u8], &[u8]),
-) -> &'a [u8] {
-    dst[HEADER] = slot;
-    dst[HEADER + 1] = id;
-    dst[HEADER + 2] = inst;
-    let at = HEADER + 3;
-    let (a, b) = payload;
-    let n = a.len() + b.len();
-    tinyslice::copy_from_split(&mut dst[at..at + n], a, b);
-    sealed(dst, FRAME, seq, 3 + n)
+) -> Result<&'a [u8], Error> {
+    frame_of(dst, seq, [slot, id, inst], payload)
 }
 
 /// Builds a tinyboot FRAME record, `slot(1) cmd(1) status(1) addr(3 LE)
@@ -502,9 +560,9 @@ pub fn osc_frame<'a>(
 /// The data arrives as two segments, as in [`frame`]. Only the low 24 bits
 /// of `addr` are sent.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics when `dst` is too short for the record.
+/// [`Error::DoesNotFit`] when `dst` is too short for the record.
 #[allow(clippy::too_many_arguments)]
 pub fn tb_frame<'a>(
     dst: &'a mut [u8],
@@ -515,14 +573,9 @@ pub fn tb_frame<'a>(
     addr: u32,
     flags: u8,
     data: (&[u8], &[u8]),
-) -> &'a [u8] {
+) -> Result<&'a [u8], Error> {
     let [a0, a1, a2, _] = addr.to_le_bytes();
-    dst[HEADER..HEADER + 7].copy_from_slice(&[slot, cmd, status, a0, a1, a2, flags]);
-    let at = HEADER + 7;
-    let (a, b) = data;
-    let n = a.len() + b.len();
-    tinyslice::copy_from_split(&mut dst[at..at + n], a, b);
-    sealed(dst, FRAME, seq, 7 + n)
+    frame_of(dst, seq, [slot, cmd, status, a0, a1, a2, flags], data)
 }
 
 /// Writes EDGE_DRAIN's result, `flags(1) now(4) fall_n(1) rise_n(1)
@@ -532,25 +585,34 @@ pub fn tb_frame<'a>(
 /// Edge ticks are the low 16 bits of the adapter tick, each list in capture
 /// order. `now` is the drain's 32-bit tick. `flags` bit 0 is `overflow`.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics when `dst` is too short for the result.
+/// [`Error::DoesNotFit`] when `dst` is too short for the result.
 pub fn write_edges(
     dst: &mut [u8],
     overflow: bool,
     now: u32,
     falls: &[u16],
     rises: &[u16],
-) -> usize {
-    let mut w = Writer(dst, 0);
-    w.u8(overflow as u8);
-    w.u32(now);
-    w.u8(falls.len() as u8);
-    w.u8(rises.len() as u8);
-    for &t in falls.iter().chain(rises) {
-        w.u16(t);
+) -> Result<usize, Error> {
+    let n = 7 + 2 * (falls.len() + rises.len());
+    let dst = dst.get_mut(..n).ok_or(Error::DoesNotFit)?;
+    let (head, ticks) = dst.split_first_chunk_mut::<7>().ok_or(Error::DoesNotFit)?;
+    let [n0, n1, n2, n3] = now.to_le_bytes();
+    *head = [
+        overflow as u8,
+        n0,
+        n1,
+        n2,
+        n3,
+        falls.len() as u8,
+        rises.len() as u8,
+    ];
+    let (pairs, _) = ticks.as_chunks_mut::<2>();
+    for (d, t) in pairs.iter_mut().zip(falls.iter().chain(rises)) {
+        *d = t.to_le_bytes();
     }
-    w.1
+    Ok(n)
 }
 
 /// One record split at its envelope, either direction (link sec 3).
@@ -586,7 +648,7 @@ impl<'a> Record<'a> {
         if src.len() < 2 {
             return Ok(None);
         }
-        let len = tinyslice::get_le_bytes(&src[..2]) as usize;
+        let len = u16::from_le_bytes([src[0], src[1]]) as usize;
         if len < HEADER - 2 {
             return Err(Malformed);
         }
@@ -595,7 +657,7 @@ impl<'a> Record<'a> {
         }
         let record = Self {
             kind: src[2],
-            seq: tinyslice::get_le_bytes(&src[3..5]) as u16,
+            seq: u16::from_le_bytes([src[3], src[4]]),
             body: &src[HEADER..2 + len],
         };
         Ok(Some((record, 2 + len)))
@@ -650,41 +712,53 @@ impl<'a> Response<'a> {
     }
 }
 
-struct Writer<'a>(&'a mut [u8], usize);
+/// Writes fields into a fixed array. Every field's offset is a constant
+/// once the calls are inlined, so no index is checked at run time.
+struct Writer<'a, const N: usize>(&'a mut [u8; N], usize);
 
-impl Writer<'_> {
-    fn le(&mut self, v: u32, n: usize) {
-        tinyslice::put_le_bytes(&mut self.0[self.1..self.1 + n], v);
-        self.1 += n;
+impl<const N: usize> Writer<'_, N> {
+    #[inline(always)]
+    fn put<const K: usize>(&mut self, v: [u8; K]) {
+        self.0[self.1..self.1 + K].copy_from_slice(&v);
+        self.1 += K;
     }
+    #[inline(always)]
     fn u8(&mut self, v: u8) {
-        self.le(v.into(), 1);
+        self.put([v]);
     }
+    #[inline(always)]
     fn u16(&mut self, v: u16) {
-        self.le(v.into(), 2);
+        self.put(v.to_le_bytes());
     }
+    #[inline(always)]
     fn u32(&mut self, v: u32) {
-        self.le(v, 4);
+        self.put(v.to_le_bytes());
     }
 }
 
-/// Reads a span whose length the caller checked.
-struct Reader<'a>(&'a [u8], usize);
+/// Reads fields from a fixed array, as [`Writer`] writes them.
+struct Reader<'a, const N: usize>(&'a [u8; N], usize);
 
-impl Reader<'_> {
-    fn le(&mut self, n: usize) -> u32 {
-        let v = tinyslice::get_le_bytes(&self.0[self.1..self.1 + n]);
-        self.1 += n;
+impl<const N: usize> Reader<'_, N> {
+    #[inline(always)]
+    fn get<const K: usize>(&mut self) -> [u8; K] {
+        let mut v = [0; K];
+        v.copy_from_slice(&self.0[self.1..self.1 + K]);
+        self.1 += K;
         v
     }
+    #[inline(always)]
     fn u8(&mut self) -> u8 {
-        self.le(1) as u8
+        let [v] = self.get();
+        v
     }
+    #[inline(always)]
     fn u16(&mut self) -> u16 {
-        self.le(2) as u16
+        u16::from_le_bytes(self.get())
     }
+    #[inline(always)]
     fn u32(&mut self) -> u32 {
-        self.le(4)
+        u32::from_le_bytes(self.get())
     }
 }
 
@@ -736,7 +810,7 @@ mod tests {
             },
         };
         let mut buf = [0u8; INFO_LEN];
-        assert_eq!(info.write(&mut buf), INFO_LEN);
+        assert_eq!(info.write(&mut buf), Ok(INFO_LEN));
         assert_eq!(Info::parse(&buf), Some(info));
         assert_eq!(Info::parse(&buf[1..]), None);
     }
@@ -752,7 +826,7 @@ mod tests {
             laps: 2,
         };
         let mut buf = [0u8; EXCHANGE_LEN];
-        assert_eq!(r.write(&mut buf), EXCHANGE_LEN);
+        assert_eq!(r.write(&mut buf), Ok(EXCHANGE_LEN));
         assert_eq!(buf[..2], [OUTCOME_TIMEOUT, 2]);
         assert_eq!(ExchangeResult::parse(&buf), Some(r));
     }
@@ -761,18 +835,19 @@ mod tests {
     fn responses_carry_the_envelope() {
         let mut buf = [0u8; 32];
         assert_eq!(
-            error(&mut buf, 0x1234, OSC_EXCHANGE, ERR_BUSY),
+            error(&mut buf, 0x1234, OSC_EXCHANGE, ERR_BUSY).unwrap(),
             [5, 0, ERROR, 0x34, 0x12, OSC_EXCHANGE, ERR_BUSY]
         );
         assert_eq!(
             done(&mut buf, 7, RAILS, |r| {
                 r[0] = 0b01;
-                1
-            }),
+                Ok(1)
+            })
+            .unwrap(),
             [5, 0, DONE, 7, 0, RAILS, 0b01]
         );
         assert_eq!(
-            osc_frame(&mut buf, 7, 0, 5, 0x80, (&[1, 2], &[3])),
+            osc_frame(&mut buf, 7, 0, 5, 0x80, (&[1, 2], &[3])).unwrap(),
             [9, 0, FRAME, 7, 0, 0, 5, 0x80, 1, 2, 3]
         );
     }
@@ -781,7 +856,7 @@ mod tests {
     fn tb_frame_lays_out_the_tinyboot_body() {
         let mut buf = [0u8; 32];
         assert_eq!(
-            tb_frame(&mut buf, 7, 1, 3, 2, 0x0008_0400, 0x80, (&[0xDE], &[0xAD])),
+            tb_frame(&mut buf, 7, 1, 3, 2, 0x0008_0400, 0x80, (&[0xDE], &[0xAD])).unwrap(),
             [
                 12, 0, FRAME, 7, 0, 1, 3, 2, 0x00, 0x04, 0x08, 0x80, 0xDE, 0xAD
             ]
@@ -824,7 +899,7 @@ mod tests {
         let mut buf = [0u8; 32];
         for (i, (kind, body)) in kinds.into_iter().enumerate() {
             let seq = 0x0100 + i as u16;
-            let bytes = request(&mut buf, kind, seq, body);
+            let bytes = request(&mut buf, kind, seq, body).unwrap();
             assert_eq!(bytes.len(), HEADER + body.len());
             assert_eq!(
                 bytes[..HEADER],
@@ -842,7 +917,7 @@ mod tests {
     #[test]
     fn every_response_kind_round_trips() {
         let mut buf = [0u8; 32];
-        let r = one(frame(&mut buf, 3, 4, (&[1, 2], &[3])));
+        let r = one(frame(&mut buf, 3, 4, (&[1, 2], &[3])).unwrap());
         assert_eq!((r.kind, r.seq), (FRAME, 3));
         assert_eq!(
             Response::parse(&r),
@@ -852,7 +927,7 @@ mod tests {
             })
         );
 
-        let r = one(osc_frame(&mut buf, 3, 0, 5, 0x80, (&[9], &[])));
+        let r = one(osc_frame(&mut buf, 3, 0, 5, 0x80, (&[9], &[])).unwrap());
         assert_eq!(
             Response::parse(&r),
             Some(Response::Frame {
@@ -861,16 +936,7 @@ mod tests {
             })
         );
 
-        let r = one(tb_frame(
-            &mut buf,
-            3,
-            1,
-            0x02,
-            0x01,
-            0x0012_3456,
-            0,
-            (&[], &[7]),
-        ));
+        let r = one(tb_frame(&mut buf, 3, 1, 0x02, 0x01, 0x0012_3456, 0, (&[], &[7])).unwrap());
         assert_eq!(
             Response::parse(&r),
             Some(Response::Frame {
@@ -887,14 +953,14 @@ mod tests {
             trailing: false,
             laps: 0,
         };
-        let r = one(done(&mut buf, 3, OSC_EXCHANGE, |dst| x.write(dst)));
+        let r = one(done(&mut buf, 3, OSC_EXCHANGE, |dst| x.write(dst)).unwrap());
         let Some(Response::Done { kind, result }) = Response::parse(&r) else {
             panic!("not a DONE: {r:?}");
         };
         assert_eq!(kind, OSC_EXCHANGE);
         assert_eq!(ExchangeResult::parse(result), Some(x));
 
-        let r = one(done(&mut buf, 3, ADAPTER_IAP, |_| 0));
+        let r = one(done(&mut buf, 3, ADAPTER_IAP, |_| Ok(0)).unwrap());
         assert_eq!(
             Response::parse(&r),
             Some(Response::Done {
@@ -903,7 +969,7 @@ mod tests {
             })
         );
 
-        let r = one(error(&mut buf, SEQ_NONE, KIND_NONE, ERR_FRAMING));
+        let r = one(error(&mut buf, SEQ_NONE, KIND_NONE, ERR_FRAMING).unwrap());
         assert_eq!(r.seq, SEQ_NONE);
         assert_eq!(
             Response::parse(&r),
@@ -917,7 +983,7 @@ mod tests {
     #[test]
     fn edges_lay_out_both_polarities() {
         let mut buf = [0u8; 16];
-        let n = write_edges(&mut buf, true, 0x0403_0201, &[0x1234], &[0x5678, 0x9ABC]);
+        let n = write_edges(&mut buf, true, 0x0403_0201, &[0x1234], &[0x5678, 0x9ABC]).unwrap();
         assert_eq!(
             buf[..n],
             [
@@ -927,12 +993,38 @@ mod tests {
     }
 
     #[test]
+    fn a_record_past_its_room_does_not_fit() {
+        let mut buf = [0u8; 12];
+        let fits = Err(Error::DoesNotFit);
+        assert_eq!(error(&mut buf[..6], 1, RAILS, ERR_BUSY), fits);
+        assert_eq!(done(&mut buf[..5], 1, RAILS, |_| Ok(0)), fits);
+        assert_eq!(done(&mut buf, 1, RAILS, |r| Ok(r.len() + 1)), fits);
+        assert_eq!(
+            done(&mut buf, 1, GET_INFO, |r| Info::default().write(r)),
+            fits
+        );
+        assert_eq!(request(&mut buf, GET_INFO, 1, &[0; 8]), fits);
+        let payload = (&[1, 2][..], &[3, 4, 5][..]);
+        assert_eq!(osc_frame(&mut buf, 1, 0, 5, 0x80, payload), fits);
+        let payload = (&[1, 2][..], &[3, 4][..]);
+        assert_eq!(
+            osc_frame(&mut buf, 1, 0, 5, 0x80, payload).map(<[u8]>::len),
+            Ok(12)
+        );
+        assert_eq!(
+            write_edges(&mut buf, false, 0, &[1, 2], &[3]),
+            Err(Error::DoesNotFit)
+        );
+        assert_eq!(write_edges(&mut buf, false, 0, &[1], &[2]), Ok(11));
+    }
+
+    #[test]
     fn a_record_splits_off_a_stream_only_when_whole() {
         let mut buf = [0u8; 32];
         let mut stream = [0u8; 32];
-        let a = error(&mut buf, 1, RAILS, ERR_UNSUPPORTED).len();
+        let a = error(&mut buf, 1, RAILS, ERR_UNSUPPORTED).unwrap().len();
         stream[..a].copy_from_slice(&buf[..a]);
-        let b = done(&mut buf, 2, GET_INFO, |_| 0).len();
+        let b = done(&mut buf, 2, GET_INFO, |_| Ok(0)).unwrap().len();
         stream[a..a + b].copy_from_slice(&buf[..b]);
 
         assert_eq!(Record::parse(&stream[..1]), Ok(None));

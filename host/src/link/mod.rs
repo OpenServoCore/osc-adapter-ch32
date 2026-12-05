@@ -3,7 +3,7 @@
 //! limits, which INFO reports (link sec 4.1).
 //! Depends on `engine`; the engine never depends on this.
 
-use osc_adapter_link::record::HEADER;
+use osc_adapter_link::record::{self, HEADER};
 
 use crate::engine::MAX_TB_PAYLOAD;
 
@@ -20,3 +20,10 @@ pub const WIRE_BURST_STREAM_MAX: usize = MAX_REQUEST - HEADER;
 /// Per-polarity entry cap on one edge drain (keeps the result inside the
 /// largest response).
 pub const DRAIN_MAX: usize = 64;
+
+/// Returns the length of a record built in a sink's room, or 0, which
+/// queues nothing, for a record that did not fit. Every record fits in
+/// [`MAX_RESPONSE`] bytes, so the 0 does not occur.
+fn built(record: Result<&[u8], record::Error>) -> usize {
+    record.map_or(0, <[u8]>::len)
+}

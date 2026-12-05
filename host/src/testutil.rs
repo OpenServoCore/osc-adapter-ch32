@@ -2,6 +2,7 @@
 //! (the drivers-crate mock spirit: cloneable `Rc` state companions, one
 //! clone moved into the engine).
 
+use std::boxed::Box;
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -495,12 +496,15 @@ struct EpState {
     /// A host that takes every IN packet: each `in_send` queues its
     /// `InComplete`.
     host_reads: Cell<bool>,
-    in_storage: UnsafeCell<InStorage>,
+    /// The address of the IN storage the pipe took, 0 before.
+    in_base: Cell<usize>,
+    /// The IN storage the pipe took, null before.
+    in_storage: Cell<*mut InStorage>,
     store: FakeStore,
     out: RefCell<OutState>,
-    /// The armed IN packet: its storage offset, its bytes when armed and
-    /// the toggle in the endpoint's register (DATA1 true).
-    armed: RefCell<Option<(usize, Vec<u8>, bool)>>,
+    /// The armed IN packet: its address, its bytes when armed and the
+    /// toggle in the endpoint's register (DATA1 true).
+    armed: RefCell<Option<(*const u8, Vec<u8>, bool)>>,
     /// Every IN packet the host took, as it read it at the IN's completion,
     /// and the toggle it came on.
     host_in: RefCell<Vec<(Vec<u8>, bool)>>,
@@ -525,6 +529,17 @@ struct EpState {
     address_held: Cell<Option<u8>>,
 }
 
+impl Drop for EpState {
+    fn drop(&mut self) {
+        let storage = self.in_storage.get();
+        if !storage.is_null() {
+            // SAFETY: from `Box::into_raw` in `in_storage`, freed once, after
+            // the pipe that holds it is gone with the last clone.
+            drop(unsafe { Box::from_raw(storage) });
+        }
+    }
+}
+
 /// USB controller the test plays the host on: it queues the events, the
 /// pipe's calls land in a log. `HS` is its
 /// [`HIGH_SPEED_CAPABLE`](traits::Endpoints::HIGH_SPEED_CAPABLE).
@@ -538,7 +553,8 @@ impl<const HS: bool> FakeEndpoints<HS> {
             log: RefCell::new(Vec::new()),
             high_speed: Cell::new(high_speed),
             host_reads: Cell::new(false),
-            in_storage: UnsafeCell::new(InStorage([0; IN_QUEUE_LEN])),
+            in_base: Cell::new(0),
+            in_storage: Cell::new(core::ptr::null_mut()),
             store: FakeStore::new(),
             out: RefCell::new(OutState::default()),
             armed: RefCell::new(None),
@@ -595,11 +611,11 @@ impl<const HS: bool> FakeEndpoints<HS> {
     /// The host takes the armed IN packet, if any.
     fn host_takes_armed(&self) {
         if let Some((at, bytes, data1)) = self.0.armed.borrow_mut().take() {
-            assert_eq!(
-                self.in_bytes()[at..at + bytes.len()],
-                bytes[..],
-                "the bytes of the packet in flight changed"
-            );
+            // SAFETY: the pipe armed these bytes of its IN storage, which
+            // lives for the rest of the program, and writes them only after
+            // the IN completes.
+            let now = unsafe { core::slice::from_raw_parts(at, bytes.len()) };
+            assert_eq!(now, &bytes[..], "the bytes of the packet in flight changed");
             self.0.host_in.borrow_mut().push((bytes, data1));
         }
     }
@@ -738,12 +754,6 @@ impl<const HS: bool> FakeEndpoints<HS> {
         self.0.armed.borrow().is_some()
     }
 
-    fn in_bytes(&self) -> &[u8; IN_QUEUE_LEN] {
-        // SAFETY: test-only, single-threaded; no `storage()` slice is live
-        // while the fake itself reads the storage.
-        unsafe { &(*self.0.in_storage.get()).0 }
-    }
-
     /// The storage offset and length of each bulk IN packet armed since
     /// the last clear.
     pub fn in_spans(&self) -> Vec<(usize, usize)> {
@@ -867,10 +877,19 @@ impl<const HS: bool> traits::Endpoints for FakeEndpoints<HS> {
         self.0.bulk_open.set(false);
         self.push(EpOp::CloseBulk);
     }
-    fn in_storage(&mut self) -> &mut [u8] {
-        // SAFETY: test-only aliasing; the fake reads the IN storage only
-        // while no returned slice is live.
-        unsafe { &mut (*self.0.in_storage.get()).0 }
+    unsafe fn in_storage(&mut self) -> &'static mut [u8; IN_QUEUE_LEN] {
+        assert_eq!(
+            self.0.in_base.get(),
+            0,
+            "the pipe takes the IN storage once"
+        );
+        let storage = Box::into_raw(Box::new(InStorage([0; IN_QUEUE_LEN])));
+        self.0.in_storage.set(storage);
+        // SAFETY: fresh from `Box::into_raw`, freed only when the last clone
+        // of this state drops, after the pipe.
+        let storage = unsafe { &mut (*storage).0 };
+        self.0.in_base.set(storage.as_ptr().addr());
+        storage
     }
     fn move_request(&mut self, from: Range<usize>, to: usize) {
         assert!(
@@ -883,7 +902,12 @@ impl<const HS: bool> traits::Endpoints for FakeEndpoints<HS> {
         let bytes = self.0.store.read(from);
         self.0.store.write(to, &bytes);
     }
-    fn in_send(&mut self, offset: usize, len: usize, data1: bool) {
+    fn in_send(&mut self, packet: *const u8, len: usize, data1: bool) {
+        let offset = packet.addr().wrapping_sub(self.0.in_base.get());
+        assert!(
+            offset + len <= IN_QUEUE_LEN,
+            "an IN packet past the storage"
+        );
         let mps = if self.0.high_speed.get() { 512 } else { 64 };
         assert!(self.0.bulk_open.get(), "an IN packet on a closed bulk pair");
         assert!(len <= mps, "a packet of {len} bytes at {mps}");
@@ -892,8 +916,10 @@ impl<const HS: bool> traits::Endpoints for FakeEndpoints<HS> {
             self.0.armed.borrow().is_none(),
             "a packet already in flight"
         );
-        let bytes = self.in_bytes()[offset..offset + len].to_vec();
-        *self.0.armed.borrow_mut() = Some((offset, bytes.clone(), data1));
+        // SAFETY: the packet lies in the IN storage, checked above, which
+        // lives for the rest of the program.
+        let bytes = unsafe { core::slice::from_raw_parts(packet, len) }.to_vec();
+        *self.0.armed.borrow_mut() = Some((packet, bytes.clone(), data1));
         self.push(EpOp::InSend {
             offset,
             bytes,
@@ -1116,23 +1142,21 @@ pub mod link {
     };
     use crate::pipe::REQUEST_BUFFER_LEN;
 
-    /// A sink that always has a slot: every record in a list.
+    /// A sink that always has room: every record in a list.
     #[derive(Default)]
     pub struct Sink {
         pub records: Vec<Vec<u8>>,
-        slot: Vec<u8>,
     }
 
     impl RecordSink for Sink {
-        fn slot(&mut self) -> Option<&mut [u8]> {
-            // Stale bytes in every slot: a builder must write what it sends.
-            self.slot.clear();
-            self.slot.resize(MAX_RESPONSE, 0xA5);
-            Some(&mut self.slot)
-        }
-
-        fn commit(&mut self, len: usize) {
-            self.records.push(self.slot[..len].to_vec());
+        fn record(&mut self, build: impl FnOnce(&mut [u8]) -> usize) -> bool {
+            // Stale bytes in the room: a builder must write what it sends.
+            let mut room = [0xA5; MAX_RESPONSE];
+            let n = build(&mut room);
+            if n > 0 {
+                self.records.push(room[..n].to_vec());
+            }
+            true
         }
     }
 

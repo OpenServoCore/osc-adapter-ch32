@@ -12,6 +12,8 @@ use core::ops::Range;
 
 use osc_servo_abi::baud::BaudRate;
 
+use crate::pipe::IN_QUEUE_LEN;
+
 #[cfg(feature = "bench")]
 use crate::link::DRAIN_MAX;
 
@@ -218,8 +220,9 @@ pub enum UsbEvent {
 ///   [`finish`](Endpoints::finish).
 /// - Buffers. The provider owns every buffer the controller reads or
 ///   writes: endpoint 0's, the IN storage and the request buffer. The
-///   driver names a bulk packet by its offset in the IN storage or the
-///   request buffer, a multiple of [`PACKET_ALIGN`](Endpoints::PACKET_ALIGN).
+///   driver names a bulk IN packet by its address in the IN storage and an
+///   OUT packet by its offset in the request buffer, each a multiple of
+///   [`PACKET_ALIGN`](Endpoints::PACKET_ALIGN).
 /// - Packet memory. A controller that sends and receives only from memory
 ///   of its own still works on the driver's buffers in RAM, so its provider
 ///   copies each way. It copies an OUT packet into the request buffer at
@@ -235,10 +238,11 @@ pub trait Endpoints {
     /// runs at full speed. A controller that cannot has DEVICE_QUALIFIER
     /// stalled (USB 2.0 sec 9.6.2).
     const HIGH_SPEED_CAPABLE: bool;
-    /// The alignment, a power of two, of every bulk packet's offset the
-    /// driver passes ([`in_send`](Self::in_send),
+    /// The alignment, a power of two, of every bulk packet the driver
+    /// passes ([`in_send`](Self::in_send),
     /// [`out_accept`](Self::out_accept), [`out_park`](Self::out_park)) and
-    /// of the storage the offsets index.
+    /// of the buffers they lie in. It divides
+    /// [`IN_ALIGN`](crate::pipe::IN_ALIGN).
     const PACKET_ALIGN: usize;
 
     /// Takes the next controller event. A flag that needs no driver action
@@ -284,11 +288,17 @@ pub trait Endpoints {
     fn open_bulk(&mut self, mps: usize);
     /// Disables the bulk pair and parks both directions on NAK.
     fn close_bulk(&mut self);
-    /// Returns the IN storage of [`IN_QUEUE_LEN`](crate::pipe::IN_QUEUE_LEN)
-    /// bytes, aligned to [`PACKET_ALIGN`](Self::PACKET_ALIGN). The bytes of
-    /// an armed IN packet are not written
-    /// until its IN completes or the endpoint is parked.
-    fn in_storage(&mut self) -> &mut [u8];
+    /// Returns the IN storage of [`IN_QUEUE_LEN`] bytes, aligned to
+    /// [`PACKET_ALIGN`](Self::PACKET_ALIGN). The pipe calls it once, when
+    /// it is made, and keeps the storage for the rest of the program. The
+    /// bytes of an armed IN packet are not written until its IN completes
+    /// or the endpoint is parked.
+    ///
+    /// # Safety
+    ///
+    /// The caller calls it at most once for the program. A second call
+    /// gives a second `&mut` to the same storage.
+    unsafe fn in_storage(&mut self) -> &'static mut [u8; IN_QUEUE_LEN];
     /// Copies the bytes at `from` of the request buffer to `to`, as
     /// `slice::copy_within` does, and makes no reference to the buffer. The
     /// buffer is [`REQUEST_BUFFER_LEN`](crate::pipe::REQUEST_BUFFER_LEN)
@@ -301,10 +311,11 @@ pub trait Endpoints {
     ///
     /// Panics if either span reaches past the buffer.
     fn move_request(&mut self, from: Range<usize>, to: usize);
-    /// Arms the `len` bytes of the IN storage at `offset` on the given
+    /// Arms the `len` bytes of the IN storage at `packet` on the given
     /// toggle: the endpoint's DMA address, then the length, then ACK.
-    /// `offset` is a multiple of [`PACKET_ALIGN`](Self::PACKET_ALIGN).
-    fn in_send(&mut self, offset: usize, len: usize, data1: bool);
+    /// `packet` points into the IN storage and is a multiple of
+    /// [`PACKET_ALIGN`](Self::PACKET_ALIGN).
+    fn in_send(&mut self, packet: *const u8, len: usize, data1: bool);
     /// Parks the bulk IN endpoint on NAK.
     fn in_nak(&mut self);
     /// Sets the bulk IN endpoint's toggle to DATA0 and leaves its response

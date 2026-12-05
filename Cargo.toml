@@ -9,6 +9,7 @@ license      = "MIT OR Apache-2.0"
 repository   = "https://github.com/OpenServoCore/osc-host-ch32"
 
 [workspace.dependencies]
+dma-buffers      = { git = "https://github.com/OpenServoCore/dma-buffers", branch = "main" }
 osc-adapter-link = { path = "link" }
 osc-protocol     = { git = "https://github.com/OpenServoCore/osc-protocol", branch = "main" }
 osc-servo-abi    = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }

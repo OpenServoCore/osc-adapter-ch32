@@ -21,13 +21,13 @@ mod tests;
 
 pub use crate::records::REQUEST_BUFFER_LEN;
 pub use control::{EP0_MPS, Identity, SERIAL_MAX};
-pub use in_queue::{IN_QUEUE_LEN, InSink};
+pub use in_queue::{IN_ALIGN, IN_QUEUE_LEN, InSink};
 
 use core::ops::Range;
 
 use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
 
-use crate::records::MAX_REQUEST;
+use crate::records::{MAX_REQUEST, MAX_RESPONSE};
 use crate::traits::{Endpoints, UsbEvent};
 
 use control::{BULK_MPS_FS, BULK_MPS_HS, Control, Ep0, MS_VENDOR_CODE};
@@ -82,13 +82,16 @@ impl<E: Endpoints> Pipe<E> {
     ///
     /// Panics if `identity` asks for more than 500 mA, or its serial number
     /// is longer than [`SERIAL_MAX`] bytes.
-    pub fn new(ep: E, identity: &Identity) -> Self {
+    pub fn new(mut ep: E, identity: &Identity) -> Self {
         const {
-            assert!(E::PACKET_ALIGN.is_power_of_two() && E::PACKET_ALIGN <= IN_QUEUE_LEN);
+            assert!(E::PACKET_ALIGN.is_power_of_two() && IN_ALIGN.is_multiple_of(E::PACKET_ALIGN));
             // The start of a request (shorter than a whole one), the pad
             // ahead of it and one high-speed packet fit from the base.
             assert!(MAX_REQUEST - 1 + (E::PACKET_ALIGN - 1) + BULK_MPS_HS <= REQUEST_BUFFER_LEN);
         }
+        // SAFETY: a pipe makes this one call and keeps the storage, and a
+        // program makes one pipe.
+        let queue = InQueue::new(unsafe { ep.in_storage() });
         Self {
             ep,
             ctl: Control::new(identity),
@@ -98,7 +101,7 @@ impl<E: Endpoints> Pipe<E> {
             rx_tog: false,
             out: OutBuffer::new(),
             new_session: false,
-            queue: InQueue::new(),
+            queue,
             zlp_owed: false,
         }
     }
@@ -142,11 +145,10 @@ impl<E: Endpoints> Pipe<E> {
         }
         let mut sink = InSink {
             queue: &mut self.queue,
-            storage: self.ep.in_storage(),
         };
         let (taken, held) = f(self.out.unparsed(), &mut sink);
         self.out.take(taken, held);
-        if !self.out.drained() && !self.queue.has_slot() {
+        if !self.out.drained() && !self.queue.can_reserve(MAX_RESPONSE) {
             return taken > 0;
         }
         self.try_accept() || taken > 0
@@ -169,14 +171,13 @@ impl<E: Endpoints> Pipe<E> {
     pub fn sink(&mut self) -> InSink<'_> {
         InSink {
             queue: &mut self.queue,
-            storage: self.ep.in_storage(),
         }
     }
 
     /// Returns true when the IN endpoint is free and a packet is due:
     /// queued bytes, or the zero-length packet that closes a burst.
     pub fn can_send(&self) -> bool {
-        self.tx_ready() && (self.queue.has_unsent() || self.zlp_owed)
+        self.tx_ready() && (!self.queue.is_empty() || self.zlp_owed)
     }
 
     /// Arms one IN packet off the queue. Called only when
@@ -184,10 +185,10 @@ impl<E: Endpoints> Pipe<E> {
     pub fn send_packet(&mut self) {
         debug_assert!(self.tx_ready());
         let mps = self.mps();
-        let (at, n) = self.queue.take_packet(mps, E::PACKET_ALIGN);
-        self.ep.in_send(at, n, self.tx_tog);
+        let packet = self.queue.take(mps);
+        self.ep.in_send(packet.as_ptr(), packet.len(), self.tx_tog);
         self.tx_busy = true;
-        self.zlp_owed = owes_zlp(n, mps, !self.queue.has_unsent());
+        self.zlp_owed = owes_zlp(packet.len(), mps, self.queue.is_empty());
     }
 
     /// Sends what the queue holds (the DONE of the loader request among it)
@@ -199,7 +200,7 @@ impl<E: Endpoints> Pipe<E> {
         while now().wrapping_sub(start) < bound {
             self.poll();
             if self.tx_ready() {
-                if !self.queue.has_unsent() && !self.zlp_owed {
+                if self.queue.is_empty() && !self.zlp_owed {
                     return;
                 }
                 self.send_packet();
@@ -257,9 +258,9 @@ impl<E: Endpoints> Pipe<E> {
 
         let req_type = setup[0];
         let request = setup[1];
-        let value = tinyslice::get_le_bytes(&setup[2..4]) as u16;
-        let index = tinyslice::get_le_bytes(&setup[4..6]) as u16;
-        let length = tinyslice::get_le_bytes(&setup[6..8]) as usize;
+        let value = u16::from_le_bytes([setup[2], setup[3]]);
+        let index = u16::from_le_bytes([setup[4], setup[5]]);
+        let length = u16::from_le_bytes([setup[6], setup[7]]) as usize;
 
         // A SETUP mid-transfer aborts the old one (control-pipe law).
         self.ctl.state = Ep0::Idle;
@@ -392,7 +393,7 @@ impl<E: Endpoints> Pipe<E> {
                 self.tx_tog = !self.tx_tog;
                 self.ep.in_nak();
                 self.tx_busy = false;
-                self.queue.on_sent();
+                self.queue.release();
             }
             _ => {}
         }
