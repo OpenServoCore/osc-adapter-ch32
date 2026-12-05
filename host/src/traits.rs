@@ -10,6 +10,7 @@
 
 use core::ops::Range;
 
+use dma_buffers::ring::{Ring, RingArray};
 use osc_servo_abi::baud::BaudRate;
 
 use crate::pipe::IN_QUEUE_LEN;
@@ -23,19 +24,26 @@ use crate::link::DRAIN_MAX;
 /// host's own TX (the provider mutes its receiver, the framer assumes it);
 /// a mark is published only after its byte has landed, so a reader that
 /// loads `marked` before `written` never sees a mark past `written`. Both
-/// lengths are powers of two; the byte ring exceeds the largest legal
-/// frame (258) with polling margin.
+/// lengths are powers of two, which [`RingArray`] checks at build time. The
+/// byte ring exceeds the largest legal frame (258) with polling margin.
 ///
 /// A port places every received break in the byte stream exactly, to the
 /// byte (protocol sec 3.4, sec 7). A receiver that reports a break only as
 /// an event, with no position in the stream, cannot provide this trait.
 pub trait RxRing {
-    fn bytes(&self) -> &[u8];
+    /// The byte ring's storage type, such as `[u8; 1024]`.
+    type Bytes: RingArray<Item = u8>;
+    /// The mark ring's storage type, such as `[u32; 256]`.
+    type Marks: RingArray<Item = u32>;
+    fn bytes(&self) -> Ring<Self::Bytes>;
     /// Bytes ever received, wrapping; the low bits index where the next
     /// one lands. A running count, so a consumer that falls a whole ring
-    /// behind sees a lap instead of an empty ring.
+    /// behind sees a lap instead of an empty ring. A provider whose DMA
+    /// writes the ring folds the DMA position with
+    /// [`WriteCount::update`](dma_buffers::ring::WriteCount::update), so no
+    /// read of the bytes moves ahead of the read of the position.
     fn written(&self) -> u32;
-    fn marks(&self) -> &[u32];
+    fn marks(&self) -> Ring<Self::Marks>;
     /// Marks ever published, wrapping, indexed like [`written`](Self::written).
     fn marked(&self) -> u32;
 }

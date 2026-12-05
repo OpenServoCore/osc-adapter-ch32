@@ -19,6 +19,5 @@ bench = []
 dma-buffers.workspace = true
 heapless = { version = "0.9", default-features = false }
 osc-adapter-link.workspace = true
-osc-protocol.workspace = true
+osc-protocol = { workspace = true, features = ["dma-buffers"] }
 osc-servo-abi.workspace = true
-tinyslice.workspace = true

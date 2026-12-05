@@ -1101,7 +1101,7 @@ fn expect_tb_frame<const T: u32>(r: &mut Rig<T>) -> (u8, u8, u8, u32, u8, Vec<u8
             addr,
             flags,
             data,
-        }) => (slot, cmd, status, addr, flags, data.bytes().collect()),
+        }) => (slot, cmd, status, addr, flags, data.iter().collect()),
         other => panic!("expected TbFrame, got {other:?}"),
     }
 }

@@ -214,14 +214,7 @@ impl LinkServer {
                 payload,
             }) => {
                 let seq = self.active.map_or(SEQ_NONE, |a| a.seq);
-                rec::osc_frame(
-                    out,
-                    seq,
-                    slot,
-                    id.as_byte(),
-                    inst.as_byte(),
-                    payload.segments(),
-                )
+                rec::osc_frame(out, seq, slot, id.as_byte(), inst.as_byte(), payload)
             }
             Some(Event::TbFrame {
                 slot,
@@ -232,7 +225,7 @@ impl LinkServer {
                 data,
             }) => {
                 let seq = self.active.map_or(SEQ_NONE, |a| a.seq);
-                rec::tb_frame(out, seq, slot, cmd, status, addr, flags, data.segments())
+                rec::tb_frame(out, seq, slot, cmd, status, addr, flags, data)
             }
             Some(Event::Done(t)) => {
                 let a = self.take_active();

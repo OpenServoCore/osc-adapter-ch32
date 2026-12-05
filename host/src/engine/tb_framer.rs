@@ -6,9 +6,7 @@
 //! bounds a false claim, and the CRC verdict is the only accept authority.
 //! A failed claim gives up one byte only: a real frame may start inside it.
 
-use osc_protocol::FrameBytes;
-
-use super::framer::payload_view;
+use dma_buffers::ring::{Reader, Region, Ring, RingArray};
 
 pub const SYNC: [u8; 2] = [0xAA, 0x55];
 /// `AA 55 cmd status addr(3) flags len(2)`.
@@ -32,30 +30,27 @@ pub fn tb_crc(mut crc: u16, bytes: &[u8]) -> u16 {
     crc
 }
 
-/// One CRC-clean, non-request frame view over the ring. `data_pos` names
-/// the data's ring index so a caller can re-materialize the view after the
-/// borrow ends, as [`Frame::payload_pos`](super::framer::Frame::payload_pos).
+/// One CRC-clean, non-request frame view over the ring.
 #[derive(Debug)]
-pub struct TbFrame<'a> {
+pub struct TbFrame {
     pub cmd: u8,
     pub status: u8,
     pub addr: u32,
     pub flags: u8,
-    pub data: FrameBytes<'a>,
-    pub data_pos: usize,
+    pub data: Region<'static, u8>,
 }
 
 /// Outcome of one [`TbFramer::step`]; callers loop until `Idle` or
 /// `Partial`.
 #[derive(Debug)]
-pub enum TbStep<'a> {
+pub enum TbStep {
     /// No unconsumed bytes.
     Idle,
     /// Unconsumed bytes wait for a frame's remainder or a sync's second
     /// byte. Whether either ever lands is the engine's deadline.
     Partial,
     /// One frame consumed.
-    Frame(TbFrame<'a>),
+    Frame(TbFrame),
     /// `n` ring bytes consumed that held no frame.
     Garble(u16),
     /// `n` whole rings landed unread: the walk resumes at the same ring
@@ -63,46 +58,44 @@ pub enum TbStep<'a> {
     Lapped(u16),
 }
 
-/// The walker: a cursor (`anchor`) on the
+/// The walker over a byte ring `A`. It holds one reader on the
 /// [`RxRing::written`](crate::traits::RxRing::written) count.
-#[derive(Default)]
-pub struct TbFramer {
-    anchor: u32,
+pub struct TbFramer<A: RingArray<Item = u8>> {
+    rx: Reader<A>,
 }
 
-impl TbFramer {
-    pub fn new() -> Self {
-        Self::default()
+impl<A: RingArray<Item = u8>> TbFramer<A> {
+    pub const fn new() -> Self {
+        Self { rx: Reader::new(0) }
     }
 
     /// Jump to `written`, discarding anything unconsumed. Called only when
     /// the bus is provably quiet (before a TX window opens).
     pub fn resync(&mut self, written: u32) {
-        self.anchor = written;
+        self.rx.set_pos(written);
     }
 
     /// Ring content no verdict has consumed.
     pub fn unresolved(&self, written: u32) -> u16 {
-        u16::try_from(written.wrapping_sub(self.anchor)).unwrap_or(u16::MAX)
+        u16::try_from(written.wrapping_sub(self.rx.pos())).unwrap_or(u16::MAX)
     }
 
-    /// Walk one step. The ring length must be a power of two. `max_data`:
-    /// frames whose len exceeds it are false syncs (link sec 7.1).
-    pub fn step<'a>(&mut self, ring: &'a [u8], written: u32, max_data: u16) -> TbStep<'a> {
-        debug_assert!(ring.len().is_power_of_two());
-        let unread = written.wrapping_sub(self.anchor);
-        let laps = unread / ring.len() as u32;
-        if laps > 0 {
-            self.anchor = self.anchor.wrapping_add(laps * ring.len() as u32);
-            return TbStep::Lapped(u16::try_from(laps).unwrap_or(u16::MAX));
-        }
+    /// Walk one step. `max_data`: frames whose len exceeds it are false
+    /// syncs (link sec 7.1).
+    pub fn step(&mut self, ring: Ring<A>, written: u32, max_data: u16) -> TbStep {
+        let unread = match self.rx.unread(written) {
+            Ok(n) => n,
+            Err(_) => {
+                let laps = self.rx.skip_laps(written);
+                return TbStep::Lapped(u16::try_from(laps).unwrap_or(u16::MAX));
+            }
+        };
         if unread == 0 {
             return TbStep::Idle;
         }
-        let mask = ring.len() - 1;
-        let at = self.anchor as usize & mask;
+        let at = self.rx.pos() as usize;
         let unread = unread as usize;
-        let byte = |i: usize| ring[(at + i) & mask];
+        let byte = |i: usize| ring.at(at + i);
 
         let skip = (0..unread)
             .find(|&i| byte(i) == SYNC[0] && (i + 1 == unread || byte(i + 1) == SYNC[1]))
@@ -115,45 +108,50 @@ impl TbFramer {
             return TbStep::Partial;
         }
 
-        let len = u16::from_le_bytes(tinyslice::ring_array(ring, at + 8)) as usize;
+        let len = u16::from_le_bytes(ring.array(at + 8)) as usize;
         let footprint = OVERHEAD + len;
-        if len > max_data as usize || footprint > ring.len() {
+        if len > max_data as usize || footprint > A::LEN {
             return self.consume(1);
         }
         if unread < footprint {
             return TbStep::Partial;
         }
         let crc = ring_crc(ring, at, HEADER + len);
-        if crc != u16::from_le_bytes(tinyslice::ring_array(ring, at + HEADER + len)) {
+        if crc != u16::from_le_bytes(ring.array(at + HEADER + len)) {
             return self.consume(1);
         }
         let status = byte(3);
         if status == STATUS_REQUEST {
             return self.consume(footprint);
         }
-        let data_pos = (at + HEADER) & mask;
-        self.anchor = self.anchor.wrapping_add(footprint as u32);
+        let [a0, a1, a2] = ring.array(at + 4);
+        let data = ring.region(at + HEADER, len);
+        self.rx.advance(footprint as u32);
         TbStep::Frame(TbFrame {
             cmd: byte(2),
             status,
-            addr: tinyslice::get_le_bytes(&tinyslice::ring_array::<3>(ring, at + 4)),
+            addr: u32::from_le_bytes([a0, a1, a2, 0]),
             flags: byte(7),
-            data: payload_view(ring, data_pos, len),
-            data_pos,
+            data,
         })
     }
 
-    fn consume(&mut self, n: usize) -> TbStep<'static> {
-        self.anchor = self.anchor.wrapping_add(n as u32);
+    fn consume(&mut self, n: usize) -> TbStep {
+        self.rx.advance(n as u32);
         TbStep::Garble(u16::try_from(n).unwrap_or(u16::MAX))
     }
 }
 
+impl<A: RingArray<Item = u8>> Default for TbFramer<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// tinyboot CRC over a possibly-wrapped ring span.
-fn ring_crc(ring: &[u8], start: usize, n: usize) -> u16 {
-    let head = n.min(ring.len() - start);
-    let crc = tb_crc(0xFFFF, &ring[start..start + head]);
-    tb_crc(crc, &ring[..n - head])
+fn ring_crc<A: RingArray<Item = u8>>(ring: Ring<A>, start: usize, n: usize) -> u16 {
+    let (head, tail) = ring.region(start, n).segments();
+    tb_crc(tb_crc(0xFFFF, head), tail)
 }
 
 #[cfg(test)]
@@ -162,29 +160,50 @@ mod tests {
 
     const MAX: u16 = 32;
 
-    /// A 64-byte test ring with a running write count.
+    type Bytes = [u8; 64];
+    type TbFramer = super::TbFramer<Bytes>;
+
+    /// A 64-byte test ring with a running write count. It frees its storage
+    /// when it drops, after every view a test makes.
     struct Ring {
-        buf: [u8; 64],
+        buf: *mut Bytes,
         written: u32,
+    }
+
+    impl Drop for Ring {
+        fn drop(&mut self) {
+            // SAFETY: from `Box::into_raw` in `new`, freed once.
+            drop(unsafe { std::boxed::Box::from_raw(self.buf) });
+        }
     }
 
     impl Ring {
         fn new() -> Self {
             Ring {
-                buf: [0xFF; 64],
+                buf: std::boxed::Box::into_raw(std::boxed::Box::new([0xFF; 64])),
                 written: 0,
             }
         }
 
         fn feed(&mut self, bytes: &[u8]) {
             for &b in bytes {
-                self.buf[self.written as usize & 63] = b;
+                // SAFETY: the storage lives as long as this ring, and only
+                // this ring writes it, never while a view reads it.
+                unsafe { (*self.buf)[self.written as usize & 63] = b };
                 self.written += 1;
             }
         }
 
-        fn step(&self, f: &mut TbFramer) -> TbStep<'_> {
-            f.step(&self.buf, self.written, MAX)
+        fn step(&self, f: &mut TbFramer) -> TbStep {
+            // SAFETY: the storage outlives every view a test makes, and is
+            // not written while the step reads it.
+            let ring = unsafe { dma_buffers::ring::Ring::from_ptr(self.buf) };
+            f.step(ring, self.written, MAX)
+        }
+
+        /// The ring index a region starts at.
+        fn index(&self, r: &Region<'_, u8>) -> usize {
+            r.segments().0.as_ptr().addr() - self.buf.addr()
         }
     }
 
@@ -219,7 +238,7 @@ mod tests {
         tb_frame(cmd, 1, 0x0012_3456, 0x80, data)
     }
 
-    fn expect_frame<'a>(step: TbStep<'a>) -> TbFrame<'a> {
+    fn expect_frame(step: TbStep) -> TbFrame {
         match step {
             TbStep::Frame(f) => f,
             other => panic!("expected Frame, got {other:?}"),
@@ -257,8 +276,8 @@ mod tests {
         assert_eq!(got.status, 2);
         assert_eq!(got.addr, 0x0008_0400);
         assert_eq!(got.flags, 0x01);
-        assert!(got.data.bytes().eq([0xDE, 0xAD]));
-        assert_eq!(got.data_pos, HEADER);
+        assert!(got.data.iter().eq([0xDE, 0xAD]));
+        assert_eq!(ring.index(&got.data), HEADER);
         assert!(matches!(ring.step(&mut f), TbStep::Idle));
     }
 
@@ -273,8 +292,8 @@ mod tests {
         let got = expect_frame(ring.step(&mut f));
         assert_eq!(got.cmd, 5);
         assert_eq!(got.addr, 0x0012_3456);
-        assert_eq!(got.data_pos, 4);
-        assert!(got.data.bytes().eq([0x11, 0x22, 0x33, 0x44]));
+        assert_eq!(ring.index(&got.data), 4);
+        assert!(got.data.iter().eq([0x11, 0x22, 0x33, 0x44]));
         assert!(matches!(ring.step(&mut f), TbStep::Idle));
     }
 

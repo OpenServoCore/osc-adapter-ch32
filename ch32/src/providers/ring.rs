@@ -9,6 +9,7 @@ use core::cell::SyncUnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use ch32_metapac::USART3;
+use dma_buffers::ring::{Ring, WriteCount};
 use osc_host::traits;
 use osc_protocol::wire;
 
@@ -18,22 +19,21 @@ use crate::hal::{dma, usart};
 /// (trait contract) - and past a full ENUM collect burst.
 const RING_LEN: usize = 1024;
 
-static RING: SyncUnsafeCell<[u8; RING_LEN]> = SyncUnsafeCell::new([0; RING_LEN]);
+type Bytes = [u8; RING_LEN];
+
+static RING: SyncUnsafeCell<Bytes> = SyncUnsafeCell::new([0; RING_LEN]);
 
 /// Holds the marks of a whole unread ring of the shortest legal frames, so
 /// only junk breaks can lap it before the byte ring laps.
 const MARKS_LEN: usize = (RING_LEN / wire::footprint(wire::len_for(0))).next_power_of_two();
 
-static MARKS: SyncUnsafeCell<[u32; MARKS_LEN]> = SyncUnsafeCell::new([0; MARKS_LEN]);
+type Marks = [u32; MARKS_LEN];
+
+static MARKS: SyncUnsafeCell<Marks> = SyncUnsafeCell::new([0; MARKS_LEN]);
 static MARKED: AtomicU32 = AtomicU32::new(0);
 
-struct Progress {
-    /// Ring write position at the last fold.
-    pos: u16,
-    written: u32,
-}
-
-static PROGRESS: SyncUnsafeCell<Progress> = SyncUnsafeCell::new(Progress { pos: 0, written: 0 });
+/// The running count of bytes the DMA has written into the ring.
+static WRITTEN: SyncUnsafeCell<WriteCount<Bytes>> = SyncUnsafeCell::new(WriteCount::new());
 
 /// Production binding to DMA1_CH3 (USART3 RX -> the circular ring).
 pub struct RxRing;
@@ -72,12 +72,8 @@ impl RxRing {
         critical_section::with(|_| {
             // SAFETY: every access runs inside this critical section (main
             // loop and the USART3 TC path alike).
-            let p = unsafe { &mut *PROGRESS.get() };
-            let pos = RING_LEN as u16 - dma::remaining(dma::Channel::CH3);
-            let landed = pos.wrapping_sub(p.pos) as u32 & (RING_LEN as u32 - 1);
-            p.pos = pos;
-            p.written = p.written.wrapping_add(landed);
-            p.written
+            let count = unsafe { &mut *WRITTEN.get() };
+            count.update(RING_LEN - dma::remaining(dma::Channel::CH3) as usize)
         })
     }
 
@@ -97,12 +93,17 @@ impl RxRing {
 }
 
 impl traits::RxRing for RxRing {
+    type Bytes = Bytes;
+    type Marks = Marks;
+
     #[inline(always)]
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: DMA-owned storage read in place; no `&mut` to the ring
-        // exists anywhere (the engine only reads through this view).
-        let ring: &[u8; RING_LEN] = unsafe { &*RING.get() };
-        ring
+    fn bytes(&self) -> Ring<Bytes> {
+        // SAFETY: a `'static` cell that only the DMA writes, and no reference
+        // to the ring exists anywhere (the engine only reads through this
+        // view). The engine reads bytes below the `written` count only, and
+        // the DMA does not reach them again before the reader's overrun
+        // check sees the lap.
+        unsafe { Ring::from_ptr(RING.get()) }
     }
 
     #[inline(always)]
@@ -111,11 +112,10 @@ impl traits::RxRing for RxRing {
     }
 
     #[inline(always)]
-    fn marks(&self) -> &[u32] {
+    fn marks(&self) -> Ring<Marks> {
         // SAFETY: as `bytes`: read in place, the vector writes only slots
-        // past the published count.
-        let marks: &[u32; MARKS_LEN] = unsafe { &*MARKS.get() };
-        marks
+        // past the published count, with no reference to the buffer.
+        unsafe { Ring::from_ptr(MARKS.get()) }
     }
 
     #[inline(always)]
