@@ -12,6 +12,7 @@ publish     = false
 
 [dependencies]
 ch32-metapac     = { version = "0.1.2", default-features = false, features = ["pac", "ch32v305fbp6"] }
+dma-buffers      = { git = "https://github.com/OpenServoCore/dma-buffers", branch = "main" }
 osc-adapter-link = { path = "../link" }
 osc-host         = { path = "../host" }
 osc-protocol     = { git = "https://github.com/OpenServoCore/osc-protocol", branch = "main" }

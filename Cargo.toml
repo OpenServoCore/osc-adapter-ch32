@@ -13,4 +13,3 @@ dma-buffers      = { git = "https://github.com/OpenServoCore/dma-buffers", branc
 osc-adapter-link = { path = "link" }
 osc-protocol     = { git = "https://github.com/OpenServoCore/osc-protocol", branch = "main" }
 osc-servo-abi    = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
-tinyslice        = { git = "https://github.com/OpenServoCore/tinyslice" }

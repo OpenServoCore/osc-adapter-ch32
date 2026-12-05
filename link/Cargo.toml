@@ -11,5 +11,5 @@ license.workspace      = true
 repository.workspace   = true
 
 [dependencies]
+dma-buffers.workspace = true
 osc-protocol.workspace = true
-tinyslice.workspace = true

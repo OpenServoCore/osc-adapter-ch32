@@ -10,6 +10,8 @@
 
 use core::ops::RangeInclusive;
 
+use dma_buffers::ring::Region;
+
 use crate::request::Outcome;
 
 /// GET_INFO: the adapter's features, limits, bus state and health (link
@@ -502,17 +504,18 @@ fn frame_of<'a, const F: usize>(
     dst: &'a mut [u8],
     seq: u16,
     fields: [u8; F],
-    tail: (&[u8], &[u8]),
+    tail: Region<'_, u8>,
 ) -> Result<&'a [u8], Error> {
-    let (a, b) = tail;
-    let n = a.len() + b.len();
+    let n = tail.len();
     let rec = dst.get_mut(..HEADER + F + n).ok_or(Error::DoesNotFit)?;
     let (head, body) = rec
         .split_first_chunk_mut::<HEADER>()
         .ok_or(Error::DoesNotFit)?;
     let (f, rest) = body.split_first_chunk_mut::<F>().ok_or(Error::DoesNotFit)?;
     *f = fields;
-    tinyslice::copy_from_split(rest, a, b);
+    if tail.copy_to(rest) != n {
+        return Err(Error::DoesNotFit);
+    }
     seal(head, FRAME, seq, F + n);
     Ok(rec)
 }
@@ -520,8 +523,8 @@ fn frame_of<'a, const F: usize>(
 /// Builds a FRAME record, `slot(1) frame` (link sec 3.2), and returns it,
 /// `len` included.
 ///
-/// The frame arrives as two segments, such as the two halves of a ring
-/// buffer view, and the record holds them in order.
+/// The frame arrives as a region, such as a span of a receive ring that
+/// wraps its end, or a slice through `Region::from`.
 ///
 /// # Errors
 ///
@@ -530,7 +533,7 @@ pub fn frame<'a>(
     dst: &'a mut [u8],
     seq: u16,
     slot: u8,
-    frame: (&[u8], &[u8]),
+    frame: Region<'_, u8>,
 ) -> Result<&'a [u8], Error> {
     frame_of(dst, seq, [slot], frame)
 }
@@ -538,7 +541,7 @@ pub fn frame<'a>(
 /// Builds an osc FRAME record, `slot(1) id(1) inst(1) payload` (link sec
 /// 6.1), and returns it, `len` included.
 ///
-/// The payload arrives as two segments, as in [`frame`].
+/// The payload arrives as a region, as in [`frame`].
 ///
 /// # Errors
 ///
@@ -549,7 +552,7 @@ pub fn osc_frame<'a>(
     slot: u8,
     id: u8,
     inst: u8,
-    payload: (&[u8], &[u8]),
+    payload: Region<'_, u8>,
 ) -> Result<&'a [u8], Error> {
     frame_of(dst, seq, [slot, id, inst], payload)
 }
@@ -557,8 +560,8 @@ pub fn osc_frame<'a>(
 /// Builds a tinyboot FRAME record, `slot(1) cmd(1) status(1) addr(3 LE)
 /// flags(1) data` (link sec 7.1), and returns it, `len` included.
 ///
-/// The data arrives as two segments, as in [`frame`]. Only the low 24 bits
-/// of `addr` are sent.
+/// The data arrives as a region, as in [`frame`]. Only the low 24 bits of
+/// `addr` are sent.
 ///
 /// # Errors
 ///
@@ -572,7 +575,7 @@ pub fn tb_frame<'a>(
     status: u8,
     addr: u32,
     flags: u8,
-    data: (&[u8], &[u8]),
+    data: Region<'_, u8>,
 ) -> Result<&'a [u8], Error> {
     let [a0, a1, a2, _] = addr.to_le_bytes();
     frame_of(dst, seq, [slot, cmd, status, a0, a1, a2, flags], data)
@@ -766,6 +769,10 @@ impl<const N: usize> Reader<'_, N> {
 mod tests {
     use super::*;
 
+    fn region(bytes: &[u8]) -> Region<'_, u8> {
+        Region::from(bytes)
+    }
+
     #[test]
     fn the_osc_mode_ranges_hold_the_osc_requests_and_the_wire_ops() {
         for kind in [OSC_EXCHANGE, OSC_RESCUE, OSC_DEADLINE] {
@@ -847,7 +854,7 @@ mod tests {
             [5, 0, DONE, 7, 0, RAILS, 0b01]
         );
         assert_eq!(
-            osc_frame(&mut buf, 7, 0, 5, 0x80, (&[1, 2], &[3])).unwrap(),
+            osc_frame(&mut buf, 7, 0, 5, 0x80, region(&[1, 2, 3])).unwrap(),
             [9, 0, FRAME, 7, 0, 0, 5, 0x80, 1, 2, 3]
         );
     }
@@ -856,7 +863,17 @@ mod tests {
     fn tb_frame_lays_out_the_tinyboot_body() {
         let mut buf = [0u8; 32];
         assert_eq!(
-            tb_frame(&mut buf, 7, 1, 3, 2, 0x0008_0400, 0x80, (&[0xDE], &[0xAD])).unwrap(),
+            tb_frame(
+                &mut buf,
+                7,
+                1,
+                3,
+                2,
+                0x0008_0400,
+                0x80,
+                region(&[0xDE, 0xAD])
+            )
+            .unwrap(),
             [
                 12, 0, FRAME, 7, 0, 1, 3, 2, 0x00, 0x04, 0x08, 0x80, 0xDE, 0xAD
             ]
@@ -917,7 +934,7 @@ mod tests {
     #[test]
     fn every_response_kind_round_trips() {
         let mut buf = [0u8; 32];
-        let r = one(frame(&mut buf, 3, 4, (&[1, 2], &[3])).unwrap());
+        let r = one(frame(&mut buf, 3, 4, region(&[1, 2, 3])).unwrap());
         assert_eq!((r.kind, r.seq), (FRAME, 3));
         assert_eq!(
             Response::parse(&r),
@@ -927,7 +944,7 @@ mod tests {
             })
         );
 
-        let r = one(osc_frame(&mut buf, 3, 0, 5, 0x80, (&[9], &[])).unwrap());
+        let r = one(osc_frame(&mut buf, 3, 0, 5, 0x80, region(&[9])).unwrap());
         assert_eq!(
             Response::parse(&r),
             Some(Response::Frame {
@@ -936,7 +953,7 @@ mod tests {
             })
         );
 
-        let r = one(tb_frame(&mut buf, 3, 1, 0x02, 0x01, 0x0012_3456, 0, (&[], &[7])).unwrap());
+        let r = one(tb_frame(&mut buf, 3, 1, 0x02, 0x01, 0x0012_3456, 0, region(&[7])).unwrap());
         assert_eq!(
             Response::parse(&r),
             Some(Response::Frame {
@@ -993,6 +1010,18 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_across_the_ring_end_keeps_the_order() {
+        static mut RING: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+        // SAFETY: nothing writes `RING`.
+        let ring = unsafe { dma_buffers::ring::Ring::from_ptr(&raw const RING) };
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            osc_frame(&mut buf, 7, 0, 5, 0x80, ring.region(6, 4)).unwrap(),
+            [10, 0, FRAME, 7, 0, 0, 5, 0x80, 6, 7, 0, 1]
+        );
+    }
+
+    #[test]
     fn a_record_past_its_room_does_not_fit() {
         let mut buf = [0u8; 12];
         let fits = Err(Error::DoesNotFit);
@@ -1004,9 +1033,9 @@ mod tests {
             fits
         );
         assert_eq!(request(&mut buf, GET_INFO, 1, &[0; 8]), fits);
-        let payload = (&[1, 2][..], &[3, 4, 5][..]);
+        let payload = region(&[1, 2, 3, 4, 5]);
         assert_eq!(osc_frame(&mut buf, 1, 0, 5, 0x80, payload), fits);
-        let payload = (&[1, 2][..], &[3, 4][..]);
+        let payload = region(&[1, 2, 3, 4]);
         assert_eq!(
             osc_frame(&mut buf, 1, 0, 5, 0x80, payload).map(<[u8]>::len),
             Ok(12)

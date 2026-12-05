@@ -11,6 +11,7 @@
 
 use core::cell::SyncUnsafeCell;
 
+use dma_buffers::ring::{Reader, Ring, WriteCount};
 use osc_host::link::DRAIN_MAX;
 use osc_host::traits;
 
@@ -21,15 +22,25 @@ use crate::hal::{dma, tim2cap};
 /// bit, 1.5 per us per ring) a ring holds about 683 us of traffic.
 const CAP_LEN: usize = 1024;
 
-static FALLS: SyncUnsafeCell<[u16; CAP_LEN]> = SyncUnsafeCell::new([0; CAP_LEN]);
-static RISES: SyncUnsafeCell<[u16; CAP_LEN]> = SyncUnsafeCell::new([0; CAP_LEN]);
+type Cap = [u16; CAP_LEN];
+
+static FALLS: SyncUnsafeCell<Cap> = SyncUnsafeCell::new([0; CAP_LEN]);
+static RISES: SyncUnsafeCell<Cap> = SyncUnsafeCell::new([0; CAP_LEN]);
 
 struct Side {
-    /// Ring write position at the last accumulate, entries.
-    last_pos: u16,
-    /// Entries ever written (accumulated) / handed out.
-    written: u32,
-    drained: u32,
+    /// Entries ever written, folded from the DMA position.
+    count: WriteCount<Cap>,
+    /// Entries handed out.
+    reader: Reader<Cap>,
+}
+
+impl Side {
+    const fn new() -> Self {
+        Self {
+            count: WriteCount::new(),
+            reader: Reader::new(0),
+        }
+    }
 }
 
 struct State {
@@ -38,17 +49,24 @@ struct State {
     overflow: bool,
 }
 
+impl State {
+    /// Folds the DMA write index of each side, falls then rises, into the
+    /// running counts. A side one full ring or more behind sets the sticky
+    /// overflow flag: its oldest unread entry is the next one the DMA
+    /// overwrites.
+    fn accumulate(&mut self, index: [usize; 2]) {
+        for (side, index) in [(&mut self.falls, index[0]), (&mut self.rises, index[1])] {
+            let written = side.count.update(index);
+            if side.reader.unread(written).is_err() {
+                self.overflow = true;
+            }
+        }
+    }
+}
+
 static STATE: SyncUnsafeCell<State> = SyncUnsafeCell::new(State {
-    falls: Side {
-        last_pos: 0,
-        written: 0,
-        drained: 0,
-    },
-    rises: Side {
-        last_pos: 0,
-        written: 0,
-        drained: 0,
-    },
+    falls: Side::new(),
+    rises: Side::new(),
     overflow: false,
 });
 
@@ -112,52 +130,42 @@ impl Edges {
     /// full lap lands between calls (about 683 us at the worst-case edge
     /// rate, see `CAP_LEN`).
     pub fn poll_accumulate() {
+        let index =
+            [dma::Channel::CH1, dma::Channel::CH7].map(|ch| CAP_LEN - dma::remaining(ch) as usize);
         // SAFETY: main-loop-only access (module contract).
-        let s = unsafe { &mut *STATE.get() };
-        for (side, ch) in [
-            (&mut s.falls, dma::Channel::CH1),
-            (&mut s.rises, dma::Channel::CH7),
-        ] {
-            let pos = CAP_LEN as u16 - dma::remaining(ch);
-            let delta = (pos + CAP_LEN as u16 - side.last_pos) % CAP_LEN as u16;
-            side.last_pos = pos;
-            side.written = side.written.wrapping_add(delta as u32);
-            if side.written.wrapping_sub(side.drained) > CAP_LEN as u32 {
-                s.overflow = true;
-            }
-        }
+        unsafe { &mut *STATE.get() }.accumulate(index);
     }
 }
 
+/// Appends at most `max` unread entries of `side` to `out`, in capture
+/// order, and stops early when `out` is full.
 fn drain<const N: usize>(
     side: &mut Side,
-    ring: &SyncUnsafeCell<[u16; CAP_LEN]>,
+    ring: Ring<Cap>,
     out: &mut heapless::Vec<u16, N>,
     max: usize,
 ) {
-    if side.written.wrapping_sub(side.drained) > CAP_LEN as u32 {
-        // Lapped (overflow already flagged): realign to the oldest entry
-        // still intact so the drain returns the newest window in order.
-        side.drained = side.written - CAP_LEN as u32;
-    }
-    let avail = side.written.wrapping_sub(side.drained);
+    let written = side.count.count();
+    // Lapped (overflow already flagged): the newest window, in order.
+    side.reader.keep_newest(written);
     let len = out.len();
-    let n = max.min(N.saturating_sub(len)).min(avail as usize);
-    // SAFETY: DMA-owned storage read in place; entries below `written` are
-    // complete (the controller finishes a 16-bit beat atomically).
-    let data = unsafe { &*ring.get() };
-    let start = side.drained as usize % CAP_LEN;
-    let head = n.min(CAP_LEN - start);
-    let (h, t) = (&data[start..start + head], &data[..n - head]);
-    // SAFETY: `n <= N - len`, so both pieces fit past `len`; the copies
-    // initialize exactly the `n` slots the new length covers.
-    unsafe {
-        let dst = out.as_mut_ptr().add(len);
-        core::ptr::copy_nonoverlapping(h.as_ptr(), dst, h.len());
-        core::ptr::copy_nonoverlapping(t.as_ptr(), dst.add(h.len()), t.len());
-        out.set_len(len + n);
+    // SAFETY: a heapless::Vec never holds more than its capacity.
+    unsafe { core::hint::assert_unchecked(len <= N) };
+    if let Ok(entries) = side.reader.take(ring, written, max.min(N - len)) {
+        let n = entries.copy_to_uninit(out.spare_capacity_mut()).len();
+        // SAFETY: `copy_to_uninit` initialized the `n` slots past `len`.
+        unsafe { out.set_len(len + n) };
     }
-    side.drained = side.drained.wrapping_add(n as u32);
+}
+
+/// The view of a capture ring.
+fn ring(cell: &'static SyncUnsafeCell<Cap>) -> Ring<Cap> {
+    // SAFETY: a `'static` cell that only its DMA channel writes, and no
+    // reference to it exists. A drain reads entries below the write count
+    // only, and an entry the DMA could reach again is one ring behind,
+    // which the reader drops first (`keep_newest`). The controller
+    // finishes each 16-bit beat whole.
+    unsafe { Ring::from_ptr(cell.get()) }
 }
 
 impl traits::EdgeCapture for Edges {
@@ -165,14 +173,14 @@ impl traits::EdgeCapture for Edges {
         Self::poll_accumulate();
         // SAFETY: main-loop-only access (module contract).
         let s = unsafe { &mut *STATE.get() };
-        drain(&mut s.falls, &FALLS, out, max)
+        drain(&mut s.falls, ring(&FALLS), out, max)
     }
 
     fn drain_rises(&mut self, out: &mut heapless::Vec<u16, DRAIN_MAX>, max: usize) {
         Self::poll_accumulate();
         // SAFETY: as above.
         let s = unsafe { &mut *STATE.get() };
-        drain(&mut s.rises, &RISES, out, max)
+        drain(&mut s.rises, ring(&RISES), out, max)
     }
 
     fn overflow(&self) -> bool {
@@ -184,42 +192,97 @@ impl traits::EdgeCapture for Edges {
         Self::poll_accumulate();
         // SAFETY: as above.
         let s = unsafe { &mut *STATE.get() };
-        s.falls.drained = s.falls.written;
-        s.rises.drained = s.rises.written;
+        for side in [&mut s.falls, &mut s.rises] {
+            side.reader.set_pos(side.count.count());
+        }
         s.overflow = false;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use std::boxed::Box;
+
     use super::*;
+
+    /// A capture ring that holds its own index at every entry. The test
+    /// leaks its storage, because a ring view needs `'static` storage.
+    fn numbered() -> Ring<Cap> {
+        let cell: &'static SyncUnsafeCell<Cap> =
+            Box::leak(Box::new(SyncUnsafeCell::new(core::array::from_fn(|i| {
+                i as u16
+            }))));
+        ring(cell)
+    }
+
+    /// A side with `written` entries in and `drained` out.
+    fn side(written: u32, drained: u32) -> Side {
+        let mut count = WriteCount::new();
+        let mut folded = 0;
+        while folded < written {
+            folded += (written - folded).min(CAP_LEN as u32 - 1);
+            count.update(folded as usize);
+        }
+        Side {
+            count,
+            reader: Reader::new(drained),
+        }
+    }
 
     #[test]
     fn a_drain_across_the_ring_end_keeps_the_order() {
-        let ring = SyncUnsafeCell::new(core::array::from_fn(|i| i as u16));
-        let mut side = Side {
-            last_pos: 3,
-            written: CAP_LEN as u32 + 3,
-            drained: CAP_LEN as u32 - 2,
-        };
+        let ring = numbered();
+        let mut side = side(CAP_LEN as u32 + 3, CAP_LEN as u32 - 2);
         let mut out = heapless::Vec::<u16, 8>::new();
-        drain(&mut side, &ring, &mut out, 4);
+        drain(&mut side, ring, &mut out, 4);
         assert_eq!(out, [CAP_LEN as u16 - 2, CAP_LEN as u16 - 1, 0, 1]);
-        drain(&mut side, &ring, &mut out, 4);
+        drain(&mut side, ring, &mut out, 4);
         assert_eq!(out, [CAP_LEN as u16 - 2, CAP_LEN as u16 - 1, 0, 1, 2]);
     }
 
     #[test]
     fn a_drain_stops_at_the_capacity_and_keeps_the_rest() {
-        let ring = SyncUnsafeCell::new(core::array::from_fn(|i| i as u16));
-        let mut side = Side {
-            last_pos: 8,
-            written: 8,
-            drained: 0,
-        };
+        let ring = numbered();
+        let mut side = side(8, 0);
         let mut out = heapless::Vec::<u16, 4>::from_slice(&[9, 9]).unwrap();
-        drain(&mut side, &ring, &mut out, 4);
+        drain(&mut side, ring, &mut out, 4);
         assert_eq!(out, [9, 9, 0, 1]);
-        assert_eq!(side.drained, 2);
+        assert_eq!(side.reader.pos(), 2);
+    }
+
+    /// Whether the falls side overflows once `writes` entries land undrained,
+    /// folded every 1000 entries.
+    fn edge_overflow_after(writes: u32) -> bool {
+        let mut s = State {
+            falls: Side::new(),
+            rises: Side::new(),
+            overflow: false,
+        };
+        let mut done = 0;
+        while done < writes {
+            done += (writes - done).min(1000);
+            s.accumulate([done as usize % CAP_LEN, 0]);
+        }
+        s.overflow
+    }
+
+    #[test]
+    fn edge_overflow_at_exactly_one_ring() {
+        assert!(!edge_overflow_after(1023), "1023 unread is not a lap");
+        assert!(
+            edge_overflow_after(1024),
+            "1024 unread: the oldest entry is the next DMA write"
+        );
+    }
+
+    #[test]
+    fn a_lapped_side_drains_the_newest_entries_but_one_ring() {
+        let ring = numbered();
+        let mut side = side(CAP_LEN as u32 + 10, 0);
+        let mut out = heapless::Vec::<u16, 4>::new();
+        drain(&mut side, ring, &mut out, 4);
+        assert_eq!(out, [11, 12, 13, 14], "the oldest intact entry first");
     }
 }

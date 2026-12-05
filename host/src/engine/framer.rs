@@ -12,32 +12,29 @@
 //! passes the last mark: bytes behind it stay unresolved until the next
 //! mark lands or the engine's window closes.
 
-use osc_protocol::FrameBytes;
+use dma_buffers::ring::{Reader, Region, Ring, RingArray};
 use osc_protocol::crc::{checksum as osc_crc, update as osc_crc_continue};
 use osc_protocol::frame::Header;
 use osc_protocol::wire::{self, Id, Inst};
 
-/// One CRC-clean frame view over the ring. `payload_pos` names the
-/// payload's ring index so a caller can re-materialize the view after the
-/// borrow ends (see `payload_view`).
+/// One CRC-clean frame view over the ring.
 #[derive(Debug)]
-pub struct Frame<'a> {
+pub struct Frame {
     pub id: Id,
     pub inst: Inst,
-    pub payload: FrameBytes<'a>,
-    pub payload_pos: usize,
+    pub payload: Region<'static, u8>,
 }
 
 /// Outcome of one [`Framer::step`]; callers loop until `Idle` or `Partial`.
 #[derive(Debug)]
-pub enum Step<'a> {
+pub enum Step {
     /// No unconsumed bytes.
     Idle,
     /// Unconsumed bytes wait for a frame's remainder or the next mark;
     /// positions hold. Whether either ever lands is the engine's deadline.
     Partial,
     /// One frame consumed.
-    Frame(Frame<'a>),
+    Frame(Frame),
     /// `n` ring bytes skipped that anchored no frame.
     Garble(u16),
     /// `n` whole rings landed unread: the walk resumes at the same ring
@@ -45,50 +42,46 @@ pub enum Step<'a> {
     Lapped(u16),
 }
 
-/// The walker: a cursor (`anchor`) on the
-/// [`RxRing::written`](crate::traits::RxRing::written) count and one on the
-/// marks.
-#[derive(Default)]
-pub struct Framer {
-    anchor: u32,
+/// The walker over a byte ring `A` and its marks `M`. It holds one reader
+/// on the [`RxRing::written`](crate::traits::RxRing::written) count and one
+/// on the marks.
+pub struct Framer<A: RingArray<Item = u8>, M: RingArray<Item = u32>> {
+    rx: Reader<A>,
     /// The next mark not yet spent.
-    mark: u32,
+    marks: Reader<M>,
 }
 
-impl Framer {
-    pub fn new() -> Self {
-        Self::default()
+impl<A: RingArray<Item = u8>, M: RingArray<Item = u32>> Framer<A, M> {
+    pub const fn new() -> Self {
+        Self {
+            rx: Reader::new(0),
+            marks: Reader::new(0),
+        }
     }
 
     /// Jump to `written`/`marked`, discarding anything unconsumed. Called
     /// only when the bus is provably quiet (before a TX window opens).
     pub fn resync(&mut self, written: u32, marked: u32) {
-        self.anchor = written;
-        self.mark = marked;
+        self.rx.set_pos(written);
+        self.marks.set_pos(marked);
     }
 
     /// Ring content no verdict has consumed (a frame still ringing, junk no
     /// later mark has closed).
     pub fn unresolved(&self, written: u32) -> u16 {
-        u16::try_from(written.wrapping_sub(self.anchor)).unwrap_or(u16::MAX)
+        u16::try_from(written.wrapping_sub(self.rx.pos())).unwrap_or(u16::MAX)
     }
 
     /// Walk one step. `marked` must be loaded before `written` (trait
-    /// contract); both ring lengths must be powers of two.
-    pub fn step<'a>(
-        &mut self,
-        ring: &'a [u8],
-        written: u32,
-        marks: &[u32],
-        marked: u32,
-    ) -> Step<'a> {
-        debug_assert!(ring.len().is_power_of_two() && marks.len().is_power_of_two());
-        let unread = written.wrapping_sub(self.anchor);
-        let laps = unread / ring.len() as u32;
-        if laps > 0 {
-            self.anchor = self.anchor.wrapping_add(laps * ring.len() as u32);
-            return Step::Lapped(u16::try_from(laps).unwrap_or(u16::MAX));
-        }
+    /// contract).
+    pub fn step(&mut self, ring: Ring<A>, written: u32, marks: Ring<M>, marked: u32) -> Step {
+        let unread = match self.rx.unread(written) {
+            Ok(n) => n,
+            Err(_) => {
+                let laps = self.rx.skip_laps(written);
+                return Step::Lapped(u16::try_from(laps).unwrap_or(u16::MAX));
+            }
+        };
         let Some(at_mark) = self.next_mark(marks, marked, unread) else {
             return if unread == 0 {
                 Step::Idle
@@ -96,24 +89,17 @@ impl Framer {
                 Step::Partial
             };
         };
-        if at_mark != self.anchor {
+        if at_mark != self.rx.pos() {
             return self.skip_to(at_mark);
         }
-        let mask = ring.len() - 1;
-        let at = self.anchor as usize & mask;
+        let at = self.rx.pos() as usize;
         let verdict = probe(ring, at, unread as usize);
-        let here = self.mark;
-        self.mark = here.wrapping_add(1);
+        let here = self.marks.pos();
+        self.marks.advance(1);
         if let Probe::Clean { id, inst, len } = verdict {
-            let payload_pos = (at + Header::SIZE) & mask;
-            let payload = payload_view(ring, payload_pos, wire::payload_len(len) as usize);
-            self.anchor = self.anchor.wrapping_add(wire::footprint(len) as u32);
-            return Step::Frame(Frame {
-                id,
-                inst,
-                payload,
-                payload_pos,
-            });
+            let payload = ring.region(at + Header::SIZE, wire::payload_len(len) as usize);
+            self.rx.advance(wire::footprint(len) as u32);
+            return Step::Frame(Frame { id, inst, payload });
         }
         // Dead, or a claim that a later mark lands inside: the walk
         // restarts at that mark. A dead break stays spent; a plausible
@@ -122,7 +108,7 @@ impl Framer {
             Some(next) => self.skip_to(next),
             None => {
                 if let Probe::Partial = verdict {
-                    self.mark = here;
+                    self.marks.set_pos(here);
                 }
                 Step::Partial
             }
@@ -131,31 +117,35 @@ impl Framer {
 
     /// The first unspent mark at or past the anchor whose byte has landed.
     /// Marks behind the anchor are spent; a lapped mark buffer resumes at
-    /// its oldest entry.
-    fn next_mark(&mut self, marks: &[u32], marked: u32, unread: u32) -> Option<u32> {
-        if marked.wrapping_sub(self.mark) > marks.len() as u32 {
-            self.mark = marked.wrapping_sub(marks.len() as u32);
-        }
-        while self.mark != marked {
-            let at = *marks.get(self.mark as usize & (marks.len().wrapping_sub(1)))?;
-            let ahead = at.wrapping_sub(self.anchor);
+    /// its oldest entry still intact.
+    fn next_mark(&mut self, marks: Ring<M>, marked: u32, unread: u32) -> Option<u32> {
+        self.marks.keep_newest(marked);
+        while self.marks.pos() != marked {
+            let at = marks.at(self.marks.pos() as usize);
+            let ahead = at.wrapping_sub(self.rx.pos());
             if (ahead as i32) >= 0 {
                 return (ahead < unread).then_some(at);
             }
-            self.mark = self.mark.wrapping_add(1);
+            self.marks.advance(1);
         }
         None
     }
 
-    fn skip_to(&mut self, at: u32) -> Step<'static> {
-        let n = at.wrapping_sub(self.anchor);
-        self.anchor = at;
+    fn skip_to(&mut self, at: u32) -> Step {
+        let n = at.wrapping_sub(self.rx.pos());
+        self.rx.set_pos(at);
         Step::Garble(n as u16)
     }
 }
 
-/// Verdict on the candidate anchored at ring index `at` with `avail` ring
-/// bytes from it.
+impl<A: RingArray<Item = u8>, M: RingArray<Item = u32>> Default for Framer<A, M> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Verdict on the candidate anchored at ring position `at` with `avail`
+/// ring bytes from it.
 enum Probe {
     /// Dead by shape or CRC.
     Junk,
@@ -168,16 +158,16 @@ enum Probe {
     },
 }
 
-fn probe(ring: &[u8], at: usize, avail: usize) -> Probe {
-    if ring[at] != wire::ANCHOR_BYTE {
+fn probe<A: RingArray<Item = u8>>(ring: Ring<A>, at: usize, avail: usize) -> Probe {
+    if ring.at(at) != wire::ANCHOR_BYTE {
         return Probe::Junk;
     }
     if avail < Header::SIZE {
         return Probe::Partial;
     }
-    let hb: [u8; Header::SIZE] = tinyslice::ring_array(ring, at);
+    let hb: [u8; Header::SIZE] = ring.array(at);
     let h = Header::from_bytes(&hb);
-    if h.validate().is_err() || h.frame_end() > ring.len() {
+    if h.validate().is_err() || h.frame_end() > A::LEN {
         return Probe::Junk;
     }
     let &Header { id, len, inst, .. } = h;
@@ -190,29 +180,21 @@ fn probe(ring: &[u8], at: usize, avail: usize) -> Probe {
     // the wire checksum over ID..payload.
     let clen = wire::covered_len(len);
     let crc = ring_crc(ring, at, clen);
-    if crc != u16::from_le_bytes(tinyslice::ring_array(ring, at + clen)) {
+    if crc != u16::from_le_bytes(ring.array(at + clen)) {
         return Probe::Junk;
     }
     Probe::Clean { id, inst, len }
 }
 
 /// osc-CRC over a possibly-wrapped ring span.
-fn ring_crc(ring: &[u8], start: usize, n: usize) -> u16 {
-    let head = n.min(ring.len() - start);
-    let crc = osc_crc(&ring[start..start + head]);
-    if head == n {
+fn ring_crc<A: RingArray<Item = u8>>(ring: Ring<A>, start: usize, n: usize) -> u16 {
+    let (head, tail) = ring.region(start, n).segments();
+    let crc = osc_crc(head);
+    if tail.is_empty() {
         crc
     } else {
-        osc_crc_continue(crc, &ring[..n - head])
+        osc_crc_continue(crc, tail)
     }
-}
-
-/// Zero-copy view over a possibly-wrapped ring span. Public within the
-/// engine so a consumed frame's payload can be re-materialized from its
-/// [`Frame::payload_pos`] once the walk's borrow has ended.
-pub(crate) fn payload_view(ring: &[u8], start: usize, n: usize) -> FrameBytes<'_> {
-    let head = n.min(ring.len() - start);
-    FrameBytes::new(&ring[start..start + head], &ring[..n - head])
 }
 
 #[cfg(test)]
@@ -221,20 +203,37 @@ mod tests {
     use osc_protocol::buf::FrameBuf;
     use osc_protocol::wire::{Opcode, ResultCode};
 
+    type Bytes = [u8; 64];
+    type Marks = [u32; 8];
+    type Framer = super::Framer<Bytes, Marks>;
+
     /// A 64-byte test ring with a running write count and 8 break marks.
+    /// It frees its storage when it drops, after every view a test makes.
     struct Ring {
-        buf: [u8; 64],
+        buf: *mut Bytes,
         written: u32,
-        marks: [u32; 8],
+        marks: *mut Marks,
         marked: u32,
+    }
+
+    impl Drop for Ring {
+        fn drop(&mut self) {
+            // SAFETY: both from `Box::into_raw` in `new`, freed once.
+            drop(unsafe {
+                (
+                    std::boxed::Box::from_raw(self.buf),
+                    std::boxed::Box::from_raw(self.marks),
+                )
+            });
+        }
     }
 
     impl Ring {
         fn new() -> Self {
             Ring {
-                buf: [0xFF; 64],
+                buf: std::boxed::Box::into_raw(std::boxed::Box::new([0xFF; 64])),
                 written: 0,
-                marks: [0; 8],
+                marks: std::boxed::Box::into_raw(std::boxed::Box::new([0; 8])),
                 marked: 0,
             }
         }
@@ -242,7 +241,9 @@ mod tests {
         /// Bytes no break heads.
         fn feed(&mut self, bytes: &[u8]) {
             for &b in bytes {
-                self.buf[self.written as usize & 63] = b;
+                // SAFETY: the storage lives as long as this ring, and only
+                // this ring writes it, never while a view reads it.
+                unsafe { (*self.buf)[self.written as usize & 63] = b };
                 self.written += 1;
             }
         }
@@ -255,12 +256,21 @@ mod tests {
         }
 
         fn mark(&mut self, at: u32) {
-            self.marks[self.marked as usize & 7] = at;
+            // SAFETY: as `feed`.
+            unsafe { (*self.marks)[self.marked as usize & 7] = at };
             self.marked += 1;
         }
 
-        fn step(&self, f: &mut Framer) -> Step<'_> {
-            f.step(&self.buf, self.written, &self.marks, self.marked)
+        fn step(&self, f: &mut Framer) -> Step {
+            // SAFETY: the storage outlives every view a test makes, and is
+            // not written while the step reads it.
+            let (bytes, marks) = unsafe {
+                (
+                    dma_buffers::ring::Ring::from_ptr(self.buf),
+                    dma_buffers::ring::Ring::from_ptr(self.marks),
+                )
+            };
+            f.step(bytes, self.written, marks, self.marked)
         }
     }
 
@@ -289,7 +299,7 @@ mod tests {
         }
     }
 
-    fn expect_frame<'a>(step: Step<'a>) -> Frame<'a> {
+    fn expect_frame(step: Step) -> Frame {
         match step {
             Step::Frame(f) => f,
             other => panic!("expected Frame, got {other:?}"),
@@ -318,7 +328,7 @@ mod tests {
         assert_eq!(got.id, Id::new(5));
         assert!(got.inst.is_status());
         assert_eq!(got.inst.result(), Some(ResultCode::Ok));
-        assert!(got.payload.bytes().eq([0xAA, 0xBB]));
+        assert!(got.payload.iter().eq([0xAA, 0xBB]));
         assert!(matches!(ring.step(&mut f), Step::Idle));
     }
 
@@ -345,7 +355,7 @@ mod tests {
 
         let got = expect_frame(ring.step(&mut f));
         assert_eq!(got.id, Id::new(7));
-        assert!(got.payload.bytes().eq([0x11, 0x22, 0x33]));
+        assert!(got.payload.iter().eq([0x11, 0x22, 0x33]));
     }
 
     #[test]

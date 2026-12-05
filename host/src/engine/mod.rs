@@ -18,8 +18,8 @@ pub mod tb_framer;
 #[cfg(test)]
 mod tests;
 
+use dma_buffers::ring::Region;
 use osc_adapter_link::request::{Command, Outcome, TbExpect};
-use osc_protocol::FrameBytes;
 use osc_protocol::tel;
 use osc_protocol::wire::{self, Id, Inst};
 use osc_servo_abi::baud::BaudRate;
@@ -40,6 +40,10 @@ use shape::{InvalidReason, Replies, Shape};
 use tb_framer::{TbFramer, TbStep};
 
 pub use framer::Frame;
+
+/// The byte ring and the mark ring of the providers `P`.
+type RxBytes<P> = <<P as Providers>::Ring as RxRing>::Bytes;
+type RxMarks<P> = <<P as Providers>::Ring as RxRing>::Marks;
 
 /// Where bytes are in the frame store.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -190,7 +194,7 @@ pub enum Event<'a> {
         slot: u8,
         id: Id,
         inst: Inst,
-        payload: FrameBytes<'a>,
+        payload: Region<'a, u8>,
     },
     /// A clean tinyboot reply (link sec 7.1); `slot` is its arrival index.
     TbFrame {
@@ -199,7 +203,7 @@ pub enum Event<'a> {
         status: u8,
         addr: u32,
         flags: u8,
-        data: FrameBytes<'a>,
+        data: Region<'a, u8>,
     },
     Done(Terminal),
     /// An instrument wire op (raw send / burst / pulse) finished; `tick` is
@@ -333,8 +337,8 @@ pub struct HostBus<P: Providers> {
     deadline: P::Deadline,
     tx: P::Tx,
     baud: P::Baud,
-    framer: Framer,
-    tb_framer: TbFramer,
+    framer: Framer<RxBytes<P>, RxMarks<P>>,
+    tb_framer: TbFramer<RxBytes<P>>,
     store: P::Store,
     /// The frame in the store from the break on, while it is held: from
     /// submit until the wire is released.
@@ -780,10 +784,7 @@ impl<P: Providers> HostBus<P> {
     }
 
     fn poll_await(&mut self, now: u32, a: Await) -> Option<Event<'_>> {
-        // A yielded status is recorded as coordinates and materialized only
-        // after every mutation - returning the ring borrow from inside the
-        // walk would pin it across the timeout path below.
-        let mut emit: Option<(Id, Inst, usize, usize)> = None;
+        let mut emit = None;
         loop {
             let marked = self.ring.marked();
             let written = self.ring.written();
@@ -792,8 +793,8 @@ impl<P: Providers> HostBus<P> {
                 .step(self.ring.bytes(), written, self.ring.marks(), marked)
             {
                 Step::Frame(f) if f.inst.is_status() => {
-                    let last = a.fixed() && tel::stream_last(f.inst, f.payload);
-                    emit = Some((f.id, f.inst, f.payload_pos, f.payload.len()));
+                    let last = a.fixed() && tel::stream_last(f.inst, f.payload.into());
+                    emit = Some(f);
                     self.await_status(now, written, a, last);
                     break;
                 }
@@ -810,12 +811,12 @@ impl<P: Providers> HostBus<P> {
                 Step::Partial | Step::Idle => break,
             }
         }
-        if let Some((id, inst, pos, len)) = emit {
+        if let Some(f) = emit {
             return Some(Event::Status {
                 slot: self.got.wrapping_sub(1),
-                id,
-                inst,
-                payload: framer::payload_view(self.ring.bytes(), pos, len),
+                id: f.id,
+                inst: f.inst,
+                payload: f.payload,
             });
         }
         self.await_quiet(now, a);
@@ -898,9 +899,7 @@ impl<P: Providers> HostBus<P> {
     /// The tinyboot await: one fixed window, never re-armed by frames,
     /// garble or byte progress (link sec 7).
     fn poll_tb_await(&mut self, now: u32, collect: bool) -> Option<Event<'_>> {
-        // Coordinates only, materialized after every mutation (as
-        // `poll_await`).
-        let mut emit: Option<(u8, u8, u32, u8, usize, usize)> = None;
+        let mut emit = None;
         loop {
             let written = self.ring.written();
             match self
@@ -908,12 +907,10 @@ impl<P: Providers> HostBus<P> {
                 .step(self.ring.bytes(), written, MAX_TB_PAYLOAD as u16)
             {
                 TbStep::Frame(f) => {
-                    let (cmd, status, addr, flags) = (f.cmd, f.status, f.addr, f.flags);
-                    let (pos, len) = (f.data_pos, f.data.len());
                     self.got = self.got.wrapping_add(1);
                     self.evidence.statuses = self.evidence.statuses.saturating_add(1);
                     self.evidence.garble_after_last_frame = false;
-                    emit = Some((cmd, status, addr, flags, pos, len));
+                    emit = Some(f);
                     if !collect {
                         self.deadline.cancel();
                         self.fold_unresolved(self.tb_framer.unresolved(written));
@@ -931,14 +928,14 @@ impl<P: Providers> HostBus<P> {
                 TbStep::Partial | TbStep::Idle => break,
             }
         }
-        if let Some((cmd, status, addr, flags, pos, len)) = emit {
+        if let Some(f) = emit {
             return Some(Event::TbFrame {
                 slot: self.got.wrapping_sub(1),
-                cmd,
-                status,
-                addr,
-                flags,
-                data: framer::payload_view(self.ring.bytes(), pos, len),
+                cmd: f.cmd,
+                status: f.status,
+                addr: f.addr,
+                flags: f.flags,
+                data: f.data,
             });
         }
         if tick_reached(now, self.deadline_at) {

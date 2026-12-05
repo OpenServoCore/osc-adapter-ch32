@@ -9,6 +9,8 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::vec::Vec;
 
+use dma_buffers::ring::Ring;
+
 use osc_protocol::buf::FrameBuf;
 use osc_protocol::wire::{Id, Inst, ResultCode};
 use osc_servo_abi::baud::BaudRate;
@@ -28,10 +30,14 @@ use crate::traits::{self, UsbEvent};
 pub const RING_LEN: usize = 512;
 pub const MARKS_LEN: usize = 64;
 
+type RingBytes = [u8; RING_LEN];
+type RingMarks = [u32; MARKS_LEN];
+
 struct RingState {
-    buf: UnsafeCell<[u8; RING_LEN]>,
+    /// Freed when the last clone drops, after the engine that reads it.
+    buf: *mut RingBytes,
     written: Cell<u32>,
-    marks: UnsafeCell<[u32; MARKS_LEN]>,
+    marks: *mut RingMarks,
     marked: Cell<u32>,
     /// The receiver is on. A [`FakeWire`] built over the ring switches it.
     receiving: Cell<bool>,
@@ -45,9 +51,9 @@ pub struct FakeRing(Rc<RingState>);
 impl FakeRing {
     pub fn new() -> Self {
         FakeRing(Rc::new(RingState {
-            buf: UnsafeCell::new([0xFF; RING_LEN]),
+            buf: Box::into_raw(Box::new([0xFF; RING_LEN])),
             written: Cell::new(0),
-            marks: UnsafeCell::new([0; MARKS_LEN]),
+            marks: Box::into_raw(Box::new([0; MARKS_LEN])),
             marked: Cell::new(0),
             receiving: Cell::new(true),
         }))
@@ -61,10 +67,9 @@ impl FakeRing {
         }
         let at = self.0.written.get();
         self.feed(bytes);
-        // SAFETY: as `feed`.
-        let marks = unsafe { &mut *self.0.marks.get() };
         let n = self.0.marked.get();
-        marks[n as usize % MARKS_LEN] = at;
+        // SAFETY: as `feed`.
+        unsafe { (*self.0.marks)[n as usize % MARKS_LEN] = at };
         self.0.marked.set(n.wrapping_add(1));
     }
 
@@ -73,34 +78,43 @@ impl FakeRing {
         if !self.0.receiving.get() {
             return;
         }
-        // SAFETY: test-only, single-threaded; never called while a
-        // `bytes()` slice is live.
-        let buf = unsafe { &mut *self.0.buf.get() };
         let mut w = self.0.written.get();
         for &b in bytes {
-            buf[w as usize % RING_LEN] = b;
+            // SAFETY: test-only, single-threaded; the storage lives as long
+            // as the state, and the engine never reads it while a test feeds
+            // it.
+            unsafe { (*self.0.buf)[w as usize % RING_LEN] = b };
             w = w.wrapping_add(1);
         }
         self.0.written.set(w);
     }
 }
 
+impl Drop for RingState {
+    fn drop(&mut self) {
+        // SAFETY: both from `Box::into_raw` in `FakeRing::new`, freed once.
+        drop(unsafe { (Box::from_raw(self.buf), Box::from_raw(self.marks)) });
+    }
+}
+
 impl traits::RxRing for FakeRing {
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: test-only aliasing; the buffer is never fed while a
-        // returned slice is live (see `feed`).
-        let arr: &[u8; RING_LEN] = unsafe { &*self.0.buf.get() };
-        &arr[..]
+    type Bytes = RingBytes;
+    type Marks = RingMarks;
+
+    fn bytes(&self) -> Ring<RingBytes> {
+        // SAFETY: the storage lives as long as the engine's clone, and a test
+        // feeds it only while the
+        // engine does not read it (see `feed`).
+        unsafe { Ring::from_ptr(self.0.buf) }
     }
 
     fn written(&self) -> u32 {
         self.0.written.get()
     }
 
-    fn marks(&self) -> &[u32] {
+    fn marks(&self) -> Ring<RingMarks> {
         // SAFETY: as `bytes`.
-        let arr: &[u32; MARKS_LEN] = unsafe { &*self.0.marks.get() };
-        &arr[..]
+        unsafe { Ring::from_ptr(self.0.marks) }
     }
 
     fn marked(&self) -> u32 {
