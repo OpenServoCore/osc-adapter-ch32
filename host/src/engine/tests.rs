@@ -1000,7 +1000,7 @@ fn a_ring_lap_mid_stream_is_counted_not_silent() {
     let mut seqs = Vec::new();
     let t = loop {
         match r.bus.poll() {
-            Some(Event::Status { payload, .. }) => seqs.push(payload.u8_at(0)),
+            Some(Event::Status { payload, .. }) => seqs.push(payload.get(0).ok()),
             Some(Event::Done(t)) => break t,
             None => panic!("stream never finished"),
             Some(other) => panic!("unexpected {other:?}"),
