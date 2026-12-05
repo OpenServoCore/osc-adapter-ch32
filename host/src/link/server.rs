@@ -20,7 +20,7 @@ use crate::engine::{
 use crate::records::{MAX_REQUEST, MAX_RESPONSE, REQUEST_BUFFER_LEN, RecordSink};
 use crate::traits::{Deadline, Providers};
 
-use super::wire;
+use super::{built, wire};
 
 /// An adapter-level action a request asked for: nothing the engine serves,
 /// everything the chip must. The server queues it (answering on the pipe);
@@ -171,12 +171,13 @@ impl LinkServer {
     ) -> usize {
         let mut at = bytes.start;
         while at < bytes.end && !self.breached {
-            let Some(out) = sink.slot() else {
+            let mut n = 0;
+            if !sink.record(|out| {
+                let (taken, record) = self.take(at..bytes.end, bus, out);
+                n = taken;
+                record
+            }) {
                 break;
-            };
-            let (n, record) = self.take(at..bytes.end, bus, out);
-            if record > 0 {
-                sink.commit(record);
             }
             if n == 0 {
                 break;
@@ -190,66 +191,78 @@ impl LinkServer {
         }
     }
 
-    /// Drain engine events into records while `sink` has slots. Call freely
+    /// Drain engine events into records while `sink` has room. Call freely
     /// (idle loop, after ISR wakes, after `on_pipe`).
     pub fn pump<P: Providers>(&mut self, bus: &mut HostBus<P>, sink: &mut impl RecordSink) {
-        while let Some(out) = sink.slot() {
-            let record = match bus.poll() {
-                Some(Event::Status {
+        let mut idle = false;
+        while !idle && sink.record(|out| self.pump_one(bus, out, &mut idle)) {}
+    }
+
+    /// Builds the record of the next engine event in `out` and returns its
+    /// length. Sets `idle` when no event waits.
+    fn pump_one<P: Providers>(
+        &mut self,
+        bus: &mut HostBus<P>,
+        out: &mut [u8],
+        idle: &mut bool,
+    ) -> usize {
+        built(match bus.poll() {
+            Some(Event::Status {
+                slot,
+                id,
+                inst,
+                payload,
+            }) => {
+                let seq = self.active.map_or(SEQ_NONE, |a| a.seq);
+                rec::osc_frame(
+                    out,
+                    seq,
                     slot,
-                    id,
-                    inst,
-                    payload,
-                }) => {
-                    let seq = self.active.map_or(SEQ_NONE, |a| a.seq);
-                    rec::osc_frame(
-                        out,
-                        seq,
-                        slot,
-                        id.as_byte(),
-                        inst.as_byte(),
-                        payload.segments(),
-                    )
-                }
-                Some(Event::TbFrame {
-                    slot,
-                    cmd,
-                    status,
-                    addr,
-                    flags,
-                    data,
-                }) => {
-                    let seq = self.active.map_or(SEQ_NONE, |a| a.seq);
-                    rec::tb_frame(out, seq, slot, cmd, status, addr, flags, data.segments())
-                }
-                Some(Event::Done(t)) => {
-                    let a = self.take_active();
-                    let (mode, bps) = (self.mode, bus.bps());
-                    rec::done(out, a.seq, a.kind, |r| match a.kind {
-                        rec::SET_BUS => {
-                            r[0] = mode;
-                            tinyslice::put_le_bytes(&mut r[1..5], bps);
-                            5
-                        }
-                        rec::OSC_DEADLINE => 0,
-                        _ => exchange_result(&t).write(r),
-                    })
-                }
-                Some(Event::WireDone { tick }) => {
-                    let a = self.take_active();
-                    rec::done(out, a.seq, a.kind, |r| {
-                        if a.kind == rec::WIRE_BAUD {
-                            return 0;
-                        }
-                        tinyslice::put_le_bytes(&mut r[..4], tick);
-                        4
-                    })
-                }
-                None => return,
+                    id.as_byte(),
+                    inst.as_byte(),
+                    payload.segments(),
+                )
             }
-            .len();
-            sink.commit(record);
-        }
+            Some(Event::TbFrame {
+                slot,
+                cmd,
+                status,
+                addr,
+                flags,
+                data,
+            }) => {
+                let seq = self.active.map_or(SEQ_NONE, |a| a.seq);
+                rec::tb_frame(out, seq, slot, cmd, status, addr, flags, data.segments())
+            }
+            Some(Event::Done(t)) => {
+                let a = self.take_active();
+                let (mode, bps) = (self.mode, bus.bps());
+                rec::done(out, a.seq, a.kind, |r| match a.kind {
+                    rec::SET_BUS => {
+                        let [b0, b1, b2, b3] = bps.to_le_bytes();
+                        *r.first_chunk_mut().ok_or(rec::Error::DoesNotFit)? =
+                            [mode, b0, b1, b2, b3];
+                        Ok(5)
+                    }
+                    rec::OSC_DEADLINE => Ok(0),
+                    _ => exchange_result(&t).write(r),
+                })
+            }
+            Some(Event::WireDone { tick }) => {
+                let a = self.take_active();
+                rec::done(out, a.seq, a.kind, |r| {
+                    if a.kind == rec::WIRE_BAUD {
+                        return Ok(0);
+                    }
+                    *r.first_chunk_mut().ok_or(rec::Error::DoesNotFit)? = tick.to_le_bytes();
+                    Ok(4)
+                })
+            }
+            None => {
+                *idle = true;
+                return 0;
+            }
+        })
     }
 
     /// Serves the request at the front of `bytes` if it is whole. Returns
@@ -266,7 +279,7 @@ impl LinkServer {
         let Some(len) = b.get(..2) else {
             return (0, 0);
         };
-        let len = 2 + tinyslice::get_le_bytes(len) as usize;
+        let len = 2 + u16::from_le_bytes([len[0], len[1]]) as usize;
         if !(HEADER..=MAX_REQUEST).contains(&len) {
             self.breached = true;
             return (2, error(out, SEQ_NONE, KIND_NONE, rec::ERR_FRAMING));
@@ -274,7 +287,7 @@ impl LinkServer {
         let Some(request) = b.get(..len) else {
             return (0, 0);
         };
-        let (kind, seq) = (request[2], tinyslice::get_le_bytes(&request[3..5]) as u16);
+        let (kind, seq) = (request[2], u16::from_le_bytes([request[3], request[4]]));
         let body = Span {
             at: bytes.start + HEADER,
             len: len - HEADER,
@@ -532,7 +545,7 @@ impl LinkServer {
                         ..self.adapter.diag
                     },
                 };
-                rec::done(out, seq, kind, |r| info.write(r)).len()
+                built(rec::done(out, seq, kind, |r| info.write(r)))
             }
             Req::Rails { state, mask } => {
                 let a = &mut self.adapter;
@@ -540,15 +553,14 @@ impl LinkServer {
                 a.rails = (a.rails & !mask) | (state & mask);
                 a.rails_dirty |= mask != 0;
                 let rails = a.rails;
-                rec::done(out, seq, kind, |r| {
-                    r[0] = rails;
-                    1
-                })
-                .len()
+                built(rec::done(out, seq, kind, |r| {
+                    *r.first_mut().ok_or(rec::Error::DoesNotFit)? = rails;
+                    Ok(1)
+                }))
             }
             Req::AdapterIap => {
                 self.adapter.enter_loader = true;
-                rec::done(out, seq, kind, |_| 0).len()
+                built(rec::done(out, seq, kind, |_| Ok(0)))
             }
             Req::SetBus { mode, bps } => {
                 let defined = match mode {
@@ -595,7 +607,7 @@ impl LinkServer {
 
 /// Builds an ERROR in `out` and returns its length.
 fn error(out: &mut [u8], seq: u16, kind: u8, code: u8) -> usize {
-    rec::error(out, seq, kind, code).len()
+    built(rec::error(out, seq, kind, code))
 }
 
 #[cfg(test)]
@@ -623,27 +635,28 @@ mod tests {
             .count()
     }
 
-    /// The adapter's IN queue as a sink: a slot only while a whole response
+    /// The adapter's IN queue as a sink: room only while a whole response
     /// fits, and a record that does not fit is refused.
     struct Bounded {
         free: usize,
         refused: usize,
-        slot: [u8; MAX_RESPONSE],
         records: Vec<Vec<u8>>,
     }
 
     impl RecordSink for Bounded {
-        fn slot(&mut self) -> Option<&mut [u8]> {
-            (self.free >= MAX_RESPONSE).then_some(&mut self.slot[..])
-        }
-
-        fn commit(&mut self, len: usize) {
+        fn record(&mut self, build: impl FnOnce(&mut [u8]) -> usize) -> bool {
+            if self.free < MAX_RESPONSE {
+                return false;
+            }
+            let mut room = [0; MAX_RESPONSE];
+            let len = build(&mut room);
             if len > self.free {
                 self.refused += 1;
-            } else {
+            } else if len > 0 {
                 self.free -= len;
-                self.records.push(self.slot[..len].to_vec());
+                self.records.push(room[..len].to_vec());
             }
+            true
         }
     }
 
@@ -657,7 +670,6 @@ mod tests {
         let mut sink = Bounded {
             free: 4096,
             refused: 0,
-            slot: [0; MAX_RESPONSE],
             records: Vec::new(),
         };
         r.store.write(0, &packet);
@@ -696,7 +708,6 @@ mod tests {
         let mut full = Bounded {
             free: MAX_RESPONSE - 1,
             refused: 0,
-            slot: [0; MAX_RESPONSE],
             records: Vec::new(),
         };
         r.server.pump(&mut r.bus, &mut full);

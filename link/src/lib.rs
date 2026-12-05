@@ -26,12 +26,12 @@
 //! use osc_adapter_link::record::{self, Info, Record, Response};
 //!
 //! let mut out = [0u8; 16];
-//! let req = record::request(&mut out, record::GET_INFO, 7, &[]);
+//! let req = record::request(&mut out, record::GET_INFO, 7, &[])?;
 //! assert_eq!(req, [3, 0, record::GET_INFO, 7, 0]);
 //!
 //! # let mut pipe = [0u8; 64];
 //! # let sent = Info { max_request: 512, max_response: 300, ..Info::default() };
-//! # let n = record::done(&mut pipe, 7, record::GET_INFO, |r| sent.write(r)).len();
+//! # let n = record::done(&mut pipe, 7, record::GET_INFO, |r| sent.write(r))?.len();
 //! // `pipe[..n]` holds what the adapter sent back.
 //! let (rec, used) = Record::parse(&pipe[..n]).unwrap().expect("one whole record");
 //! assert_eq!((rec.seq, used), (7, n));
@@ -40,6 +40,7 @@
 //! };
 //! let info = Info::parse(result).expect("an INFO result");
 //! assert_eq!(info.max_request, 512);
+//! # Ok::<(), record::Error>(())
 //! ```
 #![no_std]
 #![warn(missing_docs)]

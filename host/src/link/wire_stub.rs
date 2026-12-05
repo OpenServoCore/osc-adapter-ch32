@@ -6,6 +6,8 @@ use osc_adapter_link::record;
 use crate::engine::{HostBus, Span};
 use crate::traits::Providers;
 
+use super::built;
+
 pub(super) fn handle<P: Providers>(
     kind: u8,
     seq: u16,
@@ -13,5 +15,5 @@ pub(super) fn handle<P: Providers>(
     _bus: &mut HostBus<P>,
     out: &mut [u8],
 ) -> usize {
-    record::error(out, seq, kind, record::ERR_UNSUPPORTED).len()
+    built(record::error(out, seq, kind, record::ERR_UNSUPPORTED))
 }

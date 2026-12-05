@@ -116,20 +116,19 @@ fn enumerated(high_speed: bool) -> (Pipe<FakeEndpoints>, FakeEndpoints) {
 fn queue(p: &mut Pipe<FakeEndpoints>, bytes: &[u8]) {
     let mut sink = p.sink();
     for record in bytes.chunks(MAX_RESPONSE) {
-        sink.slot().expect("room")[..record.len()].copy_from_slice(record);
-        sink.commit(record.len());
+        assert!(sink.record(|room| put(room, record)), "room");
     }
 }
 
 /// Queues one record if the sink has a slot for it.
 fn try_queue(p: &mut Pipe<FakeEndpoints>, record: &[u8]) -> bool {
-    let mut sink = p.sink();
-    let Some(slot) = sink.slot() else {
-        return false;
-    };
-    slot[..record.len()].copy_from_slice(record);
-    sink.commit(record.len());
-    true
+    p.sink().record(|room| put(room, record))
+}
+
+/// Writes `record` at the front of `room` and returns its length.
+fn put(room: &mut [u8], record: &[u8]) -> usize {
+    room[..record.len()].copy_from_slice(record);
+    record.len()
 }
 
 /// The host takes the armed IN packet.
@@ -942,8 +941,9 @@ fn filler() -> Vec<u8> {
     let n = rec::done(&mut v, rec::SEQ_NONE, rec::GET_INFO, |r| {
         let n = MAX_RESPONSE - 6;
         r[..n].fill(0xEE);
-        n
+        Ok(n)
     })
+    .unwrap()
     .len();
     assert_eq!(n, MAX_RESPONSE);
     v
@@ -1731,13 +1731,14 @@ fn a_slot_never_overlaps_the_packet_in_flight() {
             // packet in flight changes its bytes before the host reads
             // them, which the fake refuses.
             while extra < 20 {
-                let mut sink = p.sink();
-                let Some(slot) = sink.slot() else {
+                let fill = 0xE0 | (extra as u8 % 16);
+                if !p.sink().record(|slot| {
+                    slot.fill(fill);
+                    MAX_RESPONSE
+                }) {
                     break;
-                };
-                slot.fill(0xE0 | (extra as u8 % 16));
-                sink.commit(MAX_RESPONSE);
-                queued.extend_from_slice(&[0xE0 | (extra as u8 % 16); MAX_RESPONSE]);
+                }
+                queued.extend_from_slice(&[fill; MAX_RESPONSE]);
                 extra += 1;
             }
             host_takes(&mut p, &ep);
@@ -1849,23 +1850,23 @@ fn the_host_reads_every_record_in_order_whatever_the_lengths() {
                 match rng.below(1000) {
                     r if r < queue_below => {
                         let len = 5 + rng.below(MAX_RESPONSE as u32 - 4) as usize;
-                        let mut sink = p.sink();
-                        if let Some(slot) = sink.slot() {
+                        let mut record = Vec::new();
+                        p.sink().record(|slot| {
                             slot.fill(0xEE);
                             for b in &mut slot[..len] {
                                 fill = fill.wrapping_add(1);
                                 *b = fill;
                             }
-                            let record = slot[..len].to_vec();
-                            sink.commit(len);
-                            sessions.last_mut().unwrap().0.extend_from_slice(&record);
-                        }
+                            record.extend_from_slice(&slot[..len]);
+                            len
+                        });
+                        sessions.last_mut().unwrap().0.extend_from_slice(&record);
                     }
                     r if r < send_below => {
                         if p.can_send() {
                             p.send_packet();
                             let &(_, n) = ep.in_spans().last().unwrap();
-                            if n < mps && p.queue.has_unsent() {
+                            if n < mps && !p.queue.is_empty() {
                                 short_at_mark += 1;
                             }
                         }
@@ -1919,7 +1920,9 @@ fn the_iap_done_and_its_zlp_leave_before_the_reset() {
         let (mut p, ep) = enumerated(hs);
         let mut r = rig_on(ep.store());
         let mut done = [0u8; 16];
-        let done_len = rec::done(&mut done, 0x31, ADAPTER_IAP, |_| 0).len();
+        let done_len = rec::done(&mut done, 0x31, ADAPTER_IAP, |_| Ok(0))
+            .unwrap()
+            .len();
         queue(&mut p, &vec![0xF0; mps - done_len]);
         ep.host_out(&req(ADAPTER_IAP, 0x31, &[]), true);
         p.poll();
@@ -2074,7 +2077,7 @@ fn stall_then_read(hs: bool, mps: usize, transfers: usize) -> Stalled {
         }
         if unsent.is_none() && pass - last_sent > 100 {
             assert!(!ep.out_accepting(), "the endpoint parked");
-            assert!(!p.queue.has_slot(), "parked on a full queue");
+            assert!(!p.queue.can_reserve(MAX_RESPONSE), "parked on a full queue");
             unsent = Some(
                 packets
                     .iter()

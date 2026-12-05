@@ -76,12 +76,6 @@ pub(crate) fn requests(range: Range<usize>) -> &'static mut [u8] {
 static EP1_IN_QUEUE: SyncUnsafeCell<DmaBuf<IN_QUEUE_LEN>> =
     SyncUnsafeCell::new(DmaBuf([0; IN_QUEUE_LEN]));
 
-/// The first byte of the IN queue's storage, the field the DMA reads.
-fn in_queue_base() -> *mut u8 {
-    // SAFETY: as `requests_base`.
-    unsafe { (&raw mut (*EP1_IN_QUEUE.get()).0).cast() }
-}
-
 /// The UID's three words as bytes, each word most significant byte first,
 /// so the serial string reads each word as one hex number.
 fn uid_bytes(words: [u32; 3]) -> [u8; 12] {
@@ -287,14 +281,14 @@ impl traits::Endpoints for Endpoints {
             .write(|w| w.set_mask_uep_r_res(EpRxResponse::NAK));
     }
 
-    fn in_storage(&mut self) -> &mut [u8] {
-        // SAFETY: the main loop is the one software owner of the IN queue:
-        // no vector touches it, and the slice is dropped before the pipe
-        // takes it again, so no two slices are live at once. The controller
-        // only reads, and only the bytes of an armed IN packet, which the
-        // driver does not write until its IN completes or the endpoint is
-        // parked (trait contract).
-        unsafe { core::slice::from_raw_parts_mut(in_queue_base(), IN_QUEUE_LEN) }
+    unsafe fn in_storage(&mut self) -> &'static mut [u8; IN_QUEUE_LEN] {
+        // SAFETY: the caller takes the IN storage at most once (trait
+        // contract) and is its one software owner from then on: no vector
+        // touches it. The
+        // controller only reads, and only the bytes of an armed IN packet,
+        // which the pipe does not write until its IN completes or the
+        // endpoint is parked (trait contract).
+        unsafe { &mut (*EP1_IN_QUEUE.get()).0 }
     }
 
     fn move_request(&mut self, from: Range<usize>, to: usize) {
@@ -316,10 +310,9 @@ impl traits::Endpoints for Endpoints {
         }
     }
 
-    fn in_send(&mut self, offset: usize, len: usize, data1: bool) {
+    fn in_send(&mut self, packet: *const u8, len: usize, data1: bool) {
         let d = dregs();
-        d.ep_tx_dma(EP1_IDX)
-            .write_value(in_queue_base() as u32 + offset as u32);
+        d.ep_tx_dma(EP1_IDX).write_value(packet as u32);
         d.ep_t_len(1).write(|w| w.set_len(len as u16));
         d.ep_tx_ctrl(1).modify(|w| {
             w.set_mask_uep_t_tog(tog(data1));

@@ -8,7 +8,7 @@ use crate::engine::shape::InvalidReason;
 use crate::engine::{HostBus, Span, SubmitError};
 use crate::traits::{EdgeCapture, Providers};
 
-use super::DRAIN_MAX;
+use super::{DRAIN_MAX, built};
 
 enum Op {
     Send(Span),
@@ -63,7 +63,7 @@ pub(super) fn handle<P: Providers>(
     out: &mut [u8],
 ) -> usize {
     let Some(op) = parse(kind, bus.store(body.at..body.end()), body.at) else {
-        return record::error(out, seq, kind, record::ERR_MALFORMED).len();
+        return built(record::error(out, seq, kind, record::ERR_MALFORMED));
     };
     let res = match op {
         Op::Drain(max) => {
@@ -79,14 +79,13 @@ pub(super) fn handle<P: Providers>(
             bus.edges().drain_falls(&mut falls, max);
             let overflow = bus.edges().overflow();
             let now = bus.now();
-            return record::done(out, seq, kind, |r| {
+            return built(record::done(out, seq, kind, |r| {
                 record::write_edges(r, overflow, now, &falls, &rises)
-            })
-            .len();
+            }));
         }
         Op::Reset => {
             bus.edges().reset();
-            return record::done(out, seq, kind, |_| 0).len();
+            return built(record::done(out, seq, kind, |_| Ok(0)));
         }
         Op::Panic => {
             // The compiler cannot see the zero, so the division stays and
@@ -114,7 +113,7 @@ pub(super) fn handle<P: Providers>(
         Err(SubmitError::Invalid(InvalidReason::BadRate)) => record::ERR_BAD_RATE,
         Err(SubmitError::Invalid(_)) => record::ERR_MALFORMED,
     };
-    record::error(out, seq, kind, code).len()
+    built(record::error(out, seq, kind, code))
 }
 
 #[cfg(test)]

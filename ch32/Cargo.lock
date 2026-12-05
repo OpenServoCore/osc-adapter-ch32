@@ -93,6 +93,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
 
 [[package]]
+name = "dma-buffers"
+version = "0.1.0"
+source = "git+https://github.com/OpenServoCore/dma-buffers?branch=main#b9f0677fc7a31f66f1179b546a1ea7ec319a5068"
+
+[[package]]
 name = "embedded-hal"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -154,6 +159,7 @@ dependencies = [
 name = "osc-host"
 version = "0.1.0"
 dependencies = [
+ "dma-buffers",
  "heapless",
  "osc-adapter-link",
  "osc-protocol",
