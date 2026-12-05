@@ -16,6 +16,7 @@ repository.workspace   = true
 bench = []
 
 [dependencies]
+heapless = { version = "0.9", default-features = false }
 osc-adapter-link.workspace = true
 osc-protocol.workspace = true
 osc-servo-abi.workspace = true

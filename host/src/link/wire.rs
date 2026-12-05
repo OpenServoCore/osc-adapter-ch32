@@ -68,19 +68,19 @@ pub(super) fn handle<P: Providers>(
     let res = match op {
         Op::Drain(max) => {
             let max = (max as usize).min(DRAIN_MAX);
-            let mut falls = [0u16; DRAIN_MAX];
-            let mut rises = [0u16; DRAIN_MAX];
+            let mut falls = heapless::Vec::<u16, DRAIN_MAX>::new();
+            let mut rises = heapless::Vec::<u16, DRAIN_MAX>::new();
             // Rises snapshot FIRST: an edge pair landing between the two
             // ring reads then tears as fall-now/rise-later, and the client
             // defers the surplus falls until their rises drain (the wire
             // idles high, falls lead). Falls-first would tear the other
             // way - a rise shipped a batch ahead of its fall.
-            let rn = bus.edges().drain_rises(&mut rises[..max]);
-            let fn_ = bus.edges().drain_falls(&mut falls[..max]);
+            bus.edges().drain_rises(&mut rises, max);
+            bus.edges().drain_falls(&mut falls, max);
             let overflow = bus.edges().overflow();
             let now = bus.now();
             return record::done(out, seq, kind, |r| {
-                record::write_edges(r, overflow, now, &falls[..fn_], &rises[..rn])
+                record::write_edges(r, overflow, now, &falls, &rises)
             })
             .len();
         }
