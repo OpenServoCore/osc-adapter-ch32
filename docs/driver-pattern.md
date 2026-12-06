@@ -136,26 +136,25 @@ The split rests on three observations:
 
 ### 2.6 The role × abstraction grid
 
-The crate stack of sec 2.4 describes one *bus role*. A project that ships both ends of a bus repeats the stack per role, and the crate names form a grid. The rows are the abstraction tiers (directories), and the columns are the roles (crate-name families). The roles are **servo** (bus device) and **host** (bus scheduler). These are role names and not hardware kinds. A sensor node speaks the servo role without a motor, and products (`dev`, `adapter`) appear only at the board tier. The host column is spread over four repositories, and this one holds its chip lib and board bin:
+The crate stack of sec 2.4 describes one *bus role*. A project that ships both ends of a bus repeats the stack per role, and the crate names form a grid. The rows are the abstraction tiers (directories), and the columns are the roles (crate-name families). The roles are **servo** and **bus controller**. The servo is the bus device. The bus controller runs the wire and keeps the protocol timing. These are role names and not hardware kinds. A sensor node speaks the servo role without a motor, and products (`dev`, `adapter`) appear only at the board tier. The bus-controller column mirrors the servo column of [osc-servo-drivers](https://github.com/OpenServoCore/osc-servo-drivers/blob/main/docs/driver-pattern.md). It is spread over four repositories, and this one holds its chip lib and board bin:
 
-| | host |
+| | bus controller |
 |---|---|
-| domain types (chip-agnostic) | `osc-adapter-link` |
-| core lib (chip-agnostic) | `osc-bus-controller`, `osc-adapter-core` |
+| core lib (chip-agnostic) | `osc-bus-controller`, `osc-adapter-core`, `osc-adapter-link` |
 | chip lib (orchestration) | `osc-adapter-ch32` |
 | board bins | `osc-adapter-wchlinke`, a bin of `osc-adapter-ch32` (`boards/osc-adapter-wchlinke/`) |
 
-`osc-adapter-link` holds the records that the core lib serves and that a client program builds and parses. It is the one crate of the column that a client depends on.
+`osc-adapter-link` holds the records that the link server of `osc-adapter-core` serves and that a client program builds and parses. It takes the bus commands from `osc-bus-controller`. It is the one crate of the column that a client depends on. A robot's main controller can run `osc-bus-controller` over its own chip lib, with no adapter crates.
 
 Foundation crates, `osc-protocol` among them, belong to no column.
 
 The grid has five laws:
 
 1. **Depend downward only, within a column.** A board bin depends on its chip lib, and the chip lib on its core libs. Nothing depends sideways or upward.
-2. **Never depend across columns.** The two ends meet only on the wire (`osc-protocol` encodes it) or inside a simulation that closes both ends. A host crate that imports a servo crate (or the other way around) is a layering bug.
+2. **Never depend across columns.** The two ends meet only on the wire (`osc-protocol` encodes it) or inside a simulation that closes both ends. A bus-controller crate that imports a servo crate (or the other way around) is a layering bug.
 3. **`hal::*` appears only in the `osc-*-ch32` orchestration crates.** This is the build-time invariant of sec 2.4, applied per role.
-4. **Foundation crates stay end-neutral.** The shared row holds no servo-shaped or host-shaped types. Each end brings its own vocabulary.
-5. **Roles compose on one die.** A limb gateway instantiates the servo stack toward its upstream bus and the host stack toward its downstream bus. The grid names roles and not chips, which is why the columns must never be merged.
+4. **Foundation crates stay end-neutral.** The shared row holds no servo-shaped or bus-controller-shaped types. Each end brings its own vocabulary.
+5. **Roles compose on one die.** A limb gateway instantiates the servo stack toward its upstream bus and the bus-controller stack toward its downstream bus. The grid names roles and not chips, which is why the columns must never be merged.
 
 ## 3. The driver convention
 
