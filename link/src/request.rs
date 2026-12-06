@@ -9,7 +9,7 @@ use osc_protocol::wire::{Id, Inst};
 
 /// One bus command. Exactly one DONE or ERROR answers it.
 pub enum Command<'a> {
-    /// One osc-native instruction, any opcode, management included
+    /// One OSC protocol instruction, any opcode, management included
     /// (OSC_EXCHANGE without `STREAM`, link sec 6.1). The adapter derives
     /// the instruction's shape from `id`, `inst` and `payload` before
     /// anything touches the wire, and collects the replies the shape owes.
