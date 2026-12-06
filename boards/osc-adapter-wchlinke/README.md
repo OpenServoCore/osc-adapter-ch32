@@ -3,24 +3,23 @@
 The osc adapter image for a stock WCH-LinkE (CH32V305FBP6, board revision R0-1v3). One dongle has two roles and switches between them over USB alone. Neither direction needs a second probe, a button or a soldering iron.
 
 - **Stock WCH-LinkE probe** (`1a86:8010`, RV mode). It flashes and debugs targets with `wlink`, gives SDI print and powers the target's rails.
-- **osc adapter** (`1209:0001`). The image this crate builds. It runs the servo bus, switches the rails and serves the bench instrument requests of the link (wire operations, edge capture and a request that makes the adapter panic).
+- **osc adapter** (`1209:0001`). The image this directory holds, the `osc-adapter-wchlinke` bin of osc-adapter-ch32. It runs the servo bus, switches the rails and serves the bench instrument requests of the link (wire operations, edge capture and a request that makes the adapter panic).
 
 ## How the switch works
 
 The CH32V305's factory ISP cannot be reached on this package. WCH's LinkE firmware is an 8 KB IAP loader (flash `0x0000`, USB `4348:55e0`) plus an APP image at `0x2000`. The stock firmware and this adapter are both APP images under that same loader, and neither direction erases the loader.
 
-- The loader jumps to the APP only when the APP validity words sit at image offsets `0x50` and `0x54` (`0x12345678` and `0x39373533`) and its arm flag (byte 5 of the `@WCH` signature at `0x08037F08`) reads `0x5A`. This crate places the validity words through vector-table entries 20 and 21 (`src/main.rs`). `ci/check-iap-header.sh` checks the placement in CI.
+- The loader jumps to the APP only when the APP validity words sit at image offsets `0x50` and `0x54` (`0x12345678` and `0x39373533`) and its arm flag (byte 5 of the `@WCH` signature at `0x08037F08`) reads `0x5A`. The image places the validity words through vector-table entries 20 and 21 (`main.rs`). `ci/check-iap-header.sh` checks the placement in CI.
 - Flashing through the loader arms the flag again, so a freshly flashed APP boots on the next reset with no manual step.
 
 ## Tools (one-time setup)
 
 - **wlink-iap**, the IAP flasher by cjacker: <https://github.com/cjacker/wlink-iap> (`make && sudo make install`, or keep the binary on `PATH`).
 - **Stock firmware image**, `FIRMWARE_CH32V305.bin`. It is in the install directory of WCH's [WCH-LinkUtility](https://www.wch.cn/downloads/WCH-LinkUtility_ZIP.html), which bundles the firmware of each probe. Version 2.22 is known good. Community mirrors exist, but wch.cn is the authoritative source.
-- **Adapter image**, built from this crate:
+- **Adapter image**, built from the repository root:
 
   ```sh
-  cd boards/osc-adapter-wchlinke
-  cargo build --release
+  cargo image
   llvm-objcopy -O binary \
       target/riscv32imc-unknown-none-elf/release/osc-adapter-wchlinke \
       osc-adapter.bin
@@ -28,7 +27,7 @@ The CH32V305's factory ISP cannot be reached on this package. WCH's LinkE firmwa
 
   `llvm-objcopy` comes with the Rust `llvm-tools` component. The image is linked at `0x2000`, under the loader (see `memory.x`).
 
-  `cargo build --release --features full-speed` builds a test image that offers full speed only (12 Mbit/s, 64-byte bulk packets), for host behavior at full speed. The release image offers high speed.
+  `cargo image --features full-speed` builds a test image that offers full speed only (12 Mbit/s, 64-byte bulk packets), for host behavior at full speed. The release image offers high speed.
 
 ## Stock LinkE to adapter
 

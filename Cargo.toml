@@ -1,15 +1,76 @@
-[workspace]
-resolver = "2"
-members = ["link", "host"]
+[package]
+name        = "osc-adapter-ch32"
+version     = "0.1.0"
+edition     = "2024"
+license     = "MIT OR Apache-2.0"
+description = "The CH32V305 runtime of the OSC USB adapter: the HAL, the providers for osc-bus-controller and osc-adapter-core, the runtime and the WCH-LinkE image."
+repository  = "https://github.com/OpenServoCore/osc-adapter-ch32"
+publish     = false
 
-[workspace.package]
-edition      = "2024"
-rust-version = "1.92"
-license      = "MIT OR Apache-2.0"
-repository   = "https://github.com/OpenServoCore/osc-host-ch32"
+# The WCH-LinkE image. Built with `cargo image` (.cargo/config.toml).
+[[bin]]
+name              = "osc-adapter-wchlinke"
+path              = "boards/osc-adapter-wchlinke/main.rs"
+required-features = ["image"]
+test              = false
+bench             = false
 
-[workspace.dependencies]
-dma-buffers      = "0.1"
-osc-adapter-link = { path = "link" }
-osc-protocol     = "0.1"
-osc-servo-abi    = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
+[dependencies]
+ch32-metapac       = { version = "0.1.2", default-features = false, features = ["pac", "ch32v305fbp6"] }
+dma-buffers        = "0.1"
+osc-adapter-core   = { git = "https://github.com/OpenServoCore/osc-adapter-core", branch = "main" }
+osc-adapter-link   = { git = "https://github.com/OpenServoCore/osc-adapter-link", branch = "main" }
+osc-bus-controller = { git = "https://github.com/OpenServoCore/osc-bus-controller", branch = "main" }
+osc-protocol       = "0.1"
+osc-servo-abi      = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
+critical-section   = "1.2"
+heapless           = { version = "0.9", default-features = false }
+tinymem            = { version = "0.1", optional = true }
+qingke             = { version = "0.8.2", features = ["v4f", "critical-section-impl"], optional = true }
+qingke-rt          = { version = "0.8.2", features = ["v4f"], optional = true }
+
+# RISC-V targets lack hardware CAS; opt into the single-core assumption so
+# RMW lowers to lw/sw pairs instead of pulling in critical-section. Host
+# builds (clippy, unit tests) use portable-atomic's native x86 path.
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+portable-atomic = { version = "1", default-features = false, features = ["unsafe-assume-single-core"] }
+
+[dev-dependencies]
+critical-section = { version = "1.2", features = ["std"] }
+
+[features]
+default = ["bench", "tinymem"]
+rt      = ["ch32-metapac/rt"]
+# The image's memcpy, memmove, memset, memcmp and bcmp; off, they come from
+# compiler_builtins, which the image's mem check refuses.
+tinymem = ["dep:tinymem"]
+# The flashed adapter is the bench instrument: edge capture + raw wire ops.
+bench   = ["osc-adapter-core/bench", "osc-bus-controller/bench"]
+# The controller offers full speed only (12 Mbit/s, 64-byte bulk packets):
+# a test image for host behavior at full speed.
+full-speed = []
+# The WCH-LinkE image: the runtime, the core support crates, and tinymem's
+# unrolled memcpy and memset, which trade flash for speed.
+image   = ["rt", "tinymem", "tinymem/unrolled", "dep:qingke", "dep:qingke-rt"]
+
+# The image's profiles. Unit tests keep the default test profile.
+[profile.dev]
+opt-level     = 3
+lto           = true
+codegen-units = 1
+debug         = 2
+debug-assertions = false
+
+[profile.release]
+opt-level     = 3
+lto           = true
+codegen-units = 1
+panic         = "abort"
+debug         = 2
+
+[profile.test]
+opt-level        = 0
+lto              = false
+codegen-units    = 256
+debug-assertions = true
+overflow-checks  = true

@@ -1,6 +1,6 @@
-# osc-host-ch32
+# osc-adapter-ch32
 
-osc-host-ch32 is the firmware of the osc adapter, a USB adapter for a bus of OSC smart servos. The adapter owns the servo bus. It sends the frames, keeps every reply window and pacing gap of the protocol, and collects the replies. A client on the USB host sends requests and reads records back, and never times anything on the wire. The adapter also speaks tinyboot to servos waiting in their bootloader, and it can serve as bench test equipment for the wire.
+osc-adapter-ch32 is the firmware of the osc adapter, a USB adapter for a bus of OSC smart servos. The adapter owns the servo bus. It sends the frames, keeps every reply window and pacing gap of the protocol, and collects the replies. A client on the USB host sends requests and reads records back, and never times anything on the wire. The adapter also speaks tinyboot to servos waiting in their bootloader, and it can serve as bench test equipment for the wire.
 
 It was built for [OpenServoCore](https://github.com/OpenServoCore), an open smart servo project.
 
@@ -10,77 +10,54 @@ The adapter runs on a stock WCH-LinkE debug probe (CH32V305FBP6, board revision 
 
 ## Crates
 
-| Crate | Folder | What it is |
-|-------|--------|------------|
-| `osc-adapter-link` | [`link`](link) | The records of the link: request and response kinds, codes, the builders and parsers of every record, the bus commands and the USB identity. It is `no_std` and does no I/O. A client program depends on this crate only. |
-| `osc-host` | [`host`](host) | The bus engine, the link server, the USB pipe and the activity LED, built on `osc-adapter-link`. It is chip-agnostic, `no_std` and sans-io, and its tests run on a desktop computer. It also states the adapter's own size limits, which INFO reports. |
-| `osc-host-ch32` | [`ch32`](ch32) | The CH32V305 runtime. It holds the HAL, the providers that implement `osc-host`'s interfaces (the USB endpoints among them), the crash record and the hand-off to the IAP loader. |
-| `osc-adapter-wchlinke` | [`boards/osc-adapter-wchlinke`](boards/osc-adapter-wchlinke) | The image for the WCH-LinkE, with its memory layout and its [README](boards/osc-adapter-wchlinke/README.md). |
+The adapter is built from four crates. This repository holds the last one.
 
-`osc-host` has one feature, `bench`. It turns on the instrument requests of the link (raw wire operations, edge capture and a request that makes the adapter panic). Without it the crate is the basic adapter. `osc-host-ch32` turns `bench` on by default, together with `tinymem`, which links the [tinymem](https://github.com/OpenServoCore/tinymem) mem routines into the image.
+| Crate | What it is |
+|-------|------------|
+| [`osc-bus-controller`](https://github.com/OpenServoCore/osc-bus-controller) | The bus engine: one exchange at a time on the servo bus, every protocol deadline kept on the adapter. It also names the bus commands. It is chip-agnostic, `no_std` and sans-io. |
+| [`osc-adapter-link`](https://github.com/OpenServoCore/osc-adapter-link) | The records of the link: request and response kinds, codes, the builders and parsers of every record and the USB identity. It is `no_std` and does no I/O. A client program depends on this crate only. |
+| [`osc-adapter-core`](https://github.com/OpenServoCore/osc-adapter-core) | The link server, the USB pipe and the activity LED, over the bus engine. It is chip-agnostic, `no_std` and sans-io. It also states the adapter's own size limits, which INFO reports. |
+| `osc-adapter-ch32` | This crate: the CH32V305 runtime. It holds the HAL, the providers that implement the interfaces of the two core crates (the USB endpoints among them), the crash record and the hand-off to the IAP loader, and the image for the WCH-LinkE as the bin `osc-adapter-wchlinke`, with its memory layout and its [README](boards/osc-adapter-wchlinke/README.md) in [`boards/osc-adapter-wchlinke`](boards/osc-adapter-wchlinke). |
 
-The frames on the bus come from [osc-protocol](https://github.com/OpenServoCore/osc-protocol), and the bus rates from [osc-servo-abi](https://github.com/OpenServoCore/osc-servo-abi). `osc-protocol`, `dma-buffers` and `tinymem` come from crates.io. The other dependencies of the OpenServoCore organization are taken from the `main` branch of their repositories. The chip crate and the image have tracked `Cargo.lock` files that pin those revisions.
+`osc-bus-controller` and `osc-adapter-core` have one feature each, `bench`. It turns on the instrument requests of the link (raw wire operations, edge capture and a request that makes the adapter panic). Without it the crates are the basic adapter. `osc-adapter-ch32` turns `bench` on by default, together with `tinymem`, which links the [tinymem](https://github.com/OpenServoCore/tinymem) mem routines into the image.
+
+The frames on the bus come from [osc-protocol](https://github.com/OpenServoCore/osc-protocol), and the bus rates from [osc-servo-abi](https://github.com/OpenServoCore/osc-servo-abi). `osc-protocol`, `dma-buffers` and `tinymem` come from crates.io. The other dependencies of the OpenServoCore organization are taken from the `main` branch of their repositories. The tracked `Cargo.lock` pins those revisions.
 
 ## The link
 
-A client talks to the adapter over USB bulk endpoints with length-prefixed records. Every request draws exactly one final record, except the bench request that makes the adapter panic. The link is specified in [`docs/osc-adapter-link.md`](docs/osc-adapter-link.md). It covers sessions, the record envelope, the requests of each bus mode, the tinyboot exchange, the USB carrier and the instrument requests.
-
-A client written in Rust takes the records from `osc-adapter-link`:
-
-```toml
-[dependencies]
-osc-adapter-link = { git = "https://github.com/OpenServoCore/osc-host-ch32", branch = "main" }
-```
-
-The crate builds and parses records in the caller's buffers and leaves the USB transfers to the client. A session goes like this:
-
-1. Find the adapter by `usb::VID` and `usb::PID`, claim interface 0 and send the vendor control request `usb::USB_REQ_OPEN_SESSION` (link sec 8.2).
-2. Send `GET_INFO` first. Its answer is the first record of the session, and `record::Info` holds the adapter's features and limits (link sec 2, sec 4.1).
-3. Build each request with `record::request`, under a `seq` of the client's choice, with the body that link sec 4 to 9 give for its kind, and write it to EP1 OUT.
-4. Append what EP1 IN delivers to a buffer, split whole records off its front with `record::Record::parse`, and read each one with `record::Response::parse`. FRAMEs come first, then one DONE or ERROR ends the request. The DONE of an exchange carries a `record::ExchangeResult`.
-
-`request::Command` names the bus commands that `OSC_EXCHANGE`, `OSC_RESCUE`, `OSC_DEADLINE`, `SET_BUS` and `TB_EXCHANGE` carry, and `request::Outcome` how an exchange ended. The crate documentation has a worked example.
+A client talks to the adapter over USB bulk endpoints with length-prefixed records. Every request draws exactly one final record, except the bench request that makes the adapter panic. The link is specified in [`docs/osc-adapter-link.md`](https://github.com/OpenServoCore/osc-adapter-link/blob/main/docs/osc-adapter-link.md) of `osc-adapter-link`, the crate a client written in Rust takes the records from.
 
 ## Building
 
-`osc-adapter-link` and `osc-host` build on stable Rust 1.92 or newer:
-
-```sh
-cargo test
-cargo test --features bench
-```
-
-The chip crate and the image need nightly Rust. Their `rust-toolchain.toml` files select a dated nightly, `nightly-2026-11-19`, so every checkout builds with the same compiler. The image is built for `riscv32imc-unknown-none-elf`:
+The crate needs nightly Rust. Its `rust-toolchain.toml` selects a dated nightly, `nightly-2026-11-19`, so every checkout builds with the same compiler. The library and its unit tests build for the computer they run on. The image is built for `riscv32imc-unknown-none-elf` with the `image` feature, which the `cargo image` alias of `.cargo/config.toml` turns on:
 
 ```sh
 rustup target add --toolchain nightly-2026-11-19 riscv32imc-unknown-none-elf
 rustup component add --toolchain nightly-2026-11-19 llvm-tools
-cd boards/osc-adapter-wchlinke
-cargo build --release
+cargo image
 ```
 
 The board README describes how to turn the ELF into a binary and flash it with `wlink-iap`, and how to go back to the stock probe firmware.
 
 ## Contributing
 
-Bug reports and pull requests are welcome on [GitHub](https://github.com/OpenServoCore/osc-host-ch32). CI runs these on every pull request, and they can be run locally first:
+Bug reports and pull requests are welcome on [GitHub](https://github.com/OpenServoCore/osc-adapter-ch32). CI runs these on every pull request, and they can be run locally first:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --features bench -- -D warnings
-cargo test --workspace
-cargo test --workspace --features bench
-(cd ch32 && cargo clippy --tests -- -D warnings && cargo test --lib)
-(cd boards/osc-adapter-wchlinke && cargo build --release)
+cargo clippy --tests -- -D warnings
+cargo test --lib
+cargo check --no-default-features
+cargo clippy --features image --bin osc-adapter-wchlinke --target riscv32imc-unknown-none-elf -- -D warnings
+cargo image
 bash ci/check-iap-header.sh
-(cd boards/osc-adapter-wchlinke && cargo build --release --features full-speed)
+cargo image --features full-speed
 ```
 
 - `ci/check-iap-header.sh` checks that the image carries the IAP loader's validity words. Without them the loader does not start the program.
-- CI also runs the `osc-adapter-link` and `osc-host` tests on Rust 1.92 and under Miri.
-- Source comments cite documents by section: `link sec N` is the link document, `driver-pattern sec N` is [`docs/driver-pattern.md`](docs/driver-pattern.md), `protocol sec N` is the [OSC protocol specification](https://github.com/OpenServoCore/osc-protocol/blob/main/docs/specification.md), and `RM sec N` is WCH's CH32FV2x_V3x reference manual.
+- Source comments cite documents by section: `link sec N` is the [link document](https://github.com/OpenServoCore/osc-adapter-link/blob/main/docs/osc-adapter-link.md), `driver-pattern sec N` is [`docs/driver-pattern.md`](docs/driver-pattern.md), `protocol sec N` is the [OSC protocol specification](https://github.com/OpenServoCore/osc-protocol/blob/main/docs/specification.md), and `RM sec N` is WCH's CH32FV2x_V3x reference manual.
 - Docs are written in the third person and the present tense.
-- A commit subject is `area: lowercase imperative`, like `link: add a request`.
+- A commit subject is `area: lowercase imperative`, like `usb: serve a request`.
 
 ## License
 

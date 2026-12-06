@@ -9,61 +9,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  stable:
-    name: stable (osc-adapter-link, osc-host)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust (stable + clippy + rustfmt)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo fmt --check
-        run: cargo fmt --all -- --check
-      - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: cargo clippy --features bench
-        run: cargo clippy --workspace --all-targets --features bench -- -D warnings
-      - name: cargo test
-        run: cargo test --workspace
-      - name: cargo test --features bench
-        run: cargo test --workspace --features bench
-      - name: cargo doc
-        run: cargo doc --workspace --no-deps --features bench
-        env:
-          RUSTDOCFLAGS: -D warnings
-
-  msrv:
-    name: rust 1.92 (rust-version)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust 1.92
-        uses: dtolnay/rust-toolchain@1.92
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo test
-        run: cargo test -p osc-adapter-link -p osc-host --features bench
-
-  miri:
-    name: miri (osc-adapter-link, osc-host)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust (nightly + miri)
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: miri
-      - uses: Swatinem/rust-cache@v2
-      - name: cargo miri test
-        run: cargo +nightly miri test -p osc-adapter-link -p osc-host --features bench
-
   chip:
-    name: chip (osc-host-ch32)
+    name: chip (osc-adapter-ch32)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: ch32
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust (nightly + clippy + rustfmt)
@@ -72,8 +20,6 @@ jobs:
           toolchain: nightly-2026-11-19
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ch32
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
       - name: cargo clippy
@@ -91,9 +37,6 @@ jobs:
   image:
     name: image (osc-adapter-wchlinke)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: boards/osc-adapter-wchlinke
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust (nightly + target + llvm-tools)
@@ -103,16 +46,11 @@ jobs:
           components: llvm-tools, clippy, rustfmt
           targets: riscv32imc-unknown-none-elf
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: boards/osc-adapter-wchlinke
-      - name: cargo fmt --check
-        run: cargo fmt --all -- --check
       - name: cargo clippy
-        run: cargo clippy --locked --workspace -- -D warnings
-      - name: cargo build --release
-        run: cargo build --locked --release
+        run: cargo clippy --locked --features image --bin osc-adapter-wchlinke --target riscv32imc-unknown-none-elf -- -D warnings
+      - name: cargo image
+        run: cargo image --locked
       - name: IAP header
-        working-directory: ${{ github.workspace }}
         run: bash ci/check-iap-header.sh
-      - name: cargo build --release --features full-speed
-        run: cargo build --locked --release --features full-speed
+      - name: cargo image --features full-speed
+        run: cargo image --locked --features full-speed

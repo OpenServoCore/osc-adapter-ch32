@@ -1,4 +1,1 @@
 target/
-
-# Lock file of the library workspace
-/Cargo.lock

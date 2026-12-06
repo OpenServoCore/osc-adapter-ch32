@@ -5,7 +5,7 @@
 # ever moves them.
 set -euo pipefail
 
-ELF=boards/osc-adapter-wchlinke/target/riscv32imc-unknown-none-elf/release/osc-adapter-wchlinke
+ELF=target/riscv32imc-unknown-none-elf/release/osc-adapter-wchlinke
 OBJCOPY=$(find "$(rustc --print sysroot)" -name llvm-objcopy | head -1)
 
 BIN=$(mktemp)
