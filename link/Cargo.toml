@@ -1,7 +1,7 @@
 [package]
 name        = "osc-adapter-link"
 version     = "0.1.0"
-description = "The records a client exchanges with an osc-native USB adapter: request and response kinds, their builders and parsers, and the USB identity."
+description = "The records a client exchanges with an OSC USB adapter: request and response kinds, their builders and parsers, and the USB identity."
 readme      = "../README.md"
 keywords    = ["servo", "usb", "adapter", "protocol", "no-std"]
 categories  = ["embedded", "no-std", "encoding"]

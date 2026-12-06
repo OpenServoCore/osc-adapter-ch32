@@ -6,7 +6,7 @@ name        = "osc-adapter-wchlinke"
 version     = "0.1.0"
 edition     = "2024"
 license     = "MIT OR Apache-2.0"
-description = "The osc-native USB adapter image for a WCH-LinkE."
+description = "The OSC USB adapter image for a WCH-LinkE."
 repository  = "https://github.com/OpenServoCore/osc-host-ch32"
 publish     = false
 

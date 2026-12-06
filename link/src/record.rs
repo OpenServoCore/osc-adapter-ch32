@@ -24,7 +24,7 @@ pub const RAILS: u8 = 0x01;
 pub const ADAPTER_IAP: u8 = 0x02;
 /// SET_BUS: sets the bus mode and rate together (link sec 5).
 pub const SET_BUS: u8 = 0x10;
-/// OSC_EXCHANGE: one osc-native instruction and the replies it owes (link
+/// OSC_EXCHANGE: one OSC protocol instruction and the replies it owes (link
 /// sec 6.1).
 pub const OSC_EXCHANGE: u8 = 0x20;
 /// OSC_RESCUE: the rescue pulse, then the bus at 500000 (link sec 6.3).

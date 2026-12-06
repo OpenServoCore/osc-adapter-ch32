@@ -7,13 +7,13 @@ It sends requests over a reliable ordered byte pipe, and the adapter
 answers with records.
 
 The servo bus speaks two protocols, and the adapter speaks both: the
-osc-native protocol to running servos, and tinyboot to servos waiting in
+OSC protocol to running servos, and tinyboot to servos waiting in
 their bootloader. Exactly one is live at a time (sec 5). The adapter
 enforces that, not the client, so a client written by anyone in any
 language cannot mix the two on the wire.
 
 A bare `sec N` is a section of this document. `protocol sec N` is a section
-of the [osc-native specification](https://github.com/OpenServoCore/osc-protocol/blob/main/docs/specification.md).
+of the [OSC protocol specification](https://github.com/OpenServoCore/osc-protocol/blob/main/docs/specification.md).
 
 ## 1. Goals and non-goals
 
@@ -258,7 +258,7 @@ their bootloaders for the next session to find them.
 
 ### 6.1 OSC_EXCHANGE
 
-One osc-native instruction, any opcode, management included. The adapter
+One OSC protocol instruction, any opcode, management included. The adapter
 derives the instruction's shape from `id`, `inst` and `payload` (protocol
 sec 4) and answers `BAD_ID`, `BAD_INST`, `BAD_PAYLOAD` or `TOO_LONG`
 before anything touches the wire. It then sends the break and the frame,

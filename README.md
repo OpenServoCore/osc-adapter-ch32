@@ -1,6 +1,6 @@
 # osc-host-ch32
 
-osc-host-ch32 is the firmware of the osc adapter, a USB adapter for a bus of osc-native smart servos. The adapter owns the servo bus. It sends the frames, keeps every reply window and pacing gap of the protocol, and collects the replies. A client on the USB host sends requests and reads records back, and never times anything on the wire. The adapter also speaks tinyboot to servos waiting in their bootloader, and it can serve as bench test equipment for the wire.
+osc-host-ch32 is the firmware of the osc adapter, a USB adapter for a bus of OSC smart servos. The adapter owns the servo bus. It sends the frames, keeps every reply window and pacing gap of the protocol, and collects the replies. A client on the USB host sends requests and reads records back, and never times anything on the wire. The adapter also speaks tinyboot to servos waiting in their bootloader, and it can serve as bench test equipment for the wire.
 
 It was built for [OpenServoCore](https://github.com/OpenServoCore), an open smart servo project.
 
@@ -78,7 +78,7 @@ bash ci/check-iap-header.sh
 
 - `ci/check-iap-header.sh` checks that the image carries the IAP loader's validity words. Without them the loader does not start the program.
 - CI also runs the `osc-adapter-link` and `osc-host` tests on Rust 1.92 and under Miri.
-- Source comments cite documents by section: `link sec N` is the link document, `driver-pattern sec N` is [`docs/driver-pattern.md`](docs/driver-pattern.md), `protocol sec N` is the [osc-native specification](https://github.com/OpenServoCore/osc-protocol/blob/main/docs/specification.md), and `RM sec N` is WCH's CH32FV2x_V3x reference manual.
+- Source comments cite documents by section: `link sec N` is the link document, `driver-pattern sec N` is [`docs/driver-pattern.md`](docs/driver-pattern.md), `protocol sec N` is the [OSC protocol specification](https://github.com/OpenServoCore/osc-protocol/blob/main/docs/specification.md), and `RM sec N` is WCH's CH32FV2x_V3x reference manual.
 - Docs are written in the third person and the present tense.
 - A commit subject is `area: lowercase imperative`, like `link: add a request`.
 

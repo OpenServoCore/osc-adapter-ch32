@@ -1,4 +1,4 @@
-//! The records a client exchanges with an osc-native USB adapter.
+//! The records a client exchanges with an OSC USB adapter.
 //!
 //! An osc adapter owns a servo bus and runs every bus protocol deadline
 //! itself. A client is a program on the USB host, and it never touches the
