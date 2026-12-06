@@ -22,7 +22,7 @@ qingke        = { version = "0.8.2", features = ["v4f", "critical-section-impl"]
 qingke-rt     = { version = "0.8.2", features = ["v4f"] }
 # The program picks the shape of its mem routines: tinymem's unrolled
 # memcpy and memset, which trade flash for speed.
-tinymem       = { git = "https://github.com/OpenServoCore/tinymem", features = ["unrolled"] }
+tinymem       = { version = "0.1", features = ["unrolled"] }
 
 [features]
 # A test image that offers full speed only, off by default.

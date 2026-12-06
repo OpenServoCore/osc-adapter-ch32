@@ -19,7 +19,7 @@ The adapter runs on a stock WCH-LinkE debug probe (CH32V305FBP6, board revision 
 
 `osc-host` has one feature, `bench`. It turns on the instrument requests of the link (raw wire operations, edge capture and a request that makes the adapter panic). Without it the crate is the basic adapter. `osc-host-ch32` turns `bench` on by default, together with `tinymem`, which links the [tinymem](https://github.com/OpenServoCore/tinymem) mem routines into the image.
 
-The frames on the bus come from [osc-protocol](https://github.com/OpenServoCore/osc-protocol), and the bus rates from [osc-servo-abi](https://github.com/OpenServoCore/osc-servo-abi). All dependencies of the OpenServoCore organization are taken from the `main` branch of their repositories. The chip crate and the image have tracked `Cargo.lock` files that pin those revisions.
+The frames on the bus come from [osc-protocol](https://github.com/OpenServoCore/osc-protocol), and the bus rates from [osc-servo-abi](https://github.com/OpenServoCore/osc-servo-abi). `osc-protocol`, `dma-buffers` and `tinymem` come from crates.io. The other dependencies of the OpenServoCore organization are taken from the `main` branch of their repositories. The chip crate and the image have tracked `Cargo.lock` files that pin those revisions.
 
 ## The link
 
