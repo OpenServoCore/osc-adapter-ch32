@@ -1,0 +1,6 @@
+[alias]
+# The WCH-LinkE image, under the IAP loader.
+image = "build --release --features image --bin osc-adapter-wchlinke --target riscv32imc-unknown-none-elf"
+
+[target.riscv32imc-unknown-none-elf]
+rustflags = ["-C", "link-arg=-Tlink.x"]
