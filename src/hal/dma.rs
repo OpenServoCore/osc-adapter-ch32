@@ -1,8 +1,8 @@
 //! DMA1 primitives - the four channels this crate claims: CH3 is the
-//! USART3 RX ring (circular, armed once, never raises an IRQ), CH2 the
-//! USART3 TX arm (one span at a time; completion is the USART TC, never a
-//! channel flag), CH1/CH7 the TIM2 CH3/CH4 edge-capture rings (circular,
-//! armed once, 16-bit).
+//! USART3 RX ring (circular, armed once, raises its IRQ at the half and the
+//! end of the ring), CH2 the USART3 TX arm (one span at a time; completion
+//! is the USART TC, never a channel flag), CH1/CH7 the TIM2 CH3/CH4
+//! edge-capture rings (circular, armed once, 16-bit).
 
 use ch32_metapac::DMA1;
 pub use ch32_metapac::dma::vals::{Dir, Pl, Size};
@@ -29,6 +29,8 @@ pub struct Config {
     pub minc: bool,
     pub pl: Pl,
     pub size: Size,
+    pub htie: bool,
+    pub tcie: bool,
 }
 
 pub fn configure(ch: Channel, cfg: &Config, paddr: u32, maddr: u32, count: u16) {
@@ -44,6 +46,8 @@ pub fn configure(ch: Channel, cfg: &Config, paddr: u32, maddr: u32, count: u16) 
         w.set_psize(cfg.size);
         w.set_msize(cfg.size);
         w.set_pl(cfg.pl);
+        w.set_htie(cfg.htie);
+        w.set_tcie(cfg.tcie);
     });
 }
 
@@ -70,4 +74,10 @@ pub fn disable(ch: Channel) {
 pub fn remaining(ch: Channel) -> u16 {
     let n = (ch as u8 - 1) as usize;
     DMA1.ch(n).ndtr().read().ndt()
+}
+
+/// Clears every flag of `ch` (RM sec 11.3.2, CGIFx).
+#[inline(always)]
+pub fn clear_flags(ch: Channel) {
+    DMA1.ifcr().write(|w| w.set_gif(ch as usize - 1, true));
 }

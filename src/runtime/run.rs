@@ -14,7 +14,6 @@ use crate::providers::edges::Edges;
 use crate::providers::endpoints::Endpoints;
 use crate::providers::loader::Loader;
 use crate::providers::pins::{self, LED_ON, RAIL_ON, RAILS};
-use crate::providers::ring::RxRing;
 use crate::runtime::crash::{
     PHASE_ADAPTER_REQ, PHASE_PIPE, PHASE_PUMP, PHASE_USB_POLL, PHASE_USB_TX,
 };
@@ -62,11 +61,9 @@ pub fn run() -> ! {
         if pipe.take_new_session() {
             Drivers::with_bus(|bus| server.reset_session(bus));
         }
-        // Keep the edge-capture and RX-ring lap accounting honest (main-loop
-        // cadence is their sampling clock; the pump gate below may keep the
-        // engine off the ring for many passes).
+        // Keep the edge-capture lap accounting honest (main-loop cadence is
+        // its sampling clock).
         Edges::poll_accumulate();
-        RxRing::poll_accumulate();
 
         // Inbound pipe bytes -> server -> engine, parsed where they were
         // received and sent from there. The OUT endpoint stays NAK-parked
