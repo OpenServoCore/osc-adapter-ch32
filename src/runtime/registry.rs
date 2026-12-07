@@ -38,9 +38,9 @@ pub type Bus = BusController<LinkEProviders>;
 /// All `&mut` access to the engine is serialized: only the SysTick and
 /// software-interrupt vectors reach in, at one PFIC level (never preempt
 /// each other), and the main loop only inside [`Drivers::with_bus`], which
-/// holds that level off. The USART3 vector above it never touches the
-/// engine. This wrapper asserts that discipline so the cell can live in a
-/// `static`.
+/// holds that level off. The USART3 and DMA1_CH3 vectors above it never
+/// touch the engine. This wrapper asserts that discipline so the cell can
+/// live in a `static`.
 struct BusCell(SyncUnsafeCell<Option<Bus>>);
 // SAFETY: see `BusCell` doc - access is serialized by PFIC level + threshold.
 unsafe impl Sync for BusCell {}

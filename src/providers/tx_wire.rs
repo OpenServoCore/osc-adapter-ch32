@@ -68,6 +68,8 @@ impl traits::TxWire for TxWire {
                 minc: true,
                 pl: dma::Pl::HIGH,
                 size: dma::Size::BITS8,
+                htie: false,
+                tcie: false,
             },
             usart::data_addr(USART3),
             span.as_ptr() as u32,

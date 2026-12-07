@@ -51,6 +51,8 @@ impl RxRing {
                 // deferred behind a TX burst (the arbiter preempts per-beat).
                 pl: dma::Pl::VERYHIGH,
                 size: dma::Size::BITS8,
+                htie: true,
+                tcie: true,
             },
             usart::data_addr(USART3),
             Self::base_addr(),
@@ -65,21 +67,22 @@ impl RxRing {
         unsafe { (*RING.get()).as_ptr() as u32 }
     }
 
-    /// Fold DMA progress into the running count. The main loop calls this
-    /// every pass, so the count stays exact while under one ring lands
-    /// between passes (3.4 ms at 3M) even when nothing walks the ring.
+    /// Fold DMA progress into the running count. The CH3 vector calls this
+    /// at the half and the end of the ring, so the count stays exact however
+    /// long the main loop stalls.
     pub fn poll_accumulate() -> u32 {
         critical_section::with(|_| {
-            // SAFETY: every access runs inside this critical section (main
-            // loop and the USART3 TC path alike).
+            // SAFETY: every access runs inside this critical section (the
+            // engine's reads, the USART3 and DMA1_CH3 vectors alike).
             let count = unsafe { &mut *WRITTEN.get() };
-            count.update(RING_LEN - dma::remaining(dma::Channel::CH3) as usize)
+            fold(count, dma::remaining(dma::Channel::CH3))
         })
     }
 
     /// The break detector fired: the break's `0x00` is the last byte in.
     /// Exact while the caller runs within a byte-time of the break's end
-    /// (the USART3 vector preempts every engine body to hold that).
+    /// (the USART3 vector preempts every engine body and waits for at most
+    /// one CH3 fold to hold that).
     #[inline(always)]
     pub fn mark_break() {
         let at = Self::poll_accumulate().wrapping_sub(1);
@@ -90,6 +93,13 @@ impl RxRing {
         unsafe { (*MARKS.get())[n as usize & (MARKS_LEN - 1)] = at };
         MARKED.store(n.wrapping_add(1), Ordering::Release);
     }
+}
+
+/// CH3's remaining count runs down from `RING_LEN` and reloads to it at the
+/// end of the ring.
+#[inline(always)]
+fn fold(count: &mut WriteCount<Bytes>, remaining: u16) -> u32 {
+    count.update(RING_LEN - remaining as usize)
 }
 
 impl traits::RxRing for RxRing {
@@ -121,5 +131,27 @@ impl traits::RxRing for RxRing {
     #[inline(always)]
     fn marked(&self) -> u32 {
         MARKED.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The remaining count the channel shows after `n` bytes.
+    fn remaining(n: usize) -> u16 {
+        (RING_LEN - n % RING_LEN) as u16
+    }
+
+    #[test]
+    fn folds_at_the_half_and_the_end_of_the_ring_keep_the_count() {
+        const HALF: usize = RING_LEN / 2;
+        let mut count = WriteCount::<Bytes>::new();
+        // Each fold runs late by nothing or by a half ring less one byte,
+        // so two folds lie up to one byte short of a ring apart.
+        for (flag, late) in (1..=8).map(|k| k * HALF).zip([0, HALF - 1].iter().cycle()) {
+            let n = flag + late;
+            assert_eq!(fold(&mut count, remaining(n)), n as u32);
+        }
     }
 }

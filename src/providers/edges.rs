@@ -113,6 +113,8 @@ impl Edges {
                     // beats are sparse (>= 2 bit-times apart per polarity).
                     pl: dma::Pl::MEDIUM,
                     size: dma::Size::BITS16,
+                    htie: false,
+                    tcie: false,
                 },
                 paddr,
                 maddr,
