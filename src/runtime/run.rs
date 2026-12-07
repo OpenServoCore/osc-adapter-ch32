@@ -74,15 +74,18 @@ pub fn run() -> ! {
             crash::phase(PHASE_PIPE);
             server.set_uptime_ticks(systick::ticks64());
             Drivers::with_bus(|bus| {
-                let taken = server.on_pipe(bytes, bus, sink);
-                (taken, bus.held().map(|h| h.at..h.end()))
+                #[cfg(feature = "instrument")]
+                let served = server.on_pipe_instrumented(bytes, bus, sink);
+                #[cfg(not(feature = "instrument"))]
+                let served = server.on_pipe(bytes, bus, sink);
+                served
             })
         }) {
             led.pulse(systick::ticks());
         }
 
         match server.take_adapter_request() {
-            Some(AdapterRequest::EnterBootloader) => {
+            Some(AdapterRequest::EnterLoader) => {
                 crash::phase(PHASE_ADAPTER_REQ);
                 pipe.flush(systick::ticks, systick::TICKS_PER_US);
                 Loader::enter();
@@ -91,7 +94,7 @@ pub fn run() -> ! {
                 rail_3v3.set(level(v3v3, RAIL_ON));
                 rail_5v.set(level(v5, RAIL_ON));
             }
-            None => {}
+            Some(_) | None => {}
         }
 
         // Engine events -> records, while the queue has slots.
