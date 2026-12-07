@@ -6,7 +6,7 @@
 pub mod clocks;
 pub mod deadline;
 pub mod digital_out;
-#[cfg_attr(not(feature = "bench"), path = "edges_stub.rs")]
+#[cfg_attr(not(feature = "instrument"), path = "edges_stub.rs")]
 pub mod edges;
 pub mod endpoints;
 pub mod frame_store;

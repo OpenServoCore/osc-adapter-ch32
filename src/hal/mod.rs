@@ -8,7 +8,7 @@ pub mod iwdg;
 pub mod pfic;
 pub mod rcc;
 pub mod systick;
-#[cfg(feature = "bench")]
+#[cfg(feature = "instrument")]
 pub mod tim2cap;
 pub mod usart;
 pub mod usbhs;

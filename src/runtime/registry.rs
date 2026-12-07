@@ -1,6 +1,6 @@
 //! Driver registry - one cell, one accessor: the `BusController` engine
-//! instance. The link server, the pipe and the LED are main-loop locals in
-//! `runtime::run` (nothing else reaches them); only the bus is shared
+//! instance. The protocol server, the pipe and the LED are main-loop locals
+//! in `runtime::run` (nothing else reaches them); only the bus is shared
 //! between the transport ISRs and the main loop.
 
 use core::cell::SyncUnsafeCell;
@@ -26,7 +26,7 @@ impl Providers for LinkEProviders {
     type Tx = TxWire;
     type Baud = UsartBaud;
     type Store = FrameStore;
-    #[cfg(feature = "bench")]
+    #[cfg(feature = "instrument")]
     type Edges = crate::providers::edges::Edges;
 }
 

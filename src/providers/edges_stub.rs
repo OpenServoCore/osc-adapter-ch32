@@ -1,5 +1,5 @@
-//! `edges` without the `bench` feature: no capture organ, so the runtime's
-//! call sites carry no cfg.
+//! `edges` without the `instrument` feature: no capture organ, so the
+//! runtime's call sites carry no cfg.
 
 pub struct Edges;
 

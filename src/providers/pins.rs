@@ -30,7 +30,7 @@
 
 use ch32_metapac::{GPIOA, GPIOB, GPIOC};
 
-use osc_adapter_core::link::Rails;
+use osc_adapter_core::server::Rails;
 use osc_adapter_core::traits::Level;
 
 use crate::hal::gpio::{self, PinMode};
@@ -82,7 +82,7 @@ pub const fn rail_5v() -> DigitalOut {
 /// Both rail enables are active low.
 pub const RAIL_ON: Level = Level::Low;
 
-/// The board's rails for the link server: 3V3 and 5V, both turned on by
+/// The board's rails for the protocol server: 3V3 and 5V, both turned on by
 /// [`Pins::init`].
 pub const RAILS: Rails = Rails {
     present: 0b11,

@@ -3,7 +3,7 @@
 //! 144 MHz, and all sit above the V305's USARTDIV >= 1 floor (BRR >= 16).
 
 use ch32_metapac::USART3;
-use osc_adapter_link::record::TB_RATES;
+use osc_adapter_protocol::bus::TB_RATES;
 use osc_bus_controller::engine::MIN_BPS;
 use osc_bus_controller::traits::RateRefused;
 use osc_servo_abi::baud::BaudRate;
@@ -55,8 +55,8 @@ pub const fn raw_brr(bps: u32) -> Option<u32> {
 // BRR is 16 bits: 12 of mantissa, 4 of fraction.
 const _: () = assert!(matches!(raw_brr(MIN_BPS), Some(brr) if brr <= 0xFFFF));
 
-// Every tinyboot rate within 2% (link sec 5): a clock change that breaks one
-// fails the build.
+// Every tinyboot rate within 2% (adapter-protocol sec 6): a clock change that
+// breaks one fails the build.
 const _: () = {
     let mut i = 0;
     while i < TB_RATES.len() {

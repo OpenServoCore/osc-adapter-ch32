@@ -157,7 +157,7 @@ dependencies = [
  "dma-buffers",
  "heapless",
  "osc-adapter-core",
- "osc-adapter-link",
+ "osc-adapter-protocol",
  "osc-bus-controller",
  "osc-protocol",
  "osc-servo-abi",
@@ -170,30 +170,28 @@ dependencies = [
 [[package]]
 name = "osc-adapter-core"
 version = "0.1.0"
-source = "git+https://github.com/OpenServoCore/osc-adapter-core?branch=main#dac8e7513a19d5246f2d91932a39ed8a74b6fe5f"
+source = "git+https://github.com/OpenServoCore/osc-adapter-core?branch=main#d5f80261a86b8c790930b1222ef3af060e74d05f"
 dependencies = [
  "dma-buffers",
  "heapless",
- "osc-adapter-link",
+ "osc-adapter-protocol",
  "osc-bus-controller",
  "osc-protocol",
  "osc-servo-abi",
 ]
 
 [[package]]
-name = "osc-adapter-link"
+name = "osc-adapter-protocol"
 version = "0.1.0"
-source = "git+https://github.com/OpenServoCore/osc-adapter-link?branch=main#b3ed9103e2cc913ce5f9f981302122372d8ab326"
+source = "git+https://github.com/OpenServoCore/osc-adapter-protocol?branch=main#2da9f4c9954605992b3fb5b77fc626d8811e707a"
 dependencies = [
  "dma-buffers",
- "osc-bus-controller",
- "osc-protocol",
 ]
 
 [[package]]
 name = "osc-bus-controller"
 version = "0.1.0"
-source = "git+https://github.com/OpenServoCore/osc-bus-controller?branch=main#7e9bbb95e403205accb0bd8b07ead46f1f0d222f"
+source = "git+https://github.com/OpenServoCore/osc-bus-controller?branch=main#537ec59c3883914b1d38dc865f8c551edfdb613a"
 dependencies = [
  "dma-buffers",
  "heapless",
@@ -213,7 +211,7 @@ dependencies = [
 [[package]]
 name = "osc-servo-abi"
 version = "0.1.0"
-source = "git+https://github.com/OpenServoCore/osc-servo-abi?branch=main#57ea0066394744dee9498ff772cbbef1f52c8962"
+source = "git+https://github.com/OpenServoCore/osc-servo-abi?branch=main#ac52844299aa20ebea57f197ba67cd477dab82d0"
 dependencies = [
  "bitflags",
  "control-table",
