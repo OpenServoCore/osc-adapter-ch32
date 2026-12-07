@@ -26,7 +26,10 @@ impl Providers for LinkEProviders {
     type Tx = TxWire;
     type Baud = UsartBaud;
     type Store = FrameStore;
-    #[cfg(feature = "instrument")]
+}
+
+#[cfg(feature = "instrument")]
+impl osc_bus_controller::traits::InstrumentProviders for LinkEProviders {
     type Edges = crate::providers::edges::Edges;
 }
 

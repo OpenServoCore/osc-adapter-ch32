@@ -155,7 +155,6 @@ dependencies = [
  "ch32-metapac",
  "critical-section",
  "dma-buffers",
- "heapless",
  "osc-adapter-core",
  "osc-adapter-protocol",
  "osc-bus-controller",
@@ -170,7 +169,7 @@ dependencies = [
 [[package]]
 name = "osc-adapter-core"
 version = "0.1.0"
-source = "git+https://github.com/OpenServoCore/osc-adapter-core?branch=main#d5f80261a86b8c790930b1222ef3af060e74d05f"
+source = "git+https://github.com/OpenServoCore/osc-adapter-core?branch=main#232350e06be429245c0516c5240b56180ce6cf78"
 dependencies = [
  "dma-buffers",
  "heapless",
@@ -183,18 +182,14 @@ dependencies = [
 [[package]]
 name = "osc-adapter-protocol"
 version = "0.1.0"
-source = "git+https://github.com/OpenServoCore/osc-adapter-protocol?branch=main#2da9f4c9954605992b3fb5b77fc626d8811e707a"
-dependencies = [
- "dma-buffers",
-]
+source = "git+https://github.com/OpenServoCore/osc-adapter-protocol?branch=main#5bb4ceb50587b9fefc2f53a15ed615c39ce45431"
 
 [[package]]
 name = "osc-bus-controller"
 version = "0.1.0"
-source = "git+https://github.com/OpenServoCore/osc-bus-controller?branch=main#537ec59c3883914b1d38dc865f8c551edfdb613a"
+source = "git+https://github.com/OpenServoCore/osc-bus-controller?branch=main#e8745b243249871ec20c259ed4f86c8c91e25ab8"
 dependencies = [
  "dma-buffers",
- "heapless",
  "osc-protocol",
  "osc-servo-abi",
 ]

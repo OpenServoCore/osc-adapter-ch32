@@ -24,7 +24,6 @@ osc-bus-controller   = { git = "https://github.com/OpenServoCore/osc-bus-control
 osc-protocol         = "0.1"
 osc-servo-abi        = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
 critical-section     = "1.2"
-heapless             = { version = "0.9", default-features = false }
 tinymem              = { version = "0.1", optional = true }
 qingke               = { version = "0.8.2", features = ["v4f", "critical-section-impl"], optional = true }
 qingke-rt            = { version = "0.8.2", features = ["v4f"], optional = true }
@@ -45,7 +44,7 @@ rt      = ["ch32-metapac/rt"]
 # compiler_builtins, which the image's mem check refuses.
 tinymem = ["dep:tinymem"]
 # The flashed adapter is the bench instrument: edge capture + raw wire ops.
-instrument = ["osc-adapter-core/instrument", "osc-bus-controller/bench"]
+instrument = ["osc-adapter-core/instrument", "osc-bus-controller/instrument"]
 # The controller offers full speed only (12 Mbit/s, 64-byte bulk packets):
 # a test image for host behavior at full speed.
 full-speed = []

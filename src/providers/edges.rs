@@ -12,7 +12,7 @@
 use core::cell::SyncUnsafeCell;
 
 use dma_buffers::ring::{Reader, Ring, WriteCount};
-use osc_bus_controller::traits::{self, DRAIN_MAX};
+use osc_bus_controller::traits;
 
 use crate::hal::{dma, tim2cap};
 
@@ -136,24 +136,15 @@ impl Edges {
     }
 }
 
-/// Appends at most `max` unread entries of `side` to `out`, in capture
-/// order, and stops early when `out` is full.
-fn drain<const N: usize>(
-    side: &mut Side,
-    ring: Ring<Cap>,
-    out: &mut heapless::Vec<u16, N>,
-    max: usize,
-) {
+/// Moves as many unread entries of `side` as `out` holds into `out`, in
+/// capture order, and returns how many.
+fn drain(side: &mut Side, ring: Ring<Cap>, out: &mut [u16]) -> usize {
     let written = side.count.count();
     // Lapped (overflow already flagged): the newest window, in order.
     side.reader.keep_newest(written);
-    let len = out.len();
-    // SAFETY: a heapless::Vec never holds more than its capacity.
-    unsafe { core::hint::assert_unchecked(len <= N) };
-    if let Ok(entries) = side.reader.take(ring, written, max.min(N - len)) {
-        let n = entries.copy_to_uninit(out.spare_capacity_mut()).len();
-        // SAFETY: `copy_to_uninit` initialized the `n` slots past `len`.
-        unsafe { out.set_len(len + n) };
+    match side.reader.take(ring, written, out.len()) {
+        Ok(entries) => entries.copy_to(out),
+        Err(_) => 0,
     }
 }
 
@@ -168,18 +159,18 @@ fn ring(cell: &'static SyncUnsafeCell<Cap>) -> Ring<Cap> {
 }
 
 impl traits::EdgeCapture for Edges {
-    fn drain_falls(&mut self, out: &mut heapless::Vec<u16, DRAIN_MAX>, max: usize) {
+    fn drain_falls(&mut self, out: &mut [u16]) -> usize {
         Self::poll_accumulate();
         // SAFETY: main-loop-only access (module contract).
         let s = unsafe { &mut *STATE.get() };
-        drain(&mut s.falls, ring(&FALLS), out, max)
+        drain(&mut s.falls, ring(&FALLS), out)
     }
 
-    fn drain_rises(&mut self, out: &mut heapless::Vec<u16, DRAIN_MAX>, max: usize) {
+    fn drain_rises(&mut self, out: &mut [u16]) -> usize {
         Self::poll_accumulate();
         // SAFETY: as above.
         let s = unsafe { &mut *STATE.get() };
-        drain(&mut s.rises, ring(&RISES), out, max)
+        drain(&mut s.rises, ring(&RISES), out)
     }
 
     fn overflow(&self) -> bool {
@@ -234,20 +225,20 @@ mod tests {
     fn a_drain_across_the_ring_end_keeps_the_order() {
         let ring = numbered();
         let mut side = side(CAP_LEN as u32 + 3, CAP_LEN as u32 - 2);
-        let mut out = heapless::Vec::<u16, 8>::new();
-        drain(&mut side, ring, &mut out, 4);
+        let mut out = [0; 4];
+        assert_eq!(drain(&mut side, ring, &mut out), 4);
         assert_eq!(out, [CAP_LEN as u16 - 2, CAP_LEN as u16 - 1, 0, 1]);
-        drain(&mut side, ring, &mut out, 4);
-        assert_eq!(out, [CAP_LEN as u16 - 2, CAP_LEN as u16 - 1, 0, 1, 2]);
+        assert_eq!(drain(&mut side, ring, &mut out), 1);
+        assert_eq!(out[0], 2);
     }
 
     #[test]
-    fn a_drain_stops_at_the_capacity_and_keeps_the_rest() {
+    fn a_drain_stops_at_the_end_of_out_and_keeps_the_rest() {
         let ring = numbered();
         let mut side = side(8, 0);
-        let mut out = heapless::Vec::<u16, 4>::from_slice(&[9, 9]).unwrap();
-        drain(&mut side, ring, &mut out, 4);
-        assert_eq!(out, [9, 9, 0, 1]);
+        let mut out = [9; 2];
+        assert_eq!(drain(&mut side, ring, &mut out), 2);
+        assert_eq!(out, [0, 1]);
         assert_eq!(side.reader.pos(), 2);
     }
 
@@ -280,8 +271,8 @@ mod tests {
     fn a_lapped_side_drains_the_newest_entries_but_one_ring() {
         let ring = numbered();
         let mut side = side(CAP_LEN as u32 + 10, 0);
-        let mut out = heapless::Vec::<u16, 4>::new();
-        drain(&mut side, ring, &mut out, 4);
+        let mut out = [0; 4];
+        assert_eq!(drain(&mut side, ring, &mut out), 4);
         assert_eq!(out, [11, 12, 13, 14], "the oldest intact entry first");
     }
 }
