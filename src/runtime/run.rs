@@ -1,15 +1,12 @@
-//! The main loop: USB pump -> pipe bytes into the link server -> engine
+//! The main loop: USB pump -> pipe bytes into the protocol server -> engine
 //! events out as records -> USB IN. The transport ISRs run underneath;
 //! every main-loop touch of the bus sits inside `Drivers::with_bus`.
 
 use osc_adapter_core::led::Led;
-use osc_adapter_core::link::{AdapterRequest, LinkServer};
 use osc_adapter_core::pipe::{Identity, Pipe};
+use osc_adapter_core::server::{AdapterRequest, ProtocolServer};
 use osc_adapter_core::traits::{DigitalOut as _, Level};
-use osc_adapter_link::record::{
-    FEATURE_ADAPTER_IAP, FEATURE_RAILS, FEATURE_TINYBOOT, PHASE_ADAPTER_REQ, PHASE_PIPE,
-    PHASE_PUMP, PHASE_USB_POLL, PHASE_USB_TX,
-};
+use osc_adapter_protocol::code::Features;
 
 use crate::hal::{iwdg, pfic, systick};
 use crate::providers::digital_out::DigitalOut;
@@ -18,6 +15,9 @@ use crate::providers::endpoints::Endpoints;
 use crate::providers::loader::Loader;
 use crate::providers::pins::{self, LED_ON, RAIL_ON, RAILS};
 use crate::providers::ring::RxRing;
+use crate::runtime::crash::{
+    PHASE_ADAPTER_REQ, PHASE_PIPE, PHASE_PUMP, PHASE_USB_POLL, PHASE_USB_TX,
+};
 use crate::runtime::{Drivers, crash, init};
 
 /// LED pulse stretch per pipe-activity event: long enough to see, short
@@ -48,8 +48,8 @@ pub fn run() -> ! {
     // SAFETY: the program's one provider: `run` is entered once and never
     // returns.
     let mut pipe = Pipe::new(unsafe { Endpoints::new() }, &identity);
-    let mut server = LinkServer::new(
-        FEATURE_RAILS | FEATURE_ADAPTER_IAP | FEATURE_TINYBOOT,
+    let mut server = ProtocolServer::new(
+        Features::RAILS | Features::ADAPTER_IAP | Features::TINYBOOT,
         RAILS,
     );
     server.set_diag(crash::diag());

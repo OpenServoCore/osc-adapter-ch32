@@ -3,7 +3,7 @@
 The osc adapter image for a stock WCH-LinkE (CH32V305FBP6, board revision R0-1v3). One dongle has two roles and switches between them over USB alone. Neither direction needs a second probe, a button or a soldering iron.
 
 - **Stock WCH-LinkE probe** (`1a86:8010`, RV mode). It flashes and debugs targets with `wlink`, gives SDI print and powers the target's rails.
-- **osc adapter** (`1209:0001`). The image this directory holds, the `osc-adapter-wchlinke` bin of osc-adapter-ch32. It runs the servo bus, switches the rails and serves the bench instrument requests of the link (wire operations, edge capture and a request that makes the adapter panic).
+- **osc adapter** (`1209:0001`). The image this directory holds, the `osc-adapter-wchlinke` bin of osc-adapter-ch32. It runs the servo bus, switches the rails and serves the instrument requests of the OSC adapter protocol (wire operations, edge capture and a request that makes the adapter panic).
 
 ## How the switch works
 
@@ -40,7 +40,7 @@ wlink-iap -f osc-adapter.bin          # flash the adapter APP
 
 ## Adapter to stock LinkE
 
-The adapter does not speak the stock probe protocol. A client sends the link's `ADAPTER_IAP` request (link sec 4.3) instead. The adapter then disarms the loader's flag and resets, and the dongle comes back as the loader (`4348:55e0`). With the `osc-bus` command-line client this is `osc-bus bootloader`. Then:
+The adapter does not speak the stock probe protocol. A client sends the protocol's `ADAPTER_IAP` request (adapter-protocol sec 5.3) instead. The adapter then disarms the loader's flag and resets, and the dongle comes back as the loader (`4348:55e0`). With the `osc-bus` command-line client this is `osc-bus bootloader`. Then:
 
 ```sh
 wlink-iap -f FIRMWARE_CH32V305.bin    # flash the stock APP, the loader arms itself
@@ -57,9 +57,9 @@ DATA is the header's TX (PB10) and RX (PB11) pins tied together, plus GND. The a
 
 ## Diagnostics
 
-The INFO record (link sec 4.1) carries what the adapter recorded about its last reset. That is the reset cause (pin, power-on, software, watchdog), the main-loop phase the reset interrupted, and the last trapped exception (`mcause`, `mepc`, `mtval`, with a running count). The record sits in a block of RAM that survives resets. A synchronous exception records itself and resets, and an independent watchdog (2 s nominal) resets a hung loop. Either way the dongle enumerates again by itself.
+The INFO record (adapter-protocol sec 5.1) carries what the adapter recorded about its last reset. That is the reset cause (pin, power-on, software, watchdog), the main-loop phase the reset interrupted, and the last trapped exception (`mcause`, `mepc`, `mtval`, with a running count). The record sits in a block of RAM that survives resets. A synchronous exception records itself and resets, and an independent watchdog (2 s nominal) resets a hung loop. Either way the dongle enumerates again by itself.
 
-INFO also carries the adapter's uptime and its count of resets since the last power-on, kept in the same block and cleared by a power-on reset. After a USB drop, an uptime shorter than the time since the drop means the adapter restarted. A longer one means it kept running and the host lost the link.
+INFO also carries the adapter's uptime and its count of resets since the last power-on, kept in the same block and cleared by a power-on reset. After a USB drop, an uptime shorter than the time since the drop means the adapter restarted. A longer one means it kept running and the host lost the USB connection.
 
 ## Recovery
 

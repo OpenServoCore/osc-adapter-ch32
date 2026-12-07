@@ -19,9 +19,30 @@
 use core::ops::Range;
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use osc_adapter_link::record::{self, Diag};
+use osc_adapter_protocol::result::{self, Diag};
 
 use crate::hal::rcc;
+
+// INFO `phase` values (adapter-protocol sec 5.1): the steps of this
+// adapter's main loop. 0 is `result::PHASE_NONE`, no phase on record.
+
+/// The reset hit during bring-up.
+pub const PHASE_BRINGUP: u8 = 1;
+/// The reset hit while the main loop serviced the USB device.
+pub const PHASE_USB_POLL: u8 = 2;
+/// The reset hit while the main loop fed received pipe bytes to the
+/// protocol server.
+pub const PHASE_PIPE: u8 = 3;
+/// The reset hit after ADAPTER_IAP, while the adapter flushed its pipe and
+/// entered its loader.
+pub const PHASE_ADAPTER_REQ: u8 = 4;
+/// The reset hit while the main loop turned bus events into records.
+pub const PHASE_PUMP: u8 = 5;
+/// The reset hit while the main loop sent a packet of records to the USB
+/// host.
+pub const PHASE_USB_TX: u8 = 6;
+/// The crystal failed to start.
+pub const PHASE_HSE_FAIL: u8 = 7;
 
 // Bump on any `Record` layout change: the record outlives a reflash, and a
 // layout must never adopt fields another layout wrote.
@@ -53,14 +74,14 @@ const BLANK: Record = Record {
     mepc: 0,
     mtval: 0,
     hse_fail: 0,
-    phase: record::PHASE_NONE as u32,
+    phase: result::PHASE_NONE as u32,
     resets: 0,
 };
 
 /// Boot snapshot (`boot`, pre-IRQ, once): the reset flags this boot found,
 /// and the phase the record held when that reset hit.
 static BOOT_RESET: AtomicU8 = AtomicU8::new(0);
-static BOOT_PHASE: AtomicU8 = AtomicU8::new(record::PHASE_NONE);
+static BOOT_PHASE: AtomicU8 = AtomicU8::new(result::PHASE_NONE);
 
 /// Gated on the target, because an ungated extern links on the host only
 /// by codegen-unit luck. The host stub lets the record logic run under
@@ -117,7 +138,7 @@ fn adopt(por: bool) -> u8 {
         };
         field!(resets).write_volatile(resets);
         let at = field!(phase).read_volatile() as u8;
-        field!(phase).write_volatile(record::PHASE_BRINGUP as u32);
+        field!(phase).write_volatile(PHASE_BRINGUP as u32);
         at
     }
 }
@@ -145,7 +166,7 @@ fn write_exception(mcause: u32, mepc: u32, mtval: u32) {
 #[cfg(any(target_arch = "riscv32", test))]
 fn write_panic(fp: usize, stack: Range<usize>) {
     let (site, entry) = panic_callers(fp, stack);
-    write_exception(record::CAUSE_PANIC, site, entry);
+    write_exception(result::CAUSE_PANIC, site, entry);
 }
 
 /// The panic's two return addresses `(site, entry)`, read off the frame
@@ -198,19 +219,22 @@ pub fn boot() {
     let r = rcc::take_reset_flags();
     let mut reset = 0;
     for (set, bit) in [
-        (r.pinrstf(), record::RESET_PIN),
-        (r.porrstf(), record::RESET_POR),
-        (r.sftrstf(), record::RESET_SFT),
-        (r.iwdgrstf(), record::RESET_IWDG),
-        (r.wwdgrstf(), record::RESET_WWDG),
-        (r.lpwrrstf(), record::RESET_LPWR),
+        (r.pinrstf(), result::RESET_PIN),
+        (r.porrstf(), result::RESET_POWER_ON),
+        (r.sftrstf(), result::RESET_SOFTWARE),
+        (r.iwdgrstf(), result::RESET_WATCHDOG),
+        (r.wwdgrstf(), result::RESET_WINDOW_WATCHDOG),
+        (r.lpwrrstf(), result::RESET_LOW_POWER),
     ] {
         if set {
             reset |= bit;
         }
     }
     BOOT_RESET.store(reset, Ordering::Relaxed);
-    BOOT_PHASE.store(adopt(reset & record::RESET_POR != 0), Ordering::Relaxed);
+    BOOT_PHASE.store(
+        adopt(reset & result::RESET_POWER_ON != 0),
+        Ordering::Relaxed,
+    );
 }
 
 /// Mark the main-loop stage (one volatile store).
@@ -227,7 +251,7 @@ pub fn note_hse_fail() {
         let n = field!(hse_fail).read_volatile().saturating_add(1);
         field!(hse_fail).write_volatile(n);
     }
-    phase(record::PHASE_HSE_FAIL);
+    phase(PHASE_HSE_FAIL);
 }
 
 /// The trap backstop's tail: record the exception, then reset. The loader
@@ -247,20 +271,19 @@ pub extern "C" fn panic(fp: usize) -> ! {
 }
 
 pub fn diag() -> Diag {
+    let mut d = Diag::default();
+    d.reset = BOOT_RESET.load(Ordering::Relaxed);
+    d.phase = BOOT_PHASE.load(Ordering::Relaxed);
     // SAFETY: see `field!`.
     unsafe {
-        Diag {
-            reset: BOOT_RESET.load(Ordering::Relaxed),
-            phase: BOOT_PHASE.load(Ordering::Relaxed),
-            crash_seq: field!(seq).read_volatile(),
-            cause: field!(mcause).read_volatile(),
-            pc: field!(mepc).read_volatile(),
-            addr: field!(mtval).read_volatile(),
-            hse_fail: field!(hse_fail).read_volatile(),
-            resets: field!(resets).read_volatile(),
-            uptime_ms: 0,
-        }
+        d.crash_seq = field!(seq).read_volatile();
+        d.cause = field!(mcause).read_volatile();
+        d.pc = field!(mepc).read_volatile();
+        d.addr = field!(mtval).read_volatile();
+        d.crystal_fail = field!(hse_fail).read_volatile();
+        d.resets = field!(resets).read_volatile();
     }
+    d
 }
 
 #[cfg(test)]
@@ -284,20 +307,20 @@ mod tests {
         let _g = fresh();
         // SAFETY: host stub record.
         unsafe { field!(seq).write_volatile(77) };
-        assert_eq!(adopt(false), record::PHASE_NONE);
+        assert_eq!(adopt(false), result::PHASE_NONE);
         let d = diag();
-        assert_eq!((d.crash_seq, d.hse_fail), (0, 0));
+        assert_eq!((d.crash_seq, d.crystal_fail), (0, 0));
     }
 
     #[test]
     fn adopt_reports_phase_at_reset_then_marks_bringup() {
         let _g = fresh();
         adopt(false);
-        phase(record::PHASE_PUMP);
-        assert_eq!(adopt(false), record::PHASE_PUMP);
+        phase(PHASE_PUMP);
+        assert_eq!(adopt(false), PHASE_PUMP);
         // SAFETY: host stub record.
         let now = unsafe { field!(phase).read_volatile() };
-        assert_eq!(now, record::PHASE_BRINGUP as u32);
+        assert_eq!(now, PHASE_BRINGUP as u32);
     }
 
     #[test]
@@ -305,7 +328,7 @@ mod tests {
         let _g = fresh();
         write_exception(5, 0x2a1c, 0x2000_4000);
         write_exception(7, 0x3000, 0x0);
-        assert_eq!(adopt(false), record::PHASE_NONE, "record kept, not blanked");
+        assert_eq!(adopt(false), result::PHASE_NONE, "record kept, not blanked");
         let d = diag();
         assert_eq!(d.crash_seq, 2);
         assert_eq!((d.cause, d.pc, d.addr), (7, 0x3000, 0));
@@ -334,10 +357,10 @@ mod tests {
         assert_eq!(d.crash_seq, 1);
         assert_eq!(
             (d.cause, d.pc, d.addr),
-            (record::CAUSE_PANIC, 0x3e8a, 0x2d70)
+            (result::CAUSE_PANIC, 0x3e8a, 0x2d70)
         );
         adopt(false);
-        assert_eq!(diag().cause, record::CAUSE_PANIC, "kept across a reset");
+        assert_eq!(diag().cause, result::CAUSE_PANIC, "kept across a reset");
     }
 
     #[test]
@@ -374,7 +397,7 @@ mod tests {
         adopt(false);
         note_hse_fail();
         note_hse_fail();
-        assert_eq!(diag().hse_fail, 2);
-        assert_eq!(adopt(false), record::PHASE_HSE_FAIL);
+        assert_eq!(diag().crystal_fail, 2);
+        assert_eq!(adopt(false), PHASE_HSE_FAIL);
     }
 }

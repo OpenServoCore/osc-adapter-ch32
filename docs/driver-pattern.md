@@ -110,7 +110,7 @@ The split is mechanical once the role-shaped provider convention is in place. Th
 
 ### 2.5 Internal layout of the orchestration crate
 
-Within the chip-family orchestration crate, files are grouped into top-level modules by shape. The split follows the layer model and adds an explicit module for the orchestration glue that the layer model leaves implicit. `osc-adapter-ch32` has three such modules. It has no service module (sec 7), because the link server of `osc-adapter-core` takes the engine as `&mut BusController<P>` and no protocol-side trait sits between them.
+Within the chip-family orchestration crate, files are grouped into top-level modules by shape. The split follows the layer model and adds an explicit module for the orchestration glue that the layer model leaves implicit. `osc-adapter-ch32` has three such modules. It has no service module (sec 7), because the protocol server of `osc-adapter-core` takes the engine as `&mut BusController<P>` and no protocol-side trait sits between them.
 
 | Module | Shape | Contents | Reads from |
 | --- | --- | --- | --- |
@@ -140,11 +140,11 @@ The crate stack of sec 2.4 describes one *bus role*. A project that ships both e
 
 | | bus controller |
 |---|---|
-| core lib (chip-agnostic) | `osc-bus-controller`, `osc-adapter-core`, `osc-adapter-link` |
+| core lib (chip-agnostic) | `osc-bus-controller`, `osc-adapter-core`, `osc-adapter-protocol` |
 | chip lib (orchestration) | `osc-adapter-ch32` |
 | board bins | `osc-adapter-wchlinke`, a bin of `osc-adapter-ch32` (`boards/osc-adapter-wchlinke/`) |
 
-`osc-adapter-link` holds the records that the link server of `osc-adapter-core` serves and that a client program builds and parses. It takes the bus commands from `osc-bus-controller`. It is the one crate of the column that a client depends on. A robot's main controller can run `osc-bus-controller` over its own chip lib, with no adapter crates.
+`osc-adapter-protocol` holds the records that the protocol server of `osc-adapter-core` serves and that a client program builds and parses. It depends on no other crate of the column. It is the one crate of the column that a client depends on. A robot's main controller can run `osc-bus-controller` over its own chip lib, with no adapter crates.
 
 Foundation crates, `osc-protocol` among them, belong to no column.
 

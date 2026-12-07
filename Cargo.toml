@@ -16,18 +16,18 @@ test              = false
 bench             = false
 
 [dependencies]
-ch32-metapac       = { version = "0.1.2", default-features = false, features = ["pac", "ch32v305fbp6"] }
-dma-buffers        = "0.1"
-osc-adapter-core   = { git = "https://github.com/OpenServoCore/osc-adapter-core", branch = "main" }
-osc-adapter-link   = { git = "https://github.com/OpenServoCore/osc-adapter-link", branch = "main" }
-osc-bus-controller = { git = "https://github.com/OpenServoCore/osc-bus-controller", branch = "main" }
-osc-protocol       = "0.1"
-osc-servo-abi      = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
-critical-section   = "1.2"
-heapless           = { version = "0.9", default-features = false }
-tinymem            = { version = "0.1", optional = true }
-qingke             = { version = "0.8.2", features = ["v4f", "critical-section-impl"], optional = true }
-qingke-rt          = { version = "0.8.2", features = ["v4f"], optional = true }
+ch32-metapac         = { version = "0.1.2", default-features = false, features = ["pac", "ch32v305fbp6"] }
+dma-buffers          = "0.1"
+osc-adapter-core     = { git = "https://github.com/OpenServoCore/osc-adapter-core", branch = "main" }
+osc-adapter-protocol = { git = "https://github.com/OpenServoCore/osc-adapter-protocol", branch = "main" }
+osc-bus-controller   = { git = "https://github.com/OpenServoCore/osc-bus-controller", branch = "main" }
+osc-protocol         = "0.1"
+osc-servo-abi        = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
+critical-section     = "1.2"
+heapless             = { version = "0.9", default-features = false }
+tinymem              = { version = "0.1", optional = true }
+qingke               = { version = "0.8.2", features = ["v4f", "critical-section-impl"], optional = true }
+qingke-rt            = { version = "0.8.2", features = ["v4f"], optional = true }
 
 # RISC-V targets lack hardware CAS; opt into the single-core assumption so
 # RMW lowers to lw/sw pairs instead of pulling in critical-section. Host
@@ -39,13 +39,13 @@ portable-atomic = { version = "1", default-features = false, features = ["unsafe
 critical-section = { version = "1.2", features = ["std"] }
 
 [features]
-default = ["bench", "tinymem"]
+default = ["instrument", "tinymem"]
 rt      = ["ch32-metapac/rt"]
 # The image's memcpy, memmove, memset, memcmp and bcmp; off, they come from
 # compiler_builtins, which the image's mem check refuses.
 tinymem = ["dep:tinymem"]
 # The flashed adapter is the bench instrument: edge capture + raw wire ops.
-bench   = ["osc-adapter-core/bench", "osc-bus-controller/bench"]
+instrument = ["osc-adapter-core/instrument", "osc-bus-controller/bench"]
 # The controller offers full speed only (12 Mbit/s, 64-byte bulk packets):
 # a test image for host behavior at full speed.
 full-speed = []

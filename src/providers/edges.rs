@@ -5,7 +5,7 @@
 //! masquerade as fresh data.
 //!
 //! Access discipline: every method here runs in MAIN-loop context only
-//! (the link server's dispatch and the run loop) - no ISR touches the
+//! (the protocol server's dispatch and the run loop) - no ISR touches the
 //! capture state, so the plain statics need no synchronization beyond the
 //! single-context contract.
 
