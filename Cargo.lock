@@ -169,7 +169,7 @@ dependencies = [
 [[package]]
 name = "osc-adapter-core"
 version = "0.1.0"
-source = "git+https://github.com/OpenServoCore/osc-adapter-core?branch=main#944b0bf8780bf2bc4177e3db90b4c667b112faf4"
+source = "git+https://github.com/OpenServoCore/osc-adapter-core?branch=main#3339e54e4f0decc2c6dfaf4ac4dabd15b936058a"
 dependencies = [
  "dma-buffers",
  "osc-adapter-protocol",
